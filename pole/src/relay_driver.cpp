@@ -1,0 +1,135 @@
+#include "relay_driver.h"
+
+#if !defined(MSCB_NATIVE_TEST)
+#include <Arduino.h>
+#include "esp_bit_defs.h"
+#include "soc/soc_caps.h"
+#endif
+
+namespace mscb {
+namespace pole {
+
+namespace {
+#if defined(SOC_GPIO_VALID_OUTPUT_GPIO_MASK) && !defined(MSCB_NATIVE_TEST)
+constexpr uint64_t kEsp32OutputMask = SOC_GPIO_VALID_OUTPUT_GPIO_MASK;
+#else
+// Exact ESP32 (esp32dev) valid output mask from soc_caps.h:
+// GPIOs 0..33 excluding 24, 28, 29, 30, 31 (and input-only 34..39).
+constexpr uint64_t kEsp32OutputMask =
+    (0xFFFFFFFFFFULL & ~(0ULL | (1ULL << 24) | (1ULL << 28) | (1ULL << 29) |
+                         (1ULL << 30) | (1ULL << 31) |
+                         (1ULL << 34) | (1ULL << 35) | (1ULL << 36) |
+                         (1ULL << 37) | (1ULL << 38) | (1ULL << 39)));
+#endif
+} // namespace
+
+RelayDriver::RelayDriver(int8_t pin, RelayPolarity polarity)
+    : pin_(pin), polarity_(polarity) {
+    pinValid_ = isValidEsp32OutputGpio(pin_);
+}
+
+void RelayDriver::setConfig(int8_t pin, RelayPolarity polarity) {
+    pin_      = pin;
+    polarity_ = polarity;
+    pinValid_ = isValidEsp32OutputGpio(pin_);
+    initialized_ = false;
+    state_ = security::RelayOutputState::UNKNOWN;
+}
+
+bool RelayDriver::isValidEsp32OutputGpio(int8_t gpio) {
+    if (gpio < 0 || gpio > 39) {
+        return false;
+    }
+    return (kEsp32OutputMask & (1ULL << static_cast<uint8_t>(gpio))) != 0ULL;
+}
+
+void RelayDriver::writeHardwareLevel(uint8_t level) {
+    simulatedPinLevel_ = level ? 1 : 0;
+#if !defined(MSCB_NATIVE_TEST)
+    digitalWrite(pin_, level ? HIGH : LOW);
+#endif
+}
+
+uint8_t RelayDriver::readHardwareLevel() const {
+#if !defined(MSCB_NATIVE_TEST)
+    if (!pinValid_ || !initialized_) {
+        return 0xFF;
+    }
+    return digitalRead(pin_) == HIGH ? 1 : 0;
+#else
+    if (!pinValid_ || !initialized_) {
+        return 0xFF;
+    }
+    return simulatedPinLevel_;
+#endif
+}
+
+bool RelayDriver::begin() {
+    pinValid_ = isValidEsp32OutputGpio(pin_);
+    if (!pinValid_) {
+        initialized_ = false;
+        state_ = security::RelayOutputState::UNKNOWN;
+        return false;
+    }
+    if (polarity_ == RelayPolarity::UNCONFIRMED) {
+        // Do not drive an unconfirmed active-high/active-low relay module
+        initialized_ = false;
+        state_ = security::RelayOutputState::UNKNOWN;
+        return false;
+    }
+
+#if !defined(MSCB_NATIVE_TEST)
+    pinMode(pin_, OUTPUT);
+#endif
+    initialized_ = true;
+
+    // Safe default OFF level matching confirmed polarity
+    const uint8_t offLevel = (polarity_ == RelayPolarity::ACTIVE_LOW) ? 1 : 0;
+    writeHardwareLevel(offLevel);
+    state_ = security::RelayOutputState::OFF;
+    return true;
+}
+
+RelayApplyResult RelayDriver::applyCommand(bool turnOn) {
+    RelayApplyResult res;
+    pinValid_ = isValidEsp32OutputGpio(pin_);
+    if (!pinValid_) {
+        res.execStatus   = security::AckExecStatus::INVALID_GPIO;
+        res.relayState   = security::RelayOutputState::UNKNOWN;
+        res.gpioReadback = 0xFF;
+        return res;
+    }
+    if (polarity_ == RelayPolarity::UNCONFIRMED) {
+        res.execStatus   = security::AckExecStatus::RELAY_UNCONFIGURED;
+        res.relayState   = security::RelayOutputState::UNKNOWN;
+        res.gpioReadback = 0xFF;
+        return res;
+    }
+    if (!initialized_) {
+        begin();
+    }
+
+    uint8_t targetLevel = 0;
+    if (polarity_ == RelayPolarity::ACTIVE_HIGH) {
+        targetLevel = turnOn ? 1 : 0;
+    } else {
+        targetLevel = turnOn ? 0 : 1;
+    }
+    writeHardwareLevel(targetLevel);
+
+    const uint8_t readback = readHardwareLevel();
+    const bool matchesOn = (polarity_ == RelayPolarity::ACTIVE_HIGH) ? (readback == 1) : (readback == 0);
+    state_ = matchesOn ? security::RelayOutputState::ON : security::RelayOutputState::OFF;
+
+    res.execStatus   = security::AckExecStatus::OK;
+    res.relayState   = state_;
+    res.gpioReadback = readback;
+    return res;
+}
+
+uint8_t RelayDriver::readbackLevel() const {
+    return readHardwareLevel();
+}
+
+} // namespace pole
+} // namespace mscb

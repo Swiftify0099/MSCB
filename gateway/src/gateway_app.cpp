@@ -1,0 +1,289 @@
+#include "gateway_app.h"
+
+#include <Arduino.h>
+#include "app_config.h"
+
+namespace mscb {
+
+GatewayApp::GatewayApp()
+    : wifiManager_(configStore_),
+      otaManager_(configStore_),
+      gatewayMesh_(loraRadio_, poleRegistry_, configStore_, otaManager_),
+      telegramService_(configStore_, wifiManager_, loraRadio_, poleRegistry_, gatewayMesh_, otaManager_) {}
+
+void GatewayApp::begin() {
+    Serial.begin(115200);
+    delay(200);
+
+    Serial.println("====================================================");
+    Serial.printf("MSCB Smart Street Light Gateway (%s)\n", MSCB_FW_VERSION);
+    Serial.println("Target: ESP32-S3-WROOM + LoRa RA-02 433 MHz");
+    Serial.println("====================================================");
+
+    configStore_.begin();
+    poleRegistry_.begin();
+    otaManager_.begin();
+    loraRadio_.begin();
+    gatewayMesh_.begin();
+    wifiManager_.begin();
+    telegramService_.begin();
+}
+
+void GatewayApp::processPendingTelegramActions() {
+    PendingGatewayAction action{};
+    while (telegramService_.dequeueAction(action)) {
+        const uint32_t epoch = millis() / 1000UL;
+        std::string err;
+
+        switch (action.type) {
+            case RouterActionType::UPDATE_WIFI: {
+                const std::string targetPass = action.keepExistingPassword
+                    ? configStore_.get().wifiPassword
+                    : std::string(action.password);
+                if (!wifiManager_.requestCredentialUpdate(action.ssid, targetPass, err)) {
+                    telegramService_.sendActionNotice(action.chatId,
+                                                      std::string("Wi-Fi update rejected: ") + err);
+                }
+                break;
+            }
+            case RouterActionType::RECONNECT_WIFI:
+                wifiManager_.requestReconnect();
+                break;
+
+            case RouterActionType::REGISTER_POLE:
+                if (poleRegistry_.registerPendingPole(action.targetPoleId,
+                                                      action.poleName,
+                                                      action.poleLocation,
+                                                      action.selectedParentId,
+                                                      epoch,
+                                                      err)) {
+                    const bool pushed = gatewayMesh_.sendRouteAssign(action.targetPoleId);
+                    telegramService_.sendActionNotice(
+                        action.chatId,
+                        "Pole '" + std::string(action.poleName) + "' (" +
+                        mesh::formatNodeId(action.targetPoleId) + ") is now ACTIVE." +
+                        (pushed ? " Route assignment sent via LoRa." : " (Saved; LoRa offline/conflict)."),
+                        true);
+                } else {
+                    telegramService_.sendActionNotice(action.chatId,
+                                                      std::string("Registration failed: ") + err,
+                                                      true);
+                }
+                break;
+
+            case RouterActionType::DELETE_POLE:
+                if (poleRegistry_.deletePole(action.targetPoleId, epoch, err)) {
+                    gatewayMesh_.sendRouteAssign(action.targetPoleId);
+                    telegramService_.sendActionNotice(
+                        action.chatId,
+                        "Pole " + mesh::formatNodeId(action.targetPoleId) +
+                        " deleted from Active Directory. Re-detection will NOT auto-activate it.",
+                        true);
+                } else {
+                    telegramService_.sendActionNotice(action.chatId,
+                                                      std::string("Delete failed: ") + err,
+                                                      true);
+                }
+                break;
+
+            case RouterActionType::RESTORE_POLE:
+                if (poleRegistry_.restoreDeletedPole(action.targetPoleId, epoch, err)) {
+                    const bool pushed = gatewayMesh_.sendRouteAssign(action.targetPoleId);
+                    telegramService_.sendActionNotice(
+                        action.chatId,
+                        "Pole " + mesh::formatNodeId(action.targetPoleId) + " restored to ACTIVE." +
+                        (pushed ? " Route assignment sent." : ""),
+                        true);
+                } else {
+                    telegramService_.sendActionNotice(action.chatId,
+                                                      std::string("Restore failed: ") + err,
+                                                      true);
+                }
+                break;
+
+            case RouterActionType::REREGISTER_POLE:
+                if (poleRegistry_.reregisterDeletedPole(action.targetPoleId,
+                                                        action.poleName,
+                                                        action.poleLocation,
+                                                        action.selectedParentId,
+                                                        epoch,
+                                                        err)) {
+                    const bool pushed = gatewayMesh_.sendRouteAssign(action.targetPoleId);
+                    telegramService_.sendActionNotice(
+                        action.chatId,
+                        "Deleted Pole '" + std::string(action.poleName) + "' (" +
+                        mesh::formatNodeId(action.targetPoleId) + ") re-registered as ACTIVE." +
+                        (pushed ? " Route assignment sent." : ""),
+                        true);
+                } else {
+                    telegramService_.sendActionNotice(action.chatId,
+                                                      std::string("Re-register failed: ") + err,
+                                                      true);
+                }
+                break;
+
+            case RouterActionType::MESH_PING_POLE:
+                if (!gatewayMesh_.sendMeshPing(action.targetPoleId, err)) {
+                    telegramService_.sendActionNotice(action.chatId,
+                                                      std::string("Mesh Ping failed: ") + err,
+                                                      true);
+                }
+                break;
+
+            case RouterActionType::POLE_ON:
+            case RouterActionType::POLE_OFF:
+            case RouterActionType::BRANCH_ON:
+            case RouterActionType::BRANCH_OFF:
+            case RouterActionType::ALL_ON:
+            case RouterActionType::ALL_OFF: {
+                const uint8_t act = (action.type == RouterActionType::POLE_ON ||
+                                     action.type == RouterActionType::BRANCH_ON ||
+                                     action.type == RouterActionType::ALL_ON) ? 1 : 0;
+                CommandScope scope = CommandScope::INDIVIDUAL;
+                std::vector<CommandTargetSpec> targets;
+
+                if (action.type == RouterActionType::POLE_ON ||
+                    action.type == RouterActionType::POLE_OFF) {
+                    scope = CommandScope::INDIVIDUAL;
+                    PoleRecord rec;
+                    if (poleRegistry_.findCopy(action.targetPoleId, rec) &&
+                        rec.state == PoleRegState::ACTIVE) {
+                        targets.push_back({rec.poleId, rec.name});
+                    }
+                } else if (action.type == RouterActionType::BRANCH_ON ||
+                           action.type == RouterActionType::BRANCH_OFF) {
+                    scope = CommandScope::BRANCH;
+                    const auto descendants = poleRegistry_.snapshotDescendantsOf(action.targetPoleId, true);
+                    for (const auto& d : descendants) {
+                        targets.push_back({d.poleId, d.name});
+                    }
+                } else {
+                    scope = CommandScope::ALL;
+                    const auto active = poleRegistry_.snapshotByState(PoleRegState::ACTIVE);
+                    for (const auto& a : active) {
+                        targets.push_back({a.poleId, a.name});
+                    }
+                }
+
+                EnqueueBatchResult batchRes;
+                if (gatewayMesh_.enqueueRelayCommands(targets, act, scope, batchRes, err)) {
+                    char msg[192];
+                    snprintf(msg, sizeof(msg),
+                             "Command Sent (%s)\nTargets queued: %u (Superseded older pending: %u)\n"
+                             "Awaiting Target Pole ACK(s)...",
+                             act ? "ON" : "OFF",
+                             static_cast<unsigned>(batchRes.queuedCount),
+                             static_cast<unsigned>(batchRes.supersededCount));
+                    telegramService_.sendActionNotice(action.chatId, msg, false);
+                } else {
+                    telegramService_.sendActionNotice(action.chatId,
+                                                      std::string("Command Failed: ") + err,
+                                                      true);
+                }
+                break;
+            }
+
+            case RouterActionType::SET_POLE_SCHEDULE:
+            case RouterActionType::ENABLE_POLE_SCHEDULE:
+            case RouterActionType::DISABLE_POLE_SCHEDULE: {
+                PoleRecord rec;
+                if (!poleRegistry_.findCopy(action.targetPoleId, rec)) {
+                    telegramService_.sendActionNotice(action.chatId, "Pole not found.", true);
+                    break;
+                }
+                PoleSchedule sched = (action.type == RouterActionType::SET_POLE_SCHEDULE)
+                    ? action.schedule
+                    : rec.schedule;
+                if (action.type == RouterActionType::ENABLE_POLE_SCHEDULE) sched.enabled = true;
+                if (action.type == RouterActionType::DISABLE_POLE_SCHEDULE) sched.enabled = false;
+
+                if (gatewayMesh_.sendScheduleToPole(action.targetPoleId, sched, err)) {
+                    telegramService_.sendActionNotice(
+                        action.chatId,
+                        "Encrypted schedule dispatched to " + rec.name + ". Awaiting destination ACK...",
+                        false);
+                } else {
+                    telegramService_.sendActionNotice(action.chatId,
+                                                      std::string("Schedule notice: ") + err,
+                                                      true);
+                }
+                break;
+            }
+
+            case RouterActionType::START_POLE_OTA_ONE: {
+                PoleRecord rec;
+                std::vector<PoleRecord> list;
+                if (poleRegistry_.findCopy(action.targetPoleId, rec) &&
+                    rec.state == PoleRegState::ACTIVE) {
+                    list.push_back(rec);
+                }
+                if (gatewayMesh_.startPoleOtaCampaign(list, err)) {
+                    telegramService_.sendActionNotice(
+                        action.chatId,
+                        "Individual Pole OTA started for " + rec.name +
+                        " (" + std::string(rec.parentId == mesh::kGatewayNodeId ? "Direct" : "Indirect") +
+                        "). Actual installation result will be reported after verification.",
+                        false);
+                } else {
+                    telegramService_.sendActionNotice(action.chatId,
+                                                      std::string("Pole OTA Failed: ") + err,
+                                                      true);
+                }
+                break;
+            }
+
+            case RouterActionType::START_POLE_OTA_ALL: {
+                const auto active = poleRegistry_.snapshotByState(PoleRegState::ACTIVE);
+                if (gatewayMesh_.startPoleOtaCampaign(active, err)) {
+                    telegramService_.sendActionNotice(
+                        action.chatId,
+                        "All Registered Poles OTA started across " +
+                        std::to_string(active.size()) +
+                        " Active Pole(s). Check OTA Status for per-Pole results.",
+                        false);
+                } else {
+                    telegramService_.sendActionNotice(action.chatId,
+                                                      std::string("All Pole OTA Failed: ") + err,
+                                                      true);
+                }
+                break;
+            }
+
+            case RouterActionType::NONE:
+            default:
+                break;
+        }
+    }
+}
+
+void GatewayApp::loop() {
+    const uint32_t startUs = micros();
+
+    configStore_.pollSerialProvisioning();
+    wifiManager_.poll();
+    processPendingTelegramActions();
+    gatewayMesh_.poll();
+
+    const uint32_t elapsedUs = micros() - startUs;
+    if (elapsedUs > maxLoopDurationUs_) {
+        maxLoopDurationUs_ = elapsedUs;
+    }
+
+    const uint32_t nowMs = millis();
+    if (nowMs - lastHeartbeatMs_ >= config::kStatusHeartbeatLogMs) {
+        lastHeartbeatMs_ = nowMs;
+        const auto snap = wifiManager_.getSnapshot();
+        Serial.printf("[Health] wifi=%s tg_verified=%s lora=%s mesh_rx=%lu mesh_tx=%lu max_core1_loop=%lu us tg_poll=%lu ms heap=%lu\n",
+                      snap.connected ? "UP" : "DOWN",
+                      telegramService_.isApiVerified() ? "YES" : "NO",
+                      loraRadio_.isReady() ? "READY" : "CONFLICT/ERR",
+                      static_cast<unsigned long>(gatewayMesh_.rxPacketCount()),
+                      static_cast<unsigned long>(gatewayMesh_.txPacketCount()),
+                      static_cast<unsigned long>(maxLoopDurationUs_),
+                      static_cast<unsigned long>(telegramService_.lastPollDurationMs()),
+                      static_cast<unsigned long>(ESP.getFreeHeap()));
+        maxLoopDurationUs_ = 0;
+    }
+}
+
+} // namespace mscb
