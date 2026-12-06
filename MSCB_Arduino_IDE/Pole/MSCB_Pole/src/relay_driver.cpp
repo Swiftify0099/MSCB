@@ -2,6 +2,7 @@
 
 #if !defined(MSCB_NATIVE_TEST)
 #include <Arduino.h>
+#include "driver/gpio.h"
 #include "esp_bit_defs.h"
 #include "soc/soc_caps.h"
 #endif
@@ -36,6 +37,22 @@ void RelayDriver::setConfig(int8_t pin, RelayPolarity polarity) {
     state_ = security::RelayOutputState::UNKNOWN;
 }
 
+#if defined(MSCB_NATIVE_TEST)
+void RelayDriver::setSimulatedReadbackOverride(bool enabled, uint8_t forcedLevel) {
+    simulatedReadOverride_ = enabled;
+    simulatedReadOverrideLevel_ = forcedLevel;
+}
+#endif
+
+const char* RelayDriver::polarityToString(RelayPolarity polarity) {
+    switch (polarity) {
+        case RelayPolarity::ACTIVE_HIGH: return "ACTIVE_HIGH";
+        case RelayPolarity::ACTIVE_LOW:  return "ACTIVE_LOW";
+        case RelayPolarity::UNCONFIRMED:
+        default:                         return "UNCONFIRMED";
+    }
+}
+
 bool RelayDriver::isValidEsp32OutputGpio(int8_t gpio) {
     if (gpio < 0 || gpio > 39) {
         return false;
@@ -60,6 +77,9 @@ uint8_t RelayDriver::readHardwareLevel() const {
     if (!pinValid_ || !initialized_) {
         return 0xFF;
     }
+    if (simulatedReadOverride_) {
+        return simulatedReadOverrideLevel_;
+    }
     return simulatedPinLevel_;
 #endif
 }
@@ -78,14 +98,23 @@ bool RelayDriver::begin() {
         return false;
     }
 
+    // Safe default OFF level matching confirmed polarity
+    const uint8_t offLevel = (polarity_ == RelayPolarity::ACTIVE_LOW) ? 1 : 0;
 #if !defined(MSCB_NATIVE_TEST)
+    // Pre-load the output latch before enabling OUTPUT mode so an ACTIVE_LOW
+    // module never experiences a brief LOW boot pulse.
+    gpio_set_level(static_cast<gpio_num_t>(pin_), offLevel);
     pinMode(pin_, OUTPUT);
 #endif
     initialized_ = true;
-
-    // Safe default OFF level matching confirmed polarity
-    const uint8_t offLevel = (polarity_ == RelayPolarity::ACTIVE_LOW) ? 1 : 0;
     writeHardwareLevel(offLevel);
+
+    const uint8_t rb = readHardwareLevel();
+    if (rb != offLevel) {
+        initialized_ = false;
+        state_ = security::RelayOutputState::UNKNOWN;
+        return false;
+    }
     state_ = security::RelayOutputState::OFF;
     return true;
 }
@@ -94,30 +123,41 @@ RelayApplyResult RelayDriver::applyCommand(bool turnOn) {
     RelayApplyResult res;
     pinValid_ = isValidEsp32OutputGpio(pin_);
     if (!pinValid_) {
+        state_           = security::RelayOutputState::UNKNOWN;
         res.execStatus   = security::AckExecStatus::INVALID_GPIO;
         res.relayState   = security::RelayOutputState::UNKNOWN;
         res.gpioReadback = 0xFF;
         return res;
     }
     if (polarity_ == RelayPolarity::UNCONFIRMED) {
+        state_           = security::RelayOutputState::UNKNOWN;
         res.execStatus   = security::AckExecStatus::RELAY_UNCONFIGURED;
         res.relayState   = security::RelayOutputState::UNKNOWN;
         res.gpioReadback = 0xFF;
         return res;
     }
-    if (!initialized_) {
-        begin();
+    if (!initialized_ && !begin()) {
+        state_           = security::RelayOutputState::UNKNOWN;
+        res.execStatus   = security::AckExecStatus::GPIO_READBACK_MISMATCH;
+        res.relayState   = security::RelayOutputState::UNKNOWN;
+        res.gpioReadback = readHardwareLevel();
+        return res;
     }
 
-    uint8_t targetLevel = 0;
-    if (polarity_ == RelayPolarity::ACTIVE_HIGH) {
-        targetLevel = turnOn ? 1 : 0;
-    } else {
-        targetLevel = turnOn ? 0 : 1;
-    }
+    const uint8_t targetLevel = (polarity_ == RelayPolarity::ACTIVE_HIGH)
+        ? (turnOn ? 1 : 0)
+        : (turnOn ? 0 : 1);
     writeHardwareLevel(targetLevel);
 
     const uint8_t readback = readHardwareLevel();
+    if (readback != targetLevel) {
+        state_           = security::RelayOutputState::UNKNOWN;
+        res.execStatus   = security::AckExecStatus::GPIO_READBACK_MISMATCH;
+        res.relayState   = security::RelayOutputState::UNKNOWN;
+        res.gpioReadback = readback;
+        return res;
+    }
+
     const bool matchesOn = (polarity_ == RelayPolarity::ACTIVE_HIGH) ? (readback == 1) : (readback == 0);
     state_ = matchesOn ? security::RelayOutputState::ON : security::RelayOutputState::OFF;
 

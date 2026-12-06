@@ -39,6 +39,15 @@ enum class CommandStatus : uint8_t {
     FAILED
 };
 
+enum class AckMatchOutcome : uint8_t {
+    MATCHED = 0,
+    UNKNOWN_COMMAND_ID,
+    POLE_ID_MISMATCH,
+    SEQ_MISMATCH,
+    REJECTED_SUPERSEDED,
+    REJECTED_ALREADY_COMPLETED
+};
+
 struct PoleCommandRecord {
     uint32_t commandId  = 0;
     uint32_t batchId    = 0;
@@ -91,6 +100,10 @@ public:
     bool onAckReceived(const security::RelayAckPlain& ack,
                        uint32_t nowMs,
                        PoleCommandRecord& outUpdated);
+    bool onAckReceived(const security::RelayAckPlain& ack,
+                       uint32_t nowMs,
+                       PoleCommandRecord& outUpdated,
+                       AckMatchOutcome& outOutcome);
 
     // Checks pending SENT_AWAITING_ACK entries against ackTimeoutMs
     std::vector<PoleCommandRecord> checkTimeouts(uint32_t nowMs,

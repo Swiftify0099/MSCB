@@ -35,15 +35,20 @@ public:
     RelayApplyResult applyCommand(bool turnOn);
 
     static bool isValidEsp32OutputGpio(int8_t gpio);
+    static const char* polarityToString(RelayPolarity polarity);
 
     int8_t pin() const { return pin_; }
     RelayPolarity polarity() const { return polarity_; }
     bool isPinValid() const { return pinValid_; }
+    bool isInitialized() const { return initialized_; }
     bool isPolarityConfirmed() const { return polarity_ != RelayPolarity::UNCONFIRMED; }
     security::RelayOutputState currentState() const { return state_; }
     uint8_t readbackLevel() const;
 
     void setConfig(int8_t pin, RelayPolarity polarity);
+#if defined(MSCB_NATIVE_TEST)
+    void setSimulatedReadbackOverride(bool enabled, uint8_t forcedLevel = 0xFF);
+#endif
 
 private:
     int8_t pin_ = POLE_RELAY_PIN;
@@ -52,6 +57,10 @@ private:
     bool initialized_ = false;
     security::RelayOutputState state_ = security::RelayOutputState::UNKNOWN;
     uint8_t simulatedPinLevel_ = 0;
+#if defined(MSCB_NATIVE_TEST)
+    bool simulatedReadOverride_ = false;
+    uint8_t simulatedReadOverrideLevel_ = 0xFF;
+#endif
 
     void writeHardwareLevel(uint8_t level);
     uint8_t readHardwareLevel() const;

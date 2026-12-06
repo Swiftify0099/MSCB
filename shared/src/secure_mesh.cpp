@@ -207,6 +207,31 @@ std::string toHexKey128(const uint8_t key[kAes128KeyBytes]) {
     return out;
 }
 
+std::string computeKeyFingerprint(const uint8_t key[kAes128KeyBytes]) {
+    if (!key) return "NONE";
+    uint8_t digest[kNonceKeyDigestBytes]{};
+    computeMeshKeyDigest(key, digest);
+    std::string out;
+    out.reserve(16);
+    for (size_t i = 0; i < 8; ++i) {
+        char buf[4];
+        std::snprintf(buf, sizeof(buf), "%02X", digest[i]);
+        out += buf;
+    }
+    std::memset(digest, 0, sizeof(digest));
+    return out;
+}
+
+std::string computeKeyFingerprintFromHex(const std::string& hexStr) {
+    uint8_t key[kAes128KeyBytes]{};
+    if (!parseHexKey128(hexStr, key)) {
+        return "NONE";
+    }
+    const std::string fp = computeKeyFingerprint(key);
+    std::memset(key, 0, sizeof(key));
+    return fp;
+}
+
 void buildMeshAad(mesh::MeshMsgType msgType,
                   uint64_t originId,
                   uint64_t finalDestId,
@@ -301,6 +326,13 @@ void SecureMeshCodec::clearKey() {
 
 bool SecureMeshCodec::isKeyConfigured() const {
     return keyConfigured_ && nonceMgr_.isReady();
+}
+
+std::string SecureMeshCodec::keyFingerprint() const {
+    if (!keyConfigured_) {
+        return "NONE";
+    }
+    return computeKeyFingerprint(key_);
 }
 
 bool SecureMeshCodec::allocateNonce(uint64_t expectedSenderId, uint8_t outIv[kGcmIvBytes]) {

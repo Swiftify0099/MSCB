@@ -36,12 +36,18 @@ void GatewayMesh::syncSecurityKey() {
     if (cfg.meshAesKeyHex != activeKeyHex_ || cfg.meshKeyRevision != activeKeyRevision_) {
         activeKeyHex_      = cfg.meshAesKeyHex;
         activeKeyRevision_ = cfg.meshKeyRevision;
-        if (!activeKeyHex_.empty() && codec_.activateExistingKeyHex(activeKeyHex_, mesh::kGatewayNodeId)) {
-            Serial.println("[MeshSec] AES-128-GCM mesh security key & persistent nonce state active.");
-        } else {
+        if (activeKeyHex_.empty()) {
             codec_.clearKey();
-            if (!activeKeyHex_.empty()) {
-                Serial.printf("[MeshSec] ERROR: Failed to activate AES-128-GCM key (%s); encryption disabled.\n",
+            Serial.println("[MeshSec] KEY_MISSING KEY_FINGERPRINT=NONE NONCE_MANAGER_FAILED NONCE_FAILURE_REASON=KEY_MISSING");
+        } else {
+            const std::string fp = security::computeKeyFingerprintFromHex(activeKeyHex_);
+            if (codec_.activateExistingKeyHex(activeKeyHex_, mesh::kGatewayNodeId)) {
+                Serial.printf("[MeshSec] KEY_PRESENT KEY_FINGERPRINT=%s NONCE_MANAGER_READY NONCE_FAILURE_REASON=NONE\n",
+                              fp.c_str());
+            } else {
+                codec_.clearKey();
+                Serial.printf("[MeshSec] KEY_PRESENT KEY_FINGERPRINT=%s NONCE_MANAGER_FAILED NONCE_FAILURE_REASON=%s\n",
+                              fp.c_str(),
                               security::NonceManager::statusToString(codec_.nonceStatus()));
             }
         }
@@ -74,6 +80,13 @@ void GatewayMesh::begin() {
 
 bool GatewayMesh::isSecurityReady() const {
     return codec_.isKeyConfigured();
+}
+
+std::string GatewayMesh::keyFingerprint() const {
+    if (codec_.hasRawKey()) {
+        return codec_.keyFingerprint();
+    }
+    return activeKeyHex_.empty() ? "NONE" : security::computeKeyFingerprintFromHex(activeKeyHex_);
 }
 
 bool GatewayMesh::enqueueNotice(const MeshAdminNotice& notice) {
@@ -751,30 +764,68 @@ void GatewayMesh::handleIncomingPacket(const mesh::MeshPacket& pkt, int rxRssi, 
         return;
     }
 
-    if (pkt.msgType == mesh::MeshMsgType::RELAY_ACK &&
-        pkt.finalDestId == mesh::kGatewayNodeId) {
+    if (pkt.msgType == mesh::MeshMsgType::RELAY_ACK) {
+        if (pkt.finalDestId != mesh::kGatewayNodeId || pkt.originId <= mesh::kGatewayNodeId) {
+            ++ackAuthFailCount_;
+            Serial.printf("[MeshSec] Rejected RELAY_ACK with invalid origin=%s dest=%s\n",
+                          mesh::formatNodeId(pkt.originId).c_str(),
+                          mesh::formatNodeId(pkt.finalDestId).c_str());
+            return;
+        }
         security::RelayAckPlain ack;
         if (!codec_.openRelayAck(pkt.payload,
                                  pkt.payloadLen,
                                  pkt.originId,
                                  pkt.finalDestId,
                                  ack)) {
-            Serial.printf("[MeshSec] Rejected invalid/unauthenticated RELAY_ACK from %s\n",
-                          mesh::formatNodeId(pkt.originId).c_str());
+            ++ackAuthFailCount_;
+            const uint32_t nowMs = millis();
+            if (lastAckAuthFailLogMs_ == 0 || (nowMs - lastAckAuthFailLogMs_ >= 5000UL)) {
+                lastAckAuthFailLogMs_ = nowMs;
+                const char* reason = codec_.isKeyConfigured()
+                    ? "AES_GCM_AUTH_FAILED"
+                    : (activeKeyHex_.empty()
+                           ? "KEY_MISSING"
+                           : security::NonceManager::statusToString(codec_.nonceStatus()));
+                Serial.printf("[MeshSec] RELAY_ACK AES-GCM authentication failed from %s (reason=%s, ack_auth_fail=%lu)\n",
+                              mesh::formatNodeId(pkt.originId).c_str(),
+                              reason,
+                              static_cast<unsigned long>(ackAuthFailCount_));
+            }
             return;
         }
+        ++ackRxCount_;
+
         // Originator identity must match authenticated payload poleId
         if (ack.poleId != pkt.originId) {
+            ++ackAuthFailCount_;
+            Serial.printf("[MeshSec] RELAY_ACK Pole ID mismatch: pkt_origin=%s ack_pole=%s\n",
+                          mesh::formatNodeId(pkt.originId).c_str(),
+                          mesh::formatNodeId(ack.poleId).c_str());
             return;
         }
+
+        Serial.printf("[Mesh] RELAY_ACK received: pole=%s cmd=#%lu seq=%lu exec=%u relay=%u readback=%u hops=%u\n",
+                      mesh::formatNodeId(ack.poleId).c_str(),
+                      static_cast<unsigned long>(ack.commandId),
+                      static_cast<unsigned long>(ack.seq),
+                      static_cast<unsigned>(ack.execStatus),
+                      static_cast<unsigned>(ack.actualRelayState),
+                      static_cast<unsigned>(ack.gpioReadback),
+                      static_cast<unsigned>(ack.hopCount));
 
         PoleCommandRecord updated;
         bool matched = false;
+        AckMatchOutcome outcome = AckMatchOutcome::UNKNOWN_COMMAND_ID;
         xSemaphoreTake(cmdMutex_, portMAX_DELAY);
-        matched = cmdMgr_.onAckReceived(ack, millis(), updated);
+        matched = cmdMgr_.onAckReceived(ack, millis(), updated, outcome);
         xSemaphoreGive(cmdMutex_);
 
         if (matched) {
+            Serial.printf("[Mesh] RELAY_ACK command matched and completed: cmd=#%lu seq=%lu status=%s\n",
+                          static_cast<unsigned long>(updated.commandId),
+                          static_cast<unsigned long>(updated.seq),
+                          CommandManager::statusToString(updated.status));
             if (updated.status == CommandStatus::CONFIRMED_ON ||
                 updated.status == CommandStatus::CONFIRMED_OFF) {
                 registry_.updateRelayFeedback(ack.poleId, ack.seq, ack.actualRelayState);
@@ -790,6 +841,23 @@ void GatewayMesh::handleIncomingPacket(const mesh::MeshPacket& pkt, int rxRssi, 
             n.gpioReadback     = ack.gpioReadback;
             std::snprintf(n.detail, sizeof(n.detail), "%s", updated.detail.c_str());
             enqueueNotice(n);
+        } else {
+            ++unmatchedAckCount_;
+            const char* reasonStr = "Unknown";
+            switch (outcome) {
+                case AckMatchOutcome::UNKNOWN_COMMAND_ID:        reasonStr = "Unknown command ID"; break;
+                case AckMatchOutcome::POLE_ID_MISMATCH:          reasonStr = "ACK Pole ID mismatch"; break;
+                case AckMatchOutcome::SEQ_MISMATCH:              reasonStr = "SEQ mismatch"; break;
+                case AckMatchOutcome::REJECTED_SUPERSEDED:       reasonStr = "ACK rejected as stale/superseded"; break;
+                case AckMatchOutcome::REJECTED_ALREADY_COMPLETED: reasonStr = "Command already completed"; break;
+                case AckMatchOutcome::MATCHED:                   reasonStr = "Matched"; break;
+            }
+            Serial.printf("[Mesh] RELAY_ACK unmatched (%s): pole=%s cmd=#%lu seq=%lu unmatched_cnt=%lu\n",
+                          reasonStr,
+                          mesh::formatNodeId(ack.poleId).c_str(),
+                          static_cast<unsigned long>(ack.commandId),
+                          static_cast<unsigned long>(ack.seq),
+                          static_cast<unsigned long>(unmatchedAckCount_));
         }
         return;
     }
@@ -936,12 +1004,15 @@ void GatewayMesh::poll() {
     xSemaphoreGive(cmdMutex_);
 
     for (const auto& t : timedOut) {
+        ++commandTimeoutCount_;
         MeshAdminNotice n;
-        n.type      = MeshNoticeType::CMD_TIMEOUT_RESULT;
-        n.poleId    = t.targetPoleId;
-        n.commandId = t.commandId;
-        n.seq       = t.seq;
-        n.cmdStatus = t.status;
+        n.type             = MeshNoticeType::CMD_TIMEOUT_RESULT;
+        n.poleId           = t.targetPoleId;
+        n.commandId        = t.commandId;
+        n.seq              = t.seq;
+        n.cmdStatus        = t.status;
+        n.actualRelayState = static_cast<uint8_t>(security::RelayOutputState::UNKNOWN);
+        n.gpioReadback     = 0xFF;
         std::snprintf(n.detail, sizeof(n.detail), "%s", t.detail.c_str());
         enqueueNotice(n);
     }

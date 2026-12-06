@@ -58,9 +58,15 @@ ValidationResult validateMeshKeyHex(const std::string& hexKey);
 std::string redactSecret(const std::string& secret);
 
 #if !defined(MSCB_NATIVE_TEST)
+using ShowConfigDiagCallback = void (*)(void* ctx);
+
 class ConfigStore {
 public:
     void setNonceStore(security::INonceStore* store) { nonceStore_ = store; }
+    void setShowConfigDiagCallback(ShowConfigDiagCallback cb, void* ctx) {
+        showConfigDiagCb_  = cb;
+        showConfigDiagCtx_ = ctx;
+    }
     bool begin();
     const GatewayConfig& get() const { return config_; }
 
@@ -84,6 +90,8 @@ public:
 private:
     GatewayConfig config_{};
     security::INonceStore* nonceStore_ = nullptr;
+    ShowConfigDiagCallback showConfigDiagCb_ = nullptr;
+    void* showConfigDiagCtx_ = nullptr;
     String serialBuf_;
 
     std::string deriveDefaultGatewayId() const;

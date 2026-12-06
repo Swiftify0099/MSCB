@@ -253,13 +253,18 @@ bool ConfigStore::begin() {
     config_.gwOtaTargetPartAddr = gwOtaTpart;
     config_.gwOtaRolledBack     = gwOtaRolledBk;
 
-    Serial.printf("[Config] Loaded NVS: gw_id=%s ssid=%s pass=%s tg_token=%s tg_admin=%s mesh_key=%s epoch=%lu\n",
+    const std::string fp = config_.hasMeshKey()
+        ? security::computeKeyFingerprintFromHex(config_.meshAesKeyHex)
+        : "NONE";
+    Serial.printf("[Config] Loaded NVS: gw_id=%s ssid=%s pass=%s tg_token=%s tg_admin=%s mesh_key=%s %s KEY_FINGERPRINT=%s epoch=%lu\n",
                   config_.gatewayId.c_str(),
                   config_.wifiSsid.empty() ? "<unset>" : config_.wifiSsid.c_str(),
                   redactSecret(config_.wifiPassword).c_str(),
                   redactSecret(config_.telegramBotToken).c_str(),
                   config_.telegramAdminChatId.empty() ? "<unset>" : config_.telegramAdminChatId.c_str(),
                   redactSecret(config_.meshAesKeyHex).c_str(),
+                  config_.hasMeshKey() ? "KEY_PRESENT" : "KEY_MISSING",
+                  fp.c_str(),
                   static_cast<unsigned long>(config_.meshBootEpoch));
 
     if (!config_.hasWifiCredentials() || !config_.hasTelegramCredentials() || !config_.hasMeshKey()) {
@@ -551,7 +556,9 @@ void ConfigStore::handleSerialLine(const String& line) {
             return;
         }
         if (saveMeshKeyHex(hexKey)) {
-            Serial.println("[Provision] AES-128 Mesh Key saved to NVS (redacted).");
+            const std::string fp = security::computeKeyFingerprintFromHex(hexKey);
+            Serial.printf("[Provision] AES-128 Mesh Key saved to NVS (redacted): KEY_PRESENT KEY_FINGERPRINT=%s NONCE_MANAGER_READY NONCE_FAILURE_REASON=NONE\n",
+                          fp.c_str());
         } else {
             Serial.println("[Provision] ERROR: Failed to save Mesh Key.");
         }
@@ -587,13 +594,21 @@ void ConfigStore::handleSerialLine(const String& line) {
     }
 
     if (trimmed == "SHOW_CONFIG") {
-        Serial.printf("[Provision] gw_id=%s ssid=%s pass=%s tg_token=%s tg_admin=%s mesh_key=%s\n",
+        const std::string fp = config_.hasMeshKey()
+            ? security::computeKeyFingerprintFromHex(config_.meshAesKeyHex)
+            : "NONE";
+        Serial.printf("[Provision] gw_id=%s ssid=%s pass=%s tg_token=%s tg_admin=%s mesh_key=%s %s KEY_FINGERPRINT=%s\n",
                       config_.gatewayId.c_str(),
                       config_.wifiSsid.empty() ? "<unset>" : config_.wifiSsid.c_str(),
                       redactSecret(config_.wifiPassword).c_str(),
                       redactSecret(config_.telegramBotToken).c_str(),
                       config_.telegramAdminChatId.empty() ? "<unset>" : config_.telegramAdminChatId.c_str(),
-                      redactSecret(config_.meshAesKeyHex).c_str());
+                      redactSecret(config_.meshAesKeyHex).c_str(),
+                      config_.hasMeshKey() ? "KEY_PRESENT" : "KEY_MISSING",
+                      fp.c_str());
+        if (showConfigDiagCb_) {
+            showConfigDiagCb_(showConfigDiagCtx_);
+        }
         return;
     }
 

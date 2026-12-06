@@ -73,7 +73,29 @@ enum class PoleDiagEvent : uint8_t {
     DISCOVERY_QUEUED,
     DISCOVERY_RETRY_QUEUED,
     DISCOVERY_TX_DEFERRED,
-    ROUTE_ASSIGN_RX
+    ROUTE_ASSIGN_RX,
+    RELAY_CMD_REJECTED_NO_KEY,
+    RELAY_CMD_REJECTED_AUTH_FAIL,
+    RELAY_CMD_REJECTED_ROUTE,
+    RELAY_CMD_REJECTED_TARGET,
+    RELAY_CMD_REJECTED_STALE_SEQ,
+    RELAY_CMD_DUPLICATE_RESEND,
+    RELAY_CMD_UNCONFIGURED,
+    RELAY_CMD_EXEC_OK,
+    RELAY_CMD_EXEC_FAILED,
+    RELAY_ACK_NO_PARENT,
+    RELAY_ACK_SEAL_FAILED,
+    RELAY_ACK_QUEUE_FULL_RETAINED,
+    RELAY_ACK_RETRY_QUEUED,
+    RELAY_ACK_DROPPED_MAX_RETRIES
+};
+
+enum class RelayAckResult : uint8_t {
+    QUEUED = 0,
+    DEFERRED_QUEUE_FULL,
+    NO_PARENT,
+    SECURITY_UNAVAILABLE,
+    SEAL_FAILED
 };
 
 using PoleDiagCallback = void (*)(PoleDiagEvent ev,
@@ -86,14 +108,17 @@ using PoleDiagCallback = void (*)(PoleDiagEvent ev,
 
 class PoleMeshNode {
 public:
-    static constexpr size_t kMaxTrackedChildren = 16;
-    static constexpr size_t kMaxTxQueueSize     = 32;
+    static constexpr size_t  kMaxTrackedChildren       = 16;
+    static constexpr size_t  kMaxTxQueueSize           = 32;
+    static constexpr size_t  kMaxPendingRelayAckQueue  = 4;
+    static constexpr uint8_t kMaxPendingRelayAckRetries = 16;
 
     explicit PoleMeshNode(uint64_t selfId, PoleMeshConfig cfg = PoleMeshConfig{});
 
     void tick(uint32_t nowMs);
     void onReceivePacket(const mesh::MeshPacket& pkt, int16_t rxRssi, float rxSnrDb, uint32_t nowMs);
     void reportParentTxFailure(uint32_t nowMs);
+    void reportTxPacketCompleted(const mesh::MeshPacket& pkt, bool ok, uint32_t nowMs);
 
     bool popTxPacket(mesh::MeshPacket& outPkt);
     bool hasPendingTx() const { return !txQueue_.empty(); }
@@ -153,6 +178,8 @@ public:
     mesh::RegStateWire regState() const { return regState_; }
 
     uint32_t lastExecutedSeq() const { return lastExecutedSeq_; }
+    uint32_t highestProcessedSeq() const { return highestProcessedSeq_; }
+    uint32_t lastRelayCommandId() const { return lastRelayCommandId_; }
     int8_t desiredRelayOn() const { return desiredRelayOn_; }
     bool isTimeValid() const { return timeValid_; }
     uint32_t currentLocalEpochSec(uint32_t nowMs) const;
@@ -167,6 +194,19 @@ public:
     uint32_t otaTxDropCount() const { return otaTxDropCount_; }
     bool hasPendingOtaStatusRetry() const { return hasPendingOtaStatusRetry_; }
 
+    // Phase C Relay command & ACK reliability diagnostic counters
+    uint32_t relayCmdRxCount() const { return relayCmdRxCount_; }
+    uint32_t relayCmdAuthFailCount() const { return relayCmdAuthFailCount_; }
+    uint32_t relayExecSuccessCount() const { return relayExecSuccessCount_; }
+    uint32_t relayExecFailCount() const { return relayExecFailCount_; }
+    uint32_t relayAckSealFailCount() const { return relayAckSealFailCount_; }
+    uint32_t relayAckQueueFullCount() const { return relayAckQueueFullCount_; }
+    uint32_t relayAckQueueSuccessCount() const { return relayAckQueueSuccessCount_; }
+    uint32_t relayAckTxCompleteCount() const { return relayAckTxCompleteCount_; }
+    uint32_t relayParentUnavailableCount() const { return relayParentUnavailableCount_; }
+    size_t pendingRelayAckCount() const { return pendingRelayAcks_.size(); }
+    const char* lastSecurityRejectReason() const { return lastSecurityRejectReason_; }
+
     void setDiagCallback(PoleDiagCallback cb, void* ctx) { diagCb_ = cb; diagCtx_ = ctx; }
     uint32_t gatewayBeaconRxCount() const { return gatewayBeaconRxCount_; }
     uint32_t discoveryQueuedCount() const { return discoveryQueuedCount_; }
@@ -177,7 +217,12 @@ public:
     size_t txQueueSize() const { return txQueue_.size(); }
 
     void setPersistedRegState(mesh::RegStateWire state) { regState_ = state; }
-    void setPersistedLastSeq(uint32_t seq) { lastExecutedSeq_ = seq; }
+    void setPersistedLastSeq(uint32_t seq) {
+        lastExecutedSeq_ = seq;
+        if (seq > highestProcessedSeq_) {
+            highestProcessedSeq_ = seq;
+        }
+    }
     const mesh::NeighborTable& neighbors() const { return neighbors_; }
 
 private:
@@ -214,8 +259,17 @@ private:
     uint32_t otaNvsClearFailCount_     = 0;
 
     mesh::RegStateWire regState_ = mesh::RegStateWire::UNREGISTERED_OR_PENDING;
-    uint32_t lastExecutedSeq_    = 0;
-    int8_t   desiredRelayOn_     = -1; // -1=unset, 0=OFF, 1=ON
+    uint32_t lastExecutedSeq_     = 0;
+    uint32_t highestProcessedSeq_ = 0;
+    int8_t   desiredRelayOn_      = -1; // -1=unset, 0=OFF, 1=ON
+    bool     hasLastRelayCmd_     = false;
+    uint32_t lastRelayCommandId_  = 0;
+    uint32_t lastRelayCmdSeq_     = 0;
+    uint8_t  lastRelayCmdAction_  = 0;
+    security::AckExecStatus    lastRelayExecStatus_  = security::AckExecStatus::RELAY_UNCONFIGURED;
+    security::RelayOutputState lastRelayAckState_    = security::RelayOutputState::UNKNOWN;
+    uint8_t                    lastRelayGpioReadback_ = 0xFF;
+    const char*                lastSecurityRejectReason_ = "NONE";
     uint32_t nextPacketId_       = 1;
     uint32_t lastSelectionMs_    = 0;
     uint32_t lastBeaconMs_       = 0;
@@ -239,6 +293,15 @@ private:
     uint32_t staleSeqRejectCount_ = 0;
     uint32_t txQueueDropCount_    = 0;
     uint32_t otaTxDropCount_      = 0;
+    uint32_t relayCmdRxCount_            = 0;
+    uint32_t relayCmdAuthFailCount_      = 0;
+    uint32_t relayExecSuccessCount_      = 0;
+    uint32_t relayExecFailCount_         = 0;
+    uint32_t relayAckSealFailCount_      = 0;
+    uint32_t relayAckQueueFullCount_     = 0;
+    uint32_t relayAckQueueSuccessCount_  = 0;
+    uint32_t relayAckTxCompleteCount_    = 0;
+    uint32_t relayParentUnavailableCount_ = 0;
     uint32_t gatewayBeaconRxCount_ = 0;
     uint32_t discoveryQueuedCount_ = 0;
     uint32_t discoveryRetryCount_  = 0;
@@ -263,7 +326,14 @@ private:
     uint32_t lastMissingReqSession_ = 0;
     uint16_t lastMissingReqChunk_   = 0;
 
+    struct PendingRelayAckEntry {
+        mesh::MeshPacket pkt{};
+        uint8_t  retryCount    = 0;
+        uint32_t lastAttemptMs = 0;
+    };
+
     std::vector<mesh::MeshPacket> txQueue_;
+    std::vector<PendingRelayAckEntry> pendingRelayAcks_;
 
     void evaluateParents(uint32_t nowMs);
     void enqueueBeacon();
@@ -275,7 +345,7 @@ private:
     void evaluateSchedule(uint32_t nowMs);
 
     void handleLocalDestination(const mesh::MeshPacket& pkt, int16_t rxRssi, float rxSnrDb, uint32_t nowMs);
-    void handleRelayCommand(const mesh::MeshPacket& pkt);
+    void handleRelayCommand(const mesh::MeshPacket& pkt, uint32_t nowMs);
     void handleScheduleSet(const mesh::MeshPacket& pkt, uint32_t nowMs);
     void handleOtaMeta(const mesh::MeshPacket& pkt);
     void handleOtaChunk(const mesh::MeshPacket& pkt, uint32_t nowMs);
@@ -283,11 +353,13 @@ private:
     bool enqueueTx(const mesh::MeshPacket& pkt, bool highPriority);
     void queueOrScheduleOtaStatus(const ota::OtaStatusPlain& st);
     bool sendOtaStatus(const ota::OtaStatusPlain& st);
-    void sendRelayAck(uint32_t commandId,
-                      uint32_t seq,
-                      security::AckExecStatus execStatus,
-                      security::RelayOutputState relayState,
-                      uint8_t gpioReadback);
+    RelayAckResult sendRelayAck(uint32_t commandId,
+                                uint32_t seq,
+                                security::AckExecStatus execStatus,
+                                security::RelayOutputState relayState,
+                                uint8_t gpioReadback,
+                                uint32_t nowMs);
+    void flushPendingRelayAcks(uint32_t nowMs);
     void sendScheduleAck(const security::ScheduleAckPlain& ack);
     void forwardUpstream(const mesh::MeshPacket& pkt);
     void forwardDownstream(const mesh::MeshPacket& pkt);

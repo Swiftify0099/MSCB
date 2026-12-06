@@ -228,23 +228,24 @@ void test_gateway_candidate_pins_valid_and_legacy_rejected() {
     TEST_ASSERT_TRUE(rejected23);
 }
 
-// Tests 3 & 4: Pole GPIO mapping matches EasyEDA diagram (DIO0=33) and catches DIO0=2 mismatch.
+// Tests 3 & 4: Pole GPIO mapping matches owner-locked wiring (DIO0=2, Relay=26) and catches DIO0=33 mismatch.
 void test_pole_easyeda_pin_mapping_and_dio0_regression() {
     const auto& polePins = pole::kConfigurablePoleLoraPins;
     TEST_ASSERT_EQUAL_INT8(5, polePins.nss);
     TEST_ASSERT_EQUAL_INT8(14, polePins.rst);
-    TEST_ASSERT_EQUAL_INT8(33, polePins.dio0);
+    TEST_ASSERT_EQUAL_INT8(2, polePins.dio0);
     TEST_ASSERT_EQUAL_INT8(18, polePins.sck);
     TEST_ASSERT_EQUAL_INT8(19, polePins.miso);
     TEST_ASSERT_EQUAL_INT8(23, polePins.mosi);
+    TEST_ASSERT_EQUAL_INT8(26, POLE_RELAY_PIN);
 
     TEST_ASSERT_TRUE(pole::validatePoleLoraPins(polePins));
     TEST_ASSERT_TRUE(pole::matchesEasyEdaPoleLoraPins(polePins));
 
-    // Catch legacy DIO0=2 mismatch
-    const pole::PoleLoraPins legacyMismatch{5, 14, 2, 18, 19, 23};
-    TEST_ASSERT_FALSE(pole::matchesEasyEdaPoleLoraPins(legacyMismatch));
-    TEST_ASSERT_NOT_EQUAL(2, POLE_LORA_DIO0);
+    // Catch DIO0=33 mismatch against owner-locked DIO0=2
+    const pole::PoleLoraPins wrongDio33{5, 14, 33, 18, 19, 23};
+    TEST_ASSERT_FALSE(pole::matchesEasyEdaPoleLoraPins(wrongDio33));
+    TEST_ASSERT_EQUAL_INT(2, POLE_LORA_DIO0);
 }
 
 // Tests 5, 6, 7, 8, 9, 10, 16, 17, 18:

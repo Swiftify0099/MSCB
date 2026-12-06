@@ -4,19 +4,20 @@
  * @file pole_pins.h
  * @brief Authoritative ESP32 DevKit V1 <-> LoRa SX1278 RA-02 pin definitions for Pole nodes.
  *
- * Physical connections verified against the owner-supplied EasyEDA schematic:
+ * Physical connections verified against owner-locked Pole ESP32 DevKit wiring:
  *   NSS / CS : GPIO 5
  *   RESET    : GPIO 14
- *   DIO0     : GPIO 33
+ *   DIO0     : GPIO 2  (owner-locked; do NOT change)
  *   SCK      : GPIO 18
  *   MISO     : GPIO 19
  *   MOSI     : GPIO 23
+ *   Relay    : GPIO 26 (POLE_RELAY_PIN = 26)
  *   VCC      : 3.3V ONLY (never 5V)
  *   GND      : Common GND
  *
  * Unused RA-02 DIO1-DIO5 pins must remain unassigned unless explicitly required.
- * Build-time overrides via PlatformIO `build_flags` remain supported, but the
- * authoritative defaults below match the EasyEDA schematic.
+ * Build-time overrides via PlatformIO `build_flags` remain supported, with the
+ * authoritative defaults below matching the owner-locked Pole hardware wiring.
  */
 
 #include <stdint.h>
@@ -30,7 +31,7 @@
 #endif
 
 #ifndef POLE_LORA_DIO0
-#define POLE_LORA_DIO0 33
+#define POLE_LORA_DIO0 2
 #endif
 
 #ifndef POLE_LORA_SCK
@@ -94,11 +95,11 @@ struct PoleLoraPins {
     int8_t mosi;
 };
 
-// Authoritative EasyEDA ESP32 DevKit V1 <-> SX1278 RA-02 pinout
+// Authoritative owner-locked ESP32 DevKit V1 <-> SX1278 RA-02 pinout
 constexpr PoleLoraPins kEasyEdaPoleLoraPins = {
     /* nss  */ 5,
     /* rst  */ 14,
-    /* dio0 */ 33,
+    /* dio0 */ 2,
     /* sck  */ 18,
     /* miso */ 19,
     /* mosi */ 23

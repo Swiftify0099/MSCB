@@ -66,11 +66,12 @@ struct ScheduleAckPlain {
 };
 
 enum class AckExecStatus : uint8_t {
-    OK                   = 0,
-    REJECTED_STALE_SEQ   = 1,
-    REJECTED_TARGET      = 2,
-    RELAY_UNCONFIGURED   = 3,
-    INVALID_GPIO         = 4
+    OK                     = 0,
+    REJECTED_STALE_SEQ     = 1,
+    REJECTED_TARGET        = 2,
+    RELAY_UNCONFIGURED     = 3,
+    INVALID_GPIO           = 4,
+    GPIO_READBACK_MISMATCH = 5
 };
 
 enum class RelayOutputState : uint8_t {
@@ -81,6 +82,9 @@ enum class RelayOutputState : uint8_t {
 
 bool parseHexKey128(const std::string& hexStr, uint8_t outKey[kAes128KeyBytes]);
 std::string toHexKey128(const uint8_t key[kAes128KeyBytes]);
+// Safe one-way SHA-256 derived key fingerprint (first 8 bytes / 16 uppercase hex chars; never exposes secret)
+std::string computeKeyFingerprint(const uint8_t key[kAes128KeyBytes]);
+std::string computeKeyFingerprintFromHex(const std::string& hexStr);
 
 void buildMeshAad(mesh::MeshMsgType msgType,
                   uint64_t originId,
@@ -114,6 +118,7 @@ public:
     void clearKey();
     bool isKeyConfigured() const;
     bool hasRawKey() const { return keyConfigured_; }
+    std::string keyFingerprint() const;
     NonceManagerStatus nonceStatus() const { return nonceMgr_.status(); }
     const NonceManager& nonceManager() const { return nonceMgr_; }
 

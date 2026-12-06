@@ -28,6 +28,26 @@ void GatewayApp::begin() {
     otaManager_.begin();
     loraRadio_.begin();
     gatewayMesh_.begin();
+    configStore_.setShowConfigDiagCallback(
+        [](void* ctx) {
+            auto* self = static_cast<GatewayApp*>(ctx);
+            const auto& cfg = self->configStore_.get();
+            const auto nonceSt = self->gatewayMesh_.securityNonceStatus();
+            const bool nonceReady = (nonceSt == security::NonceManagerStatus::READY);
+            Serial.printf(
+                "[GatewayMeshDiag] %s KEY_FINGERPRINT=%s %s NONCE_FAILURE_REASON=%s "
+                "sec_ready=%s ack_rx=%lu ack_auth_fail=%lu ack_unmatched=%lu cmd_timeout=%lu\n",
+                cfg.hasMeshKey() ? "KEY_PRESENT" : "KEY_MISSING",
+                self->gatewayMesh_.keyFingerprint().c_str(),
+                nonceReady ? "NONCE_MANAGER_READY" : "NONCE_MANAGER_FAILED",
+                nonceReady ? "NONE" : security::NonceManager::statusToString(nonceSt),
+                self->gatewayMesh_.isSecurityReady() ? "YES" : "NO",
+                static_cast<unsigned long>(self->gatewayMesh_.ackRxCount()),
+                static_cast<unsigned long>(self->gatewayMesh_.ackAuthFailCount()),
+                static_cast<unsigned long>(self->gatewayMesh_.unmatchedAckCount()),
+                static_cast<unsigned long>(self->gatewayMesh_.commandTimeoutCount()));
+        },
+        this);
     wifiManager_.begin();
     telegramServiceOk_ = telegramService_.begin();
 
@@ -362,12 +382,14 @@ void GatewayApp::loop() {
         const char* loraStateStr = loraRadio_.isReady()
             ? "READY"
             : (loraRadio_.status() == LoraInitStatus::PIN_CONFLICT ? "PIN_CONFLICT" : "INIT_FAILED");
-        Serial.printf("[Health] wifi=%s tg_verified=%s lora=%s beacon_tx=%lu disc_rx=%lu disc_fail=%lu "
+        Serial.printf("[Health] wifi=%s tg_verified=%s lora=%s sec_ready=%s beacon_tx=%lu disc_rx=%lu disc_fail=%lu "
                       "new_pending=%lu reg_persist_fail=%lu tg_notice_ok=%lu tg_notice_fail=%lu "
+                      "ack_rx=%lu ack_auth_fail=%lu ack_unmatched=%lu cmd_timeout=%lu "
                       "mesh_rx=%lu mesh_tx=%lu max_core1_loop=%lu us tg_poll=%lu ms heap=%lu\n",
                       snap.connected ? "UP" : "DOWN",
                       telegramService_.isApiVerified() ? "YES" : "NO",
                       loraStateStr,
+                      gatewayMesh_.isSecurityReady() ? "YES" : "NO",
                       static_cast<unsigned long>(gatewayMesh_.beaconTxCount()),
                       static_cast<unsigned long>(gatewayMesh_.discoveryRxCount()),
                       static_cast<unsigned long>(gatewayMesh_.discoveryDecodeFailCount()),
@@ -375,6 +397,10 @@ void GatewayApp::loop() {
                       static_cast<unsigned long>(poleRegistry_.persistFailureCount()),
                       static_cast<unsigned long>(gatewayMesh_.noticeQueueOkCount()),
                       static_cast<unsigned long>(gatewayMesh_.noticeQueueFailCount()),
+                      static_cast<unsigned long>(gatewayMesh_.ackRxCount()),
+                      static_cast<unsigned long>(gatewayMesh_.ackAuthFailCount()),
+                      static_cast<unsigned long>(gatewayMesh_.unmatchedAckCount()),
+                      static_cast<unsigned long>(gatewayMesh_.commandTimeoutCount()),
                       static_cast<unsigned long>(gatewayMesh_.rxPacketCount()),
                       static_cast<unsigned long>(gatewayMesh_.txPacketCount()),
                       static_cast<unsigned long>(maxLoopDurationUs_),

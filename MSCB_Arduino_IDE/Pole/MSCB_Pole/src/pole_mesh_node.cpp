@@ -40,9 +40,10 @@ void PoleMeshNode::restorePersistedState(mesh::RegStateWire regState,
                                          uint32_t lastSeq,
                                          int8_t persistedDesiredRelayOn,
                                          const PoleSchedule& sched) {
-    regState_        = regState;
-    lastExecutedSeq_ = lastSeq;
-    desiredRelayOn_  = persistedDesiredRelayOn;
+    regState_            = regState;
+    lastExecutedSeq_     = lastSeq;
+    highestProcessedSeq_ = lastSeq;
+    desiredRelayOn_      = persistedDesiredRelayOn;
     scheduler_.setSchedule(sched);
 
     if (desiredRelayOn_ == 0 || desiredRelayOn_ == 1) {
@@ -428,8 +429,10 @@ void PoleMeshNode::evaluateSchedule(uint32_t nowMs) {
     }
     const auto tr = scheduler_.evaluate(true, currentLocalEpochSec(nowMs), tzOffsetSec_);
     if (tr.triggered) {
-        desiredRelayOn_ = tr.turnOn ? 1 : 0;
-        relay_.applyCommand(tr.turnOn);
+        const RelayApplyResult res = relay_.applyCommand(tr.turnOn);
+        if (res.execStatus == security::AckExecStatus::OK) {
+            desiredRelayOn_ = tr.turnOn ? 1 : 0;
+        }
     }
 }
 
@@ -438,6 +441,8 @@ void PoleMeshNode::tick(uint32_t nowMs) {
         lastSelectionMs_ = nowMs;
         evaluateParents(nowMs);
     }
+
+    flushPendingRelayAcks(nowMs);
 
     if (selection_.hasParent) {
         if (discoveryPending_ || (nowMs - lastDiscoveryMs_ >= cfg_.discoveryIntervalMs)) {
@@ -532,13 +537,40 @@ void PoleMeshNode::reportParentTxFailure(uint32_t nowMs) {
     }
 }
 
-void PoleMeshNode::sendRelayAck(uint32_t commandId,
-                                uint32_t seq,
-                                security::AckExecStatus execStatus,
-                                security::RelayOutputState relayState,
-                                uint8_t gpioReadback) {
-    if (!selection_.hasParent || selection_.primaryParentId == 0 || !codec_.isKeyConfigured()) {
-        return;
+void PoleMeshNode::reportTxPacketCompleted(const mesh::MeshPacket& pkt, bool ok, uint32_t nowMs) {
+    if (ok && pkt.msgType == mesh::MeshMsgType::RELAY_ACK && pkt.originId == selfId_) {
+        ++relayAckTxCompleteCount_;
+    }
+    if (!ok && selection_.hasParent && pkt.nextHopId == selection_.primaryParentId) {
+        reportParentTxFailure(nowMs);
+    }
+}
+
+RelayAckResult PoleMeshNode::sendRelayAck(uint32_t commandId,
+                                          uint32_t seq,
+                                          security::AckExecStatus execStatus,
+                                          security::RelayOutputState relayState,
+                                          uint8_t gpioReadback,
+                                          uint32_t nowMs) {
+    if (!selection_.hasParent || selection_.primaryParentId == 0) {
+        ++relayParentUnavailableCount_;
+        emitDiag(PoleDiagEvent::RELAY_ACK_NO_PARENT,
+                 0,
+                 0,
+                 selection_.hopCount,
+                 static_cast<int16_t>(execStatus),
+                 static_cast<uint8_t>(relayState));
+        return RelayAckResult::NO_PARENT;
+    }
+    if (!codec_.isKeyConfigured()) {
+        ++relayAckSealFailCount_;
+        emitDiag(PoleDiagEvent::RELAY_ACK_SEAL_FAILED,
+                 selection_.primaryParentId,
+                 0,
+                 selection_.hopCount,
+                 static_cast<int16_t>(codec_.nonceStatus()),
+                 static_cast<uint8_t>(execStatus));
+        return RelayAckResult::SECURITY_UNAVAILABLE;
     }
 
     security::RelayAckPlain ack;
@@ -560,14 +592,89 @@ void PoleMeshNode::sendRelayAck(uint32_t commandId,
     reply.hopCount    = 0;
     reply.maxHops     = mesh::kMaxMeshHops;
 
-    if (codec_.sealRelayAck(ack,
+    if (!codec_.sealRelayAck(ack,
                              selfId_,
                              mesh::kGatewayNodeId,
                              reply.payload,
                              sizeof(reply.payload),
                              reply.payloadLen)) {
-        if (enqueueTx(reply, true)) {
+        ++relayAckSealFailCount_;
+        emitDiag(PoleDiagEvent::RELAY_ACK_SEAL_FAILED,
+                 selection_.primaryParentId,
+                 0,
+                 selection_.hopCount,
+                 static_cast<int16_t>(codec_.nonceStatus()),
+                 static_cast<uint8_t>(execStatus));
+        return RelayAckResult::SEAL_FAILED;
+    }
+
+    if (enqueueTx(reply, true)) {
+        ++ackSentCount_;
+        ++relayAckQueueSuccessCount_;
+        return RelayAckResult::QUEUED;
+    }
+
+    ++relayAckQueueFullCount_;
+    if (pendingRelayAcks_.size() >= kMaxPendingRelayAckQueue) {
+        pendingRelayAcks_.erase(pendingRelayAcks_.begin());
+        emitDiag(PoleDiagEvent::RELAY_ACK_DROPPED_MAX_RETRIES,
+                 selection_.primaryParentId,
+                 0,
+                 selection_.hopCount,
+                 0,
+                 static_cast<uint8_t>(execStatus));
+    }
+    PendingRelayAckEntry entry;
+    entry.pkt           = reply; // Exact encrypted MeshPacket retained (never re-encrypted)
+    entry.retryCount    = 0;
+    entry.lastAttemptMs = nowMs;
+    pendingRelayAcks_.push_back(entry);
+    emitDiag(PoleDiagEvent::RELAY_ACK_QUEUE_FULL_RETAINED,
+             selection_.primaryParentId,
+             0,
+             selection_.hopCount,
+             static_cast<int16_t>(pendingRelayAcks_.size()),
+             static_cast<uint8_t>(execStatus));
+    return RelayAckResult::DEFERRED_QUEUE_FULL;
+}
+
+void PoleMeshNode::flushPendingRelayAcks(uint32_t nowMs) {
+    if (pendingRelayAcks_.empty()) {
+        return;
+    }
+    if (!selection_.hasParent || selection_.primaryParentId == 0) {
+        return;
+    }
+    while (!pendingRelayAcks_.empty()) {
+        PendingRelayAckEntry& front = pendingRelayAcks_.front();
+        // Update routing next-hop only if parent changed; encrypted payload & IV remain untouched
+        front.pkt.nextHopId = selection_.primaryParentId;
+        if (enqueueTx(front.pkt, true)) {
             ++ackSentCount_;
+            ++relayAckQueueSuccessCount_;
+            emitDiag(PoleDiagEvent::RELAY_ACK_RETRY_QUEUED,
+                     selection_.primaryParentId,
+                     0,
+                     selection_.hopCount,
+                     static_cast<int16_t>(front.retryCount),
+                     static_cast<uint8_t>(regState_));
+            pendingRelayAcks_.erase(pendingRelayAcks_.begin());
+            continue;
+        }
+        if (front.lastAttemptMs == 0 || (nowMs - front.lastAttemptMs >= 50UL)) {
+            front.lastAttemptMs = nowMs;
+            ++front.retryCount;
+        }
+        if (front.retryCount >= kMaxPendingRelayAckRetries) {
+            emitDiag(PoleDiagEvent::RELAY_ACK_DROPPED_MAX_RETRIES,
+                     selection_.primaryParentId,
+                     0,
+                     selection_.hopCount,
+                     static_cast<int16_t>(front.retryCount),
+                     static_cast<uint8_t>(regState_));
+            pendingRelayAcks_.erase(pendingRelayAcks_.begin());
+        } else {
+            break;
         }
     }
 }
@@ -832,54 +939,229 @@ void PoleMeshNode::handleOtaVerifyAck(const mesh::MeshPacket& pkt, uint32_t nowM
     }
 }
 
-void PoleMeshNode::handleRelayCommand(const mesh::MeshPacket& pkt) {
-    if (!codec_.isKeyConfigured()) {
+void PoleMeshNode::handleRelayCommand(const mesh::MeshPacket& pkt, uint32_t nowMs) {
+    // 1. Validate packet message type
+    if (pkt.msgType != mesh::MeshMsgType::RELAY_CMD) {
         ++securityRejectCount_;
+        lastSecurityRejectReason_ = "INVALID_MSG_TYPE";
+        emitDiag(PoleDiagEvent::RELAY_CMD_REJECTED_ROUTE, pkt.originId, 0, pkt.hopCount, 0, static_cast<uint8_t>(regState_));
+        return;
+    }
+    ++relayCmdRxCount_;
+
+    // 2. Verify packet origin is Gateway
+    if (pkt.originId != mesh::kGatewayNodeId) {
+        ++securityRejectCount_;
+        lastSecurityRejectReason_ = "INVALID_ORIGIN";
+        emitDiag(PoleDiagEvent::RELAY_CMD_REJECTED_TARGET, pkt.originId, 0, pkt.hopCount, 0, static_cast<uint8_t>(regState_));
         return;
     }
 
+    // 3. Verify final destination is this exact Pole
+    if (pkt.finalDestId != selfId_) {
+        ++securityRejectCount_;
+        lastSecurityRejectReason_ = "FINAL_DEST_MISMATCH";
+        emitDiag(PoleDiagEvent::RELAY_CMD_REJECTED_TARGET, pkt.finalDestId, 0, pkt.hopCount, 0, static_cast<uint8_t>(regState_));
+        return;
+    }
+
+    // 4. Unwrap and validate the route envelope
     mesh::RouteEnvelope env;
-    const uint8_t* sealed = pkt.payload;
-    uint8_t sealedLen     = pkt.payloadLen;
-    if (mesh::unwrapRouteEnvelope(pkt.payload, pkt.payloadLen, env)) {
-        sealed    = env.innerPayload;
-        sealedLen = env.innerLen;
+    if (!mesh::unwrapRouteEnvelope(pkt.payload, pkt.payloadLen, env) ||
+        env.routeCursor >= env.routeLen ||
+        static_cast<uint8_t>(env.routeCursor + 1) != env.routeLen ||
+        env.hops[env.routeCursor] != selfId_) {
+        ++securityRejectCount_;
+        lastSecurityRejectReason_ = "INVALID_ROUTE_ENVELOPE";
+        emitDiag(PoleDiagEvent::RELAY_CMD_REJECTED_ROUTE, pkt.originId, 0, pkt.hopCount, 0, static_cast<uint8_t>(regState_));
+        return;
+    }
+
+    // 5. Verify AES-GCM authentication (reject missing key / non-ready NonceManager / bad tag)
+    if (!codec_.isKeyConfigured()) {
+        ++securityRejectCount_;
+        ++relayCmdAuthFailCount_;
+        lastSecurityRejectReason_ = codec_.hasRawKey() ? "NONCE_MANAGER_NOT_READY" : "KEY_MISSING";
+        emitDiag(PoleDiagEvent::RELAY_CMD_REJECTED_NO_KEY,
+                 pkt.originId,
+                 0,
+                 pkt.hopCount,
+                 static_cast<int16_t>(codec_.nonceStatus()),
+                 static_cast<uint8_t>(regState_));
+        return;
     }
 
     security::RelayCommandPlain cmd;
-    if (!codec_.openRelayCommand(sealed, sealedLen, pkt.originId, pkt.finalDestId, cmd)) {
+    if (!codec_.openRelayCommand(env.innerPayload, env.innerLen, pkt.originId, pkt.finalDestId, cmd)) {
         ++securityRejectCount_;
+        ++relayCmdAuthFailCount_;
+        lastSecurityRejectReason_ = "AES_GCM_AUTH_FAILED";
+        emitDiag(PoleDiagEvent::RELAY_CMD_REJECTED_AUTH_FAIL,
+                 pkt.originId,
+                 0,
+                 pkt.hopCount,
+                 static_cast<int16_t>(codec_.nonceStatus()),
+                 static_cast<uint8_t>(regState_));
         return;
     }
 
-    if (pkt.originId != mesh::kGatewayNodeId || cmd.targetPoleId != selfId_) {
+    // 6. Verify authenticated targetPoleId equals this Pole ID
+    if (cmd.targetPoleId != selfId_) {
         ++securityRejectCount_;
+        lastSecurityRejectReason_ = "TARGET_POLE_MISMATCH";
+        emitDiag(PoleDiagEvent::RELAY_CMD_REJECTED_TARGET,
+                 cmd.targetPoleId,
+                 0,
+                 pkt.hopCount,
+                 0,
+                 static_cast<uint8_t>(regState_));
         sendRelayAck(cmd.commandId,
                      cmd.seq,
                      security::AckExecStatus::REJECTED_TARGET,
                      relay_.currentState(),
-                     relay_.readbackLevel());
+                     relay_.readbackLevel(),
+                     nowMs);
         return;
     }
 
-    if (cmd.seq <= lastExecutedSeq_) {
+    // 7. Validate command ID, SEQ, and action
+    if (cmd.commandId == 0 || cmd.seq == 0 || cmd.action > 1) {
+        ++securityRejectCount_;
+        lastSecurityRejectReason_ = "INVALID_CMD_FIELDS";
+        emitDiag(PoleDiagEvent::RELAY_CMD_REJECTED_TARGET,
+                 cmd.targetPoleId,
+                 0,
+                 pkt.hopCount,
+                 0,
+                 static_cast<uint8_t>(regState_));
+        if (cmd.commandId != 0 && cmd.seq != 0) {
+            sendRelayAck(cmd.commandId,
+                         cmd.seq,
+                         security::AckExecStatus::REJECTED_TARGET,
+                         relay_.currentState(),
+                         relay_.readbackLevel(),
+                         nowMs);
+        }
+        return;
+    }
+
+    // 8. Check duplicate / conflicting / stale command
+    if (hasLastRelayCmd_ && cmd.commandId == lastRelayCommandId_ && cmd.seq == lastRelayCmdSeq_) {
+        if (cmd.action == lastRelayCmdAction_) {
+            // Identical retransmission: resend previously stored result without re-executing GPIO
+            emitDiag(PoleDiagEvent::RELAY_CMD_DUPLICATE_RESEND,
+                     selfId_,
+                     0,
+                     selection_.hopCount,
+                     static_cast<int16_t>(lastRelayGpioReadback_),
+                     static_cast<uint8_t>(lastRelayExecStatus_));
+            sendRelayAck(cmd.commandId,
+                         cmd.seq,
+                         lastRelayExecStatus_,
+                         lastRelayAckState_,
+                         lastRelayGpioReadback_,
+                         nowMs);
+            return;
+        }
+        // Conflicting duplicate (same commandId & seq, different action)
         ++staleSeqRejectCount_;
+        emitDiag(PoleDiagEvent::RELAY_CMD_REJECTED_STALE_SEQ,
+                 selfId_,
+                 0,
+                 selection_.hopCount,
+                 0,
+                 static_cast<uint8_t>(regState_));
         sendRelayAck(cmd.commandId,
                      cmd.seq,
                      security::AckExecStatus::REJECTED_STALE_SEQ,
                      relay_.currentState(),
-                     relay_.readbackLevel());
+                     relay_.readbackLevel(),
+                     nowMs);
         return;
     }
 
-    lastExecutedSeq_ = cmd.seq;
-    desiredRelayOn_  = cmd.action ? 1 : 0;
+    if (hasLastRelayCmd_ &&
+        ((cmd.commandId == lastRelayCommandId_ && cmd.seq != lastRelayCmdSeq_) ||
+         (cmd.seq == lastRelayCmdSeq_ && cmd.commandId != lastRelayCommandId_))) {
+        // Conflicting duplicate command ID or SEQ reuse
+        ++staleSeqRejectCount_;
+        emitDiag(PoleDiagEvent::RELAY_CMD_REJECTED_STALE_SEQ,
+                 selfId_,
+                 0,
+                 selection_.hopCount,
+                 0,
+                 static_cast<uint8_t>(regState_));
+        sendRelayAck(cmd.commandId,
+                     cmd.seq,
+                     security::AckExecStatus::REJECTED_STALE_SEQ,
+                     relay_.currentState(),
+                     relay_.readbackLevel(),
+                     nowMs);
+        return;
+    }
+
+    if (cmd.seq <= highestProcessedSeq_) {
+        ++staleSeqRejectCount_;
+        emitDiag(PoleDiagEvent::RELAY_CMD_REJECTED_STALE_SEQ,
+                 selfId_,
+                 0,
+                 selection_.hopCount,
+                 0,
+                 static_cast<uint8_t>(regState_));
+        sendRelayAck(cmd.commandId,
+                     cmd.seq,
+                     security::AckExecStatus::REJECTED_STALE_SEQ,
+                     relay_.currentState(),
+                     relay_.readbackLevel(),
+                     nowMs);
+        return;
+    }
+
+    // 9-11. Check Relay GPIO & explicit polarity configuration, execute only if valid, and read actual GPIO level
     const RelayApplyResult applied = relay_.applyCommand(cmd.action != 0);
+
+    // Preserve monotonic SEQ & duplicate protection even when hardware execution is rejected
+    highestProcessedSeq_   = cmd.seq;
+    hasLastRelayCmd_       = true;
+    lastRelayCommandId_    = cmd.commandId;
+    lastRelayCmdSeq_       = cmd.seq;
+    lastRelayCmdAction_    = cmd.action;
+    lastRelayExecStatus_   = applied.execStatus;
+    lastRelayAckState_     = applied.relayState;
+    lastRelayGpioReadback_ = applied.gpioReadback;
+
+    if (applied.execStatus == security::AckExecStatus::OK) {
+        lastExecutedSeq_ = cmd.seq;
+        desiredRelayOn_  = cmd.action ? 1 : 0;
+        ++relayExecSuccessCount_;
+        emitDiag(PoleDiagEvent::RELAY_CMD_EXEC_OK,
+                 selfId_,
+                 0,
+                 selection_.hopCount,
+                 static_cast<int16_t>(applied.gpioReadback),
+                 static_cast<uint8_t>(applied.relayState));
+    } else {
+        ++relayExecFailCount_;
+        if (!relay_.isPolarityConfirmed()) {
+            desiredRelayOn_ = -1;
+        }
+        emitDiag(applied.execStatus == security::AckExecStatus::RELAY_UNCONFIGURED
+                     ? PoleDiagEvent::RELAY_CMD_UNCONFIGURED
+                     : PoleDiagEvent::RELAY_CMD_EXEC_FAILED,
+                 selfId_,
+                 0,
+                 selection_.hopCount,
+                 static_cast<int16_t>(applied.gpioReadback),
+                 static_cast<uint8_t>(applied.execStatus));
+    }
+
+    // 12. Generate authenticated destination RELAY_ACK
     sendRelayAck(cmd.commandId,
                  cmd.seq,
                  applied.execStatus,
                  applied.relayState,
-                 applied.gpioReadback);
+                 applied.gpioReadback,
+                 nowMs);
 }
 
 void PoleMeshNode::handleScheduleSet(const mesh::MeshPacket& pkt, uint32_t nowMs) {
@@ -969,7 +1251,7 @@ void PoleMeshNode::handleLocalDestination(const mesh::MeshPacket& pkt,
     }
 
     if (pkt.msgType == mesh::MeshMsgType::RELAY_CMD) {
-        handleRelayCommand(pkt);
+        handleRelayCommand(pkt, nowMs);
         return;
     }
 

@@ -145,52 +145,80 @@ bool CommandManager::markSendFailed(uint32_t commandId, const std::string& reaso
 bool CommandManager::onAckReceived(const security::RelayAckPlain& ack,
                                    uint32_t nowMs,
                                    PoleCommandRecord& outUpdated) {
+    AckMatchOutcome ignored = AckMatchOutcome::UNKNOWN_COMMAND_ID;
+    return onAckReceived(ack, nowMs, outUpdated, ignored);
+}
+
+bool CommandManager::onAckReceived(const security::RelayAckPlain& ack,
+                                   uint32_t nowMs,
+                                   PoleCommandRecord& outUpdated,
+                                   AckMatchOutcome& outOutcome) {
+    outOutcome = AckMatchOutcome::UNKNOWN_COMMAND_ID;
     for (auto& r : records_) {
-        if (r.targetPoleId == ack.poleId &&
-            r.commandId == ack.commandId &&
-            r.seq == ack.seq) {
-            // Reject stale/outdated ACKs if this command was already superseded
-            if (r.status == CommandStatus::SUPERSEDED) {
-                return false;
-            }
-            if (r.status != CommandStatus::SENT_AWAITING_ACK &&
-                r.status != CommandStatus::TIMEOUT) {
-                return false;
-            }
+        if (r.commandId != ack.commandId) {
+            continue;
+        }
+        if (r.targetPoleId != ack.poleId) {
+            outOutcome = AckMatchOutcome::POLE_ID_MISMATCH;
+            return false;
+        }
+        if (r.seq != ack.seq) {
+            outOutcome = AckMatchOutcome::SEQ_MISMATCH;
+            return false;
+        }
+        // Reject stale/outdated ACKs if this command was already superseded
+        if (r.status == CommandStatus::SUPERSEDED) {
+            outOutcome = AckMatchOutcome::REJECTED_SUPERSEDED;
+            return false;
+        }
+        if (r.status != CommandStatus::SENT_AWAITING_ACK &&
+            r.status != CommandStatus::TIMEOUT) {
+            outOutcome = AckMatchOutcome::REJECTED_ALREADY_COMPLETED;
+            return false;
+        }
 
-            r.completedMs   = nowMs;
-            r.gpioReadback  = ack.gpioReadback;
+        r.completedMs   = nowMs;
+        r.gpioReadback  = ack.gpioReadback;
+
+        const auto execSt = static_cast<security::AckExecStatus>(ack.execStatus);
+        if (execSt == security::AckExecStatus::OK) {
             r.confirmedRelay = static_cast<security::RelayOutputState>(ack.actualRelayState);
-
-            const auto execSt = static_cast<security::AckExecStatus>(ack.execStatus);
-            if (execSt == security::AckExecStatus::OK) {
-                if (ack.actualRelayState == static_cast<uint8_t>(security::RelayOutputState::ON)) {
-                    r.status = CommandStatus::CONFIRMED_ON;
-                    r.detail = "Confirmed ON by destination Pole";
-                } else if (ack.actualRelayState == static_cast<uint8_t>(security::RelayOutputState::OFF)) {
-                    r.status = CommandStatus::CONFIRMED_OFF;
-                    r.detail = "Confirmed OFF by destination Pole";
-                } else {
-                    r.status = CommandStatus::FAILED;
-                    r.detail = "Destination ACK reported unknown relay state";
-                }
-            } else if (execSt == security::AckExecStatus::REJECTED_STALE_SEQ) {
-                r.status = CommandStatus::FAILED;
-                r.detail = "Rejected by Pole (stale/superseded SEQ)";
-            } else if (execSt == security::AckExecStatus::RELAY_UNCONFIGURED) {
-                r.status = CommandStatus::FAILED;
-                r.detail = "Relay polarity unconfirmed on Pole hardware";
-            } else if (execSt == security::AckExecStatus::INVALID_GPIO) {
-                r.status = CommandStatus::FAILED;
-                r.detail = "Configured Relay GPIO is invalid for Pole MCU";
+            if (ack.actualRelayState == static_cast<uint8_t>(security::RelayOutputState::ON)) {
+                r.status = CommandStatus::CONFIRMED_ON;
+                r.detail = "Confirmed ON by destination Pole";
+            } else if (ack.actualRelayState == static_cast<uint8_t>(security::RelayOutputState::OFF)) {
+                r.status = CommandStatus::CONFIRMED_OFF;
+                r.detail = "Confirmed OFF by destination Pole";
             } else {
                 r.status = CommandStatus::FAILED;
-                r.detail = "Target Pole rejected command";
+                r.confirmedRelay = security::RelayOutputState::UNKNOWN;
+                r.detail = "Destination ACK reported unknown relay state";
             }
-
-            outUpdated = r;
-            return true;
+        } else if (execSt == security::AckExecStatus::REJECTED_STALE_SEQ) {
+            r.status = CommandStatus::FAILED;
+            r.confirmedRelay = static_cast<security::RelayOutputState>(ack.actualRelayState);
+            r.detail = "Rejected by Pole (stale/superseded SEQ)";
+        } else if (execSt == security::AckExecStatus::RELAY_UNCONFIGURED) {
+            r.status = CommandStatus::FAILED;
+            r.confirmedRelay = security::RelayOutputState::UNKNOWN;
+            r.detail = "Relay polarity unconfirmed on Pole hardware";
+        } else if (execSt == security::AckExecStatus::INVALID_GPIO) {
+            r.status = CommandStatus::FAILED;
+            r.confirmedRelay = security::RelayOutputState::UNKNOWN;
+            r.detail = "Configured Relay GPIO is invalid for Pole MCU";
+        } else if (execSt == security::AckExecStatus::GPIO_READBACK_MISMATCH) {
+            r.status = CommandStatus::FAILED;
+            r.confirmedRelay = security::RelayOutputState::UNKNOWN;
+            r.detail = "GPIO26 readback mismatch (physical output unverified)";
+        } else {
+            r.status = CommandStatus::FAILED;
+            r.confirmedRelay = security::RelayOutputState::UNKNOWN;
+            r.detail = "Target Pole rejected command";
         }
+
+        outUpdated = r;
+        outOutcome = AckMatchOutcome::MATCHED;
+        return true;
     }
     return false;
 }
@@ -202,7 +230,9 @@ std::vector<PoleCommandRecord> CommandManager::checkTimeouts(uint32_t nowMs, uin
             (nowMs - r.sentMs) >= ackTimeoutMs) {
             r.status = CommandStatus::TIMEOUT;
             r.completedMs = nowMs;
-            r.detail = "Command Timeout (no destination Pole ACK)";
+            r.confirmedRelay = security::RelayOutputState::UNKNOWN;
+            r.gpioReadback = 0xFF;
+            r.detail = "Destination ACK not received — physical relay state unknown.";
             timedOut.push_back(r);
         }
     }
