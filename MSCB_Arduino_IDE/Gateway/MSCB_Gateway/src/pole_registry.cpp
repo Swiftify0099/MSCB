@@ -1,0 +1,482 @@
+#include "pole_registry.h"
+
+#include <algorithm>
+#include <cctype>
+
+namespace mscb {
+
+void PoleRegistry::clear() {
+    records_.clear();
+}
+
+const PoleRecord* PoleRegistry::find(uint64_t poleId) const {
+    for (const auto& r : records_) {
+        if (r.poleId == poleId) {
+            return &r;
+        }
+    }
+    return nullptr;
+}
+
+PoleRecord* PoleRegistry::findMutable(uint64_t poleId) {
+    for (auto& r : records_) {
+        if (r.poleId == poleId) {
+            return &r;
+        }
+    }
+    return nullptr;
+}
+
+std::vector<PoleRecord> PoleRegistry::listByState(PoleRegState state) const {
+    std::vector<PoleRecord> out;
+    for (const auto& r : records_) {
+        if (r.state == state) {
+            out.push_back(r);
+        }
+    }
+    return out;
+}
+
+std::vector<PoleRecord> PoleRegistry::getChildrenOf(uint64_t parentId, bool activeOnly) const {
+    std::vector<PoleRecord> out;
+    for (const auto& r : records_) {
+        if (activeOnly && r.state != PoleRegState::ACTIVE) {
+            continue;
+        }
+        if (r.parentId == parentId) {
+            out.push_back(r);
+        }
+    }
+    return out;
+}
+
+std::vector<PoleRecord> PoleRegistry::getDescendantsOf(uint64_t rootParentId, bool activeOnly) const {
+    std::vector<PoleRecord> out;
+    std::vector<uint64_t> queue;
+    queue.push_back(rootParentId);
+
+    size_t head = 0;
+    while (head < queue.size() && out.size() < records_.size()) {
+        const uint64_t curr = queue[head++];
+        const auto directChildren = getChildrenOf(curr, activeOnly);
+        for (const auto& c : directChildren) {
+            // Guard against cycles
+            bool already = (c.poleId == rootParentId);
+            for (const auto& existing : out) {
+                if (existing.poleId == c.poleId) {
+                    already = true;
+                    break;
+                }
+            }
+            if (!already) {
+                out.push_back(c);
+                queue.push_back(c.poleId);
+            }
+        }
+    }
+    return out;
+}
+
+bool PoleRegistry::updateRelayFeedback(uint64_t poleId, uint32_t seq, uint8_t confirmedRelayState) {
+    PoleRecord* rec = findMutable(poleId);
+    if (!rec) return false;
+    if (seq > rec->lastCmdSeq) {
+        rec->lastCmdSeq = seq;
+    }
+    rec->confirmedRelayState = confirmedRelayState;
+    return true;
+}
+
+bool PoleRegistry::updateHeartbeatTelemetry(const mesh::HeartbeatPayload& hb,
+                                            uint32_t nowMs,
+                                            uint32_t nowEpochSec) {
+    PoleRecord* rec = findMutable(hb.poleId);
+    if (!rec) return false;
+
+    if (hb.parentId != 0 && hb.parentId != rec->poleId) {
+        const bool parentValid =
+            (hb.parentId == mesh::kGatewayNodeId) ||
+            (find(hb.parentId) != nullptr && find(hb.parentId)->state == PoleRegState::ACTIVE);
+        if (parentValid && !wouldCreateCycle(rec->poleId, hb.parentId)) {
+            rec->parentId = hb.parentId;
+        }
+    }
+    rec->hopCount            = hb.hopCount;
+    rec->rssi                = hb.parentRssi;
+    rec->snrX4               = hb.parentSnrX4;
+    rec->linkScore           = hb.linkScore;
+    rec->lastSeenMs          = nowMs;
+    rec->confirmedRelayState = hb.relayState;
+    if (hb.lastExecutedSeq > rec->lastCmdSeq) {
+        rec->lastCmdSeq = hb.lastExecutedSeq;
+    }
+    rec->poleTimeValid        = (hb.timeValid != 0);
+    rec->currentVoltageStatus = hb.voltageStatus;
+
+    if (hb.voltageStatus == static_cast<uint8_t>(mesh::VoltageSensorStatus::VALID)) {
+        rec->currentVoltageValid      = true;
+        rec->currentVoltageDeciV      = hb.voltageDeciV;
+        rec->currentVoltageEpochSec   = nowEpochSec;
+        rec->lastKnownVoltageValid    = true;
+        rec->lastKnownVoltageDeciV    = hb.voltageDeciV;
+        rec->lastKnownVoltageEpochSec = (nowEpochSec > hb.lastValidVoltAgeSec)
+            ? (nowEpochSec - hb.lastValidVoltAgeSec)
+            : nowEpochSec;
+    } else {
+        rec->currentVoltageValid = false;
+        rec->currentVoltageDeciV = 0;
+    }
+    return true;
+}
+
+bool PoleRegistry::setPoleSchedule(uint64_t poleId, const PoleSchedule& sched, uint32_t nextSchedSeq) {
+    PoleRecord* rec = findMutable(poleId);
+    if (!rec || rec->state != PoleRegState::ACTIVE) {
+        return false;
+    }
+    rec->schedule = sched;
+    rec->schedule.scheduleSeq = nextSchedSeq;
+    return true;
+}
+
+void PoleRegistry::applyReportMetrics(PoleRecord& rec,
+                                      const mesh::DiscoveryReportPayload& report,
+                                      uint32_t nowMs) {
+    rec.recommendedParentId = report.selectedParentId != 0
+        ? report.selectedParentId
+        : mesh::kGatewayNodeId;
+    rec.backupParentId = report.backupParentId;
+    rec.hopCount       = report.hopCount;
+    rec.rssi           = report.parentRssi;
+    rec.snrX4          = report.parentSnrX4;
+    rec.linkScore      = report.parentLinkScore;
+    rec.pathScore      = report.pathScore;
+    rec.lastSeenMs     = nowMs;
+
+    rec.candidates.clear();
+    for (uint8_t i = 0; i < report.candidateCount && i < mesh::kMaxCandidatesInRpt; ++i) {
+        CandidateParentInfo c;
+        c.nodeId    = report.candidates[i].nodeId;
+        c.hopCount  = report.candidates[i].hopCount;
+        c.linkScore = report.candidates[i].linkScore;
+        c.rssi      = report.candidates[i].rssi;
+        c.snrX4     = report.candidates[i].snrX4;
+        rec.candidates.push_back(c);
+    }
+}
+
+DiscoveryOutcome PoleRegistry::onDiscoveryReport(const mesh::DiscoveryReportPayload& report,
+                                                 uint32_t nowMs) {
+    if (report.poleId <= mesh::kGatewayNodeId) {
+        return DiscoveryOutcome::IGNORED_INVALID;
+    }
+
+    PoleRecord* existing = findMutable(report.poleId);
+    if (existing == nullptr) {
+        PoleRecord rec;
+        rec.poleId = report.poleId;
+        rec.state = PoleRegState::PENDING;
+        rec.parentId = report.selectedParentId != 0
+            ? report.selectedParentId
+            : mesh::kGatewayNodeId;
+        applyReportMetrics(rec, report, nowMs);
+        records_.push_back(rec);
+        return DiscoveryOutcome::NEW_PENDING;
+    }
+
+    applyReportMetrics(*existing, report, nowMs);
+
+    switch (existing->state) {
+        case PoleRegState::PENDING:
+            return DiscoveryOutcome::UPDATED_PENDING;
+
+        case PoleRegState::ACTIVE: {
+            // Update active routing parent if the Pole recovered via a valid loop-free active parent
+            const uint64_t reportedParent = report.selectedParentId;
+            if (reportedParent != 0 && reportedParent != existing->poleId) {
+                const bool parentValid =
+                    (reportedParent == mesh::kGatewayNodeId) ||
+                    (find(reportedParent) != nullptr &&
+                     find(reportedParent)->state == PoleRegState::ACTIVE);
+                if (parentValid && !wouldCreateCycle(existing->poleId, reportedParent)) {
+                    existing->parentId = reportedParent;
+                }
+            }
+            return DiscoveryOutcome::UPDATED_ACTIVE;
+        }
+
+        case PoleRegState::DELETED:
+            // Preserve DELETED state — NEVER automatically re-activate!
+            existing->redetectedAfterDelete = true;
+            return DiscoveryOutcome::REDETECTED_DELETED;
+    }
+    return DiscoveryOutcome::IGNORED_INVALID;
+}
+
+bool PoleRegistry::validateNameAndLocation(const std::string& name,
+                                           const std::string& location,
+                                           std::string& outError) const {
+    if (name.empty() || name.size() > kMaxPoleNameLen) {
+        outError = "Pole Name must be 1-32 characters.";
+        return false;
+    }
+    if (location.empty() || location.size() > kMaxPoleLocationLen) {
+        outError = "Pole Location must be 1-48 characters.";
+        return false;
+    }
+    for (unsigned char ch : name) {
+        if (ch < 0x20 || ch == 0x7F) {
+            outError = "Pole Name contains invalid control characters.";
+            return false;
+        }
+    }
+    for (unsigned char ch : location) {
+        if (ch < 0x20 || ch == 0x7F) {
+            outError = "Pole Location contains invalid control characters.";
+            return false;
+        }
+    }
+    return true;
+}
+
+bool PoleRegistry::wouldCreateCycle(uint64_t poleId, uint64_t candidateParentId) const {
+    if (candidateParentId == poleId) {
+        return true;
+    }
+    uint64_t curr = candidateParentId;
+    size_t steps = 0;
+    while (curr != mesh::kGatewayNodeId && curr != 0) {
+        if (curr == poleId) {
+            return true;
+        }
+        const PoleRecord* parentRec = find(curr);
+        if (parentRec == nullptr) {
+            break;
+        }
+        curr = parentRec->parentId;
+        if (++steps > records_.size() + 2) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool PoleRegistry::validateParentChoice(uint64_t poleId,
+                                        uint64_t parentId,
+                                        std::string& outError) const {
+    if (parentId == mesh::kGatewayNodeId) {
+        return true;
+    }
+    if (parentId == poleId) {
+        outError = "A Pole cannot be its own Parent.";
+        return false;
+    }
+    const PoleRecord* parentRec = find(parentId);
+    if (parentRec == nullptr || parentRec->state != PoleRegState::ACTIVE) {
+        outError = "Selected Parent must be Gateway or an Active Registered Pole.";
+        return false;
+    }
+    if (wouldCreateCycle(poleId, parentId)) {
+        outError = "Selected Parent would create a routing loop.";
+        return false;
+    }
+    return true;
+}
+
+bool PoleRegistry::registerPendingPole(uint64_t poleId,
+                                       const std::string& name,
+                                       const std::string& location,
+                                       uint64_t selectedParentId,
+                                       uint32_t epochSec,
+                                       std::string& outError) {
+    PoleRecord* rec = findMutable(poleId);
+    if (rec == nullptr) {
+        outError = "Pole ID not found in registry.";
+        return false;
+    }
+    if (rec->state == PoleRegState::ACTIVE) {
+        outError = "Duplicate protection: Pole is already Active.";
+        return false;
+    }
+    if (rec->state == PoleRegState::DELETED) {
+        outError = "Pole is Marked Deleted. Use Restore or Re-register from Deleted Poles.";
+        return false;
+    }
+    if (!validateNameAndLocation(name, location, outError)) {
+        return false;
+    }
+    if (!validateParentChoice(poleId, selectedParentId, outError)) {
+        return false;
+    }
+
+    rec->name               = name;
+    rec->location           = location;
+    rec->parentId           = selectedParentId;
+    rec->state              = PoleRegState::ACTIVE;
+    rec->registeredEpochSec = epochSec;
+    rec->deletedEpochSec    = 0;
+    rec->redetectedAfterDelete = false;
+    rec->pendingNotified    = false;
+    rec->redetectNotified   = false;
+    return true;
+}
+
+bool PoleRegistry::deletePole(uint64_t poleId, uint32_t epochSec, std::string& outError) {
+    PoleRecord* rec = findMutable(poleId);
+    if (rec == nullptr) {
+        outError = "Pole ID not found.";
+        return false;
+    }
+    if (rec->state == PoleRegState::DELETED) {
+        outError = "Pole is already Deleted.";
+        return false;
+    }
+
+    rec->state                 = PoleRegState::DELETED;
+    rec->deletedEpochSec       = epochSec;
+    rec->redetectedAfterDelete = false;
+    rec->pendingNotified       = false;
+    rec->redetectNotified      = false;
+    return true;
+}
+
+bool PoleRegistry::restoreDeletedPole(uint64_t poleId, uint32_t epochSec, std::string& outError) {
+    PoleRecord* rec = findMutable(poleId);
+    if (rec == nullptr) {
+        outError = "Pole ID not found.";
+        return false;
+    }
+    if (rec->state == PoleRegState::ACTIVE) {
+        outError = "Duplicate protection: Pole is already Active.";
+        return false;
+    }
+    if (rec->state != PoleRegState::DELETED) {
+        outError = "Only Deleted Poles can be restored.";
+        return false;
+    }
+
+    uint64_t targetParent = rec->parentId;
+    std::string dummyErr;
+    if (!validateParentChoice(poleId, targetParent, dummyErr)) {
+        // Fallback to best currently detected valid parent or Gateway
+        if (validateParentChoice(poleId, rec->recommendedParentId, dummyErr)) {
+            targetParent = rec->recommendedParentId;
+        } else {
+            targetParent = mesh::kGatewayNodeId;
+        }
+    }
+
+    if (rec->name.empty() || rec->location.empty()) {
+        outError = "Previous registration details incomplete; use Re-register.";
+        return false;
+    }
+
+    rec->parentId              = targetParent;
+    rec->state                 = PoleRegState::ACTIVE;
+    rec->registeredEpochSec    = epochSec;
+    rec->redetectedAfterDelete = false;
+    rec->redetectNotified      = false;
+    return true;
+}
+
+bool PoleRegistry::reregisterDeletedPole(uint64_t poleId,
+                                         const std::string& name,
+                                         const std::string& location,
+                                         uint64_t selectedParentId,
+                                         uint32_t epochSec,
+                                         std::string& outError) {
+    PoleRecord* rec = findMutable(poleId);
+    if (rec == nullptr) {
+        outError = "Pole ID not found.";
+        return false;
+    }
+    if (rec->state == PoleRegState::ACTIVE) {
+        outError = "Duplicate protection: Pole is already Active.";
+        return false;
+    }
+    if (rec->state != PoleRegState::DELETED) {
+        outError = "Only Deleted Poles can be re-registered via this path.";
+        return false;
+    }
+    if (!validateNameAndLocation(name, location, outError)) {
+        return false;
+    }
+    if (!validateParentChoice(poleId, selectedParentId, outError)) {
+        return false;
+    }
+
+    rec->name                  = name;
+    rec->location              = location;
+    rec->parentId              = selectedParentId;
+    rec->state                 = PoleRegState::ACTIVE;
+    rec->registeredEpochSec    = epochSec;
+    rec->deletedEpochSec       = 0;
+    rec->redetectedAfterDelete = false;
+    rec->redetectNotified      = false;
+    return true;
+}
+
+bool PoleRegistry::markPendingNotified(uint64_t poleId) {
+    PoleRecord* rec = findMutable(poleId);
+    if (!rec) return false;
+    rec->pendingNotified = true;
+    return true;
+}
+
+bool PoleRegistry::markRedetectNotified(uint64_t poleId) {
+    PoleRecord* rec = findMutable(poleId);
+    if (!rec) return false;
+    rec->redetectNotified = true;
+    return true;
+}
+
+bool PoleRegistry::computeRouteTo(uint64_t targetPoleId, std::vector<uint64_t>& outRouteHops) const {
+    outRouteHops.clear();
+    const PoleRecord* target = find(targetPoleId);
+    if (!target) {
+        return false;
+    }
+
+    std::vector<uint64_t> reversed;
+    uint64_t curr = targetPoleId;
+    size_t depth = 0;
+
+    while (curr != mesh::kGatewayNodeId && curr != 0) {
+        if (depth >= mesh::kMaxMeshHops) {
+            return false;
+        }
+        const PoleRecord* rec = find(curr);
+        if (!rec) {
+            return false;
+        }
+        // Prevent routing through a Deleted intermediate parent
+        if (curr != targetPoleId && rec->state != PoleRegState::ACTIVE) {
+            return false;
+        }
+        reversed.push_back(curr);
+        curr = rec->parentId;
+        ++depth;
+    }
+
+    if (curr != mesh::kGatewayNodeId || reversed.empty()) {
+        return false;
+    }
+
+    outRouteHops.assign(reversed.rbegin(), reversed.rend());
+    return true;
+}
+
+void PoleRegistry::loadRecords(std::vector<PoleRecord>&& records) {
+    records_.clear();
+    // Enforce uniqueness by poleId during load
+    for (auto& rec : records) {
+        if (rec.poleId <= mesh::kGatewayNodeId) {
+            continue;
+        }
+        if (find(rec.poleId) == nullptr) {
+            records_.push_back(std::move(rec));
+        }
+    }
+}
+
+} // namespace mscb

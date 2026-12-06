@@ -43,7 +43,8 @@ enum class MeshMsgType : uint8_t {
     SCHEDULE_ACK     = 0x0E,
     OTA_META         = 0x0F,
     OTA_CHUNK        = 0x10,
-    OTA_STATUS       = 0x11
+    OTA_STATUS       = 0x11,
+    OTA_VERIFY_ACK   = 0x12
 };
 
 enum class RegStateWire : uint8_t {

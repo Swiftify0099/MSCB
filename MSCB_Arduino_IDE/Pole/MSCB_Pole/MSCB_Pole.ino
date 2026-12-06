@@ -1,0 +1,621 @@
+#include <Arduino.h>
+#include <LoRa.h>
+#include <Preferences.h>
+#include <SPI.h>
+#include <Update.h>
+#include <esp_ota_ops.h>
+
+#include "src/lora_radio_config.h"
+#include "src/mesh_protocol.h"
+#include "src/pole_mesh_node.h"
+#include "src/pole_pins.h"
+
+#if defined(__has_include)
+#if __has_include("pole_secrets.h")
+#include "pole_secrets.h"
+#endif
+#endif
+
+#ifndef MSCB_MESH_AES_KEY_HEX
+#define MSCB_MESH_AES_KEY_HEX ""
+#endif
+
+namespace {
+
+constexpr char kPoleNvsNamespace[] = "mscb_pole";
+constexpr char kKeyRegState[]      = "reg_state";
+constexpr char kKeyLastSeq[]       = "last_seq";
+constexpr char kKeyDesiredRelay[]  = "des_relay";
+constexpr char kKeySchedEn[]       = "sch_en";
+constexpr char kKeySchedOnH[]      = "sch_on_h";
+constexpr char kKeySchedOnM[]      = "sch_on_m";
+constexpr char kKeySchedOffH[]     = "sch_off_h";
+constexpr char kKeySchedOffM[]     = "sch_off_m";
+constexpr char kKeySchedSeq[]      = "sch_seq";
+constexpr char kKeyMeshKey[]       = "mesh_key";
+constexpr char kKeyBootEpoch[]     = "boot_epoch";
+constexpr char kKeyOtaPendingSess[] = "ota_psess";
+constexpr char kKeyOtaTargetPart[]  = "ota_tpart";
+constexpr char kKeyOtaRollbackSess[] = "ota_rbsess";
+
+struct PoleBootContext {
+    bool     nvsOpened            = false;
+    bool     configValid          = false;
+    bool     meshKeyPresentInNvs  = false;
+    bool     relayPinValid        = false;
+    bool     zmptPinValid         = false;
+    uint32_t pendingOtaSess       = 0;
+    uint32_t pendingOtaTargetPart = 0;
+    uint32_t rolledBackOtaSess    = 0;
+};
+
+mscb::pole::PoleMeshNode* gNode = nullptr;
+mscb::mesh::RegStateWire gLastSavedState = mscb::mesh::RegStateWire::UNREGISTERED_OR_PENDING;
+uint32_t gLastSavedSeq = 0;
+int8_t gLastSavedDesiredRelay = -1;
+mscb::PoleSchedule gLastSavedSched{};
+uint32_t gBootEpoch = 1;
+bool gRadioReady = false;
+uint32_t gLastStatusMs = 0;
+uint32_t gLastVoltageSampleMs = 0;
+mscb::ota::RadioTxPacer gTxPacer(mscb::ota::RadioTxPacer::kDefaultPoleGuardMs,
+                                 mscb::lora::kActiveRadioConfig);
+String gSerialBuf;
+mscb::security::Esp32NonceStore gPoleNonceStore("mscb_pl_nonce");
+std::string gLastProvisionedMeshKeyHex;
+mscb::ota::Esp32OtaBootPlatform gBootPlatform;
+mscb::ota::OtaBootValidator gBootValidator(&gBootPlatform);
+PoleBootContext gBootCtx{};
+bool gBootFailureLogged = false;
+
+class Esp32OtaSessionStore final : public mscb::pole::IPoleOtaSessionStore {
+public:
+    bool savePendingSession(uint32_t sessionId) override {
+        if (sessionId == 0) {
+            return false;
+        }
+        Preferences prefs;
+        if (!prefs.begin(kPoleNvsNamespace, false)) {
+            return false;
+        }
+        const size_t written = prefs.putUInt(kKeyOtaPendingSess, sessionId);
+        const uint32_t readback = prefs.getUInt(kKeyOtaPendingSess, 0);
+        prefs.end();
+        return (written == sizeof(uint32_t)) && (readback == sessionId);
+    }
+
+    uint32_t loadPendingSession() override {
+        Preferences prefs;
+        if (!prefs.begin(kPoleNvsNamespace, true)) {
+            return 0;
+        }
+        const uint32_t sess = prefs.getUInt(kKeyOtaPendingSess, 0);
+        prefs.end();
+        return sess;
+    }
+
+    bool clearPendingSession() override {
+        Preferences prefs;
+        if (!prefs.begin(kPoleNvsNamespace, false)) {
+            return false;
+        }
+        const size_t written = prefs.putUInt(kKeyOtaPendingSess, 0);
+        const uint32_t readback = prefs.getUInt(kKeyOtaPendingSess, 0xFFFFFFFFUL);
+        prefs.end();
+        return (written == sizeof(uint32_t)) && (readback == 0);
+    }
+
+    bool savePendingTargetPartition(uint32_t targetPartitionAddr) override {
+        Preferences prefs;
+        if (!prefs.begin(kPoleNvsNamespace, false)) {
+            return false;
+        }
+        const size_t written = prefs.putUInt(kKeyOtaTargetPart, targetPartitionAddr);
+        const uint32_t readback = prefs.getUInt(kKeyOtaTargetPart, 0xFFFFFFFFUL);
+        prefs.end();
+        return (written == sizeof(uint32_t)) && (readback == targetPartitionAddr);
+    }
+
+    uint32_t loadPendingTargetPartition() override {
+        Preferences prefs;
+        if (!prefs.begin(kPoleNvsNamespace, true)) {
+            return 0;
+        }
+        const uint32_t addr = prefs.getUInt(kKeyOtaTargetPart, 0);
+        prefs.end();
+        return addr;
+    }
+
+    bool clearPendingTargetPartition() override {
+        return savePendingTargetPartition(0);
+    }
+
+    bool saveRolledBackSession(uint32_t sessionId) override {
+        Preferences prefs;
+        if (!prefs.begin(kPoleNvsNamespace, false)) {
+            return false;
+        }
+        const size_t written = prefs.putUInt(kKeyOtaRollbackSess, sessionId);
+        const uint32_t readback = prefs.getUInt(kKeyOtaRollbackSess, 0xFFFFFFFFUL);
+        prefs.end();
+        return (written == sizeof(uint32_t)) && (readback == sessionId);
+    }
+
+    uint32_t loadRolledBackSession() override {
+        Preferences prefs;
+        if (!prefs.begin(kPoleNvsNamespace, true)) {
+            return 0;
+        }
+        const uint32_t sess = prefs.getUInt(kKeyOtaRollbackSess, 0);
+        prefs.end();
+        return sess;
+    }
+
+    bool clearRolledBackSession() override {
+        return saveRolledBackSession(0);
+    }
+};
+
+Esp32OtaSessionStore gOtaSessionStore;
+
+void onPrePoleRollback(uint32_t sessionId, void* ctx) {
+    auto* store = static_cast<Esp32OtaSessionStore*>(ctx);
+    if (!store || sessionId == 0) {
+        return;
+    }
+    store->saveRolledBackSession(sessionId);
+    store->clearPendingSession();
+    store->clearPendingTargetPartition();
+}
+
+void loadSavedConfig(mscb::pole::PoleMeshNode& node, PoleBootContext& outCtx) {
+    outCtx = PoleBootContext{};
+    Preferences prefs;
+    if (!prefs.begin(kPoleNvsNamespace, false)) {
+        Serial.println("[Pole] ERROR: Failed to open NVS Preferences namespace.");
+        return;
+    }
+    outCtx.nvsOpened = true;
+
+    const uint8_t st   = prefs.getUChar(kKeyRegState, 0);
+    const uint32_t seq = prefs.getUInt(kKeyLastSeq, 0);
+    const int8_t desR  = prefs.getChar(kKeyDesiredRelay, -1);
+
+    mscb::PoleSchedule sched;
+    sched.enabled     = prefs.getBool(kKeySchedEn, false);
+    sched.onHour      = prefs.getUChar(kKeySchedOnH, 18);
+    sched.onMinute    = prefs.getUChar(kKeySchedOnM, 0);
+    sched.offHour     = prefs.getUChar(kKeySchedOffH, 6);
+    sched.offMinute   = prefs.getUChar(kKeySchedOffM, 0);
+    sched.scheduleSeq = prefs.getUInt(kKeySchedSeq, 0);
+
+    gBootEpoch = prefs.getUInt(kKeyBootEpoch, 0) + 1;
+    const size_t epochWritten = prefs.putUInt(kKeyBootEpoch, gBootEpoch);
+
+    String meshKey = prefs.getString(kKeyMeshKey, "");
+    bool bootstrapKey = false;
+    bool meshKeyCorrupt = false;
+    if (meshKey.isEmpty() && strlen(MSCB_MESH_AES_KEY_HEX) == 32) {
+        if (node.provisionNewMeshKeyHex(MSCB_MESH_AES_KEY_HEX, gBootEpoch)) {
+            meshKey = MSCB_MESH_AES_KEY_HEX;
+            const size_t kw = prefs.putString(kKeyMeshKey, meshKey);
+            const String rb = prefs.getString(kKeyMeshKey, "");
+            if (kw == 0 || rb != meshKey) {
+                meshKey = "";
+                node.setSecurityKeyHex("", gBootEpoch);
+                Serial.println("[PoleSec] ERROR: Failed to persist bootstrapped mesh key.");
+            } else {
+                bootstrapKey = true;
+            }
+        } else {
+            Serial.printf("[PoleSec] ERROR: Initial nonce provisioning failed (%s); mesh key disabled.\n",
+                          mscb::security::NonceManager::statusToString(node.securityStatus()));
+        }
+    } else if (!meshKey.isEmpty() && meshKey.length() != 32) {
+        meshKeyCorrupt = true;
+    }
+
+    const uint32_t pendingOtaSess   = prefs.getUInt(kKeyOtaPendingSess, 0);
+    const uint32_t pendingOtaTarget = prefs.getUInt(kKeyOtaTargetPart, 0);
+    const uint32_t rolledBackSess   = prefs.getUInt(kKeyOtaRollbackSess, 0);
+    prefs.end();
+
+    std::string schedErr;
+    const bool regValid = (st <= static_cast<uint8_t>(mscb::mesh::RegStateWire::DELETED));
+    const bool desValid = (desR >= -1 && desR <= 1);
+    const bool schedValid = !sched.enabled || mscb::validatePoleSchedule(sched, schedErr);
+    outCtx.configValid = (epochWritten == sizeof(uint32_t)) && regValid && desValid && schedValid && !meshKeyCorrupt;
+    outCtx.meshKeyPresentInNvs = (meshKey.length() == 32) || (strlen(MSCB_MESH_AES_KEY_HEX) == 32);
+    outCtx.pendingOtaSess = pendingOtaSess;
+    outCtx.pendingOtaTargetPart = pendingOtaTarget;
+    outCtx.rolledBackOtaSess = rolledBackSess;
+
+    gLastSavedState        = static_cast<mscb::mesh::RegStateWire>(st);
+    gLastSavedSeq          = seq;
+    gLastSavedDesiredRelay = desR;
+    gLastSavedSched        = sched;
+
+    node.setBootEpoch(gBootEpoch);
+    if (bootstrapKey) {
+        gLastProvisionedMeshKeyHex = meshKey.c_str();
+        Serial.println("[PoleSec] AES-128-GCM mesh key bootstrapped with persistent nonce state.");
+    } else if (meshKey.length() == 32) {
+        gLastProvisionedMeshKeyHex = meshKey.c_str();
+        if (node.setSecurityKeyHex(meshKey.c_str(), gBootEpoch)) {
+            Serial.println("[PoleSec] AES-128-GCM mesh key & persistent nonce state loaded from NVS.");
+        } else {
+            Serial.printf("[PoleSec] ERROR: Existing key rejected (%s); encryption disabled until valid key rotation.\n",
+                          mscb::security::NonceManager::statusToString(node.securityStatus()));
+        }
+    } else {
+        Serial.println("[PoleSec] Mesh key unset. Provision via Serial: SET_MESH_KEY <32hex>");
+    }
+
+    // Power-failure recovery: restore persisted registration, SEQ guard,
+    // desired relay operating state, and independent schedule.
+    node.restorePersistedState(gLastSavedState, seq, desR, sched);
+}
+
+void persistRuntimeState(const mscb::pole::PoleMeshNode& node) {
+    const auto currentState = node.regState();
+    const uint32_t currentSeq = node.lastExecutedSeq();
+    const int8_t currentDesired = node.desiredRelayOn();
+    const auto& currentSched = node.scheduler().schedule();
+
+    const bool schedChanged =
+        (currentSched.enabled != gLastSavedSched.enabled) ||
+        (currentSched.onHour != gLastSavedSched.onHour) ||
+        (currentSched.onMinute != gLastSavedSched.onMinute) ||
+        (currentSched.offHour != gLastSavedSched.offHour) ||
+        (currentSched.offMinute != gLastSavedSched.offMinute) ||
+        (currentSched.scheduleSeq != gLastSavedSched.scheduleSeq);
+
+    if (currentState == gLastSavedState &&
+        currentSeq == gLastSavedSeq &&
+        currentDesired == gLastSavedDesiredRelay &&
+        !schedChanged) {
+        return;
+    }
+
+    Preferences prefs;
+    if (prefs.begin(kPoleNvsNamespace, false)) {
+        if (currentState != gLastSavedState) {
+            prefs.putUChar(kKeyRegState, static_cast<uint8_t>(currentState));
+            gLastSavedState = currentState;
+        }
+        if (currentSeq != gLastSavedSeq) {
+            prefs.putUInt(kKeyLastSeq, currentSeq);
+            gLastSavedSeq = currentSeq;
+        }
+        if (currentDesired != gLastSavedDesiredRelay) {
+            prefs.putChar(kKeyDesiredRelay, currentDesired);
+            gLastSavedDesiredRelay = currentDesired;
+        }
+        if (schedChanged) {
+            prefs.putBool(kKeySchedEn, currentSched.enabled);
+            prefs.putUChar(kKeySchedOnH, currentSched.onHour);
+            prefs.putUChar(kKeySchedOnM, currentSched.onMinute);
+            prefs.putUChar(kKeySchedOffH, currentSched.offHour);
+            prefs.putUChar(kKeySchedOffM, currentSched.offMinute);
+            prefs.putUInt(kKeySchedSeq, currentSched.scheduleSeq);
+            gLastSavedSched = currentSched;
+        }
+        prefs.end();
+    }
+}
+
+void pollSerialProvisioning() {
+    while (Serial.available() > 0) {
+        const char ch = static_cast<char>(Serial.read());
+        if (ch == '\r') continue;
+        if (ch == '\n') {
+            gSerialBuf.trim();
+            if (gSerialBuf.startsWith("SET_MESH_KEY ")) {
+                const String hexKey = gSerialBuf.substring(13);
+                if (gNode && gNode->provisionNewMeshKeyHex(hexKey.c_str(), gBootEpoch, gLastProvisionedMeshKeyHex)) {
+                    Preferences prefs;
+                    bool savedOk = false;
+                    if (prefs.begin(kPoleNvsNamespace, false)) {
+                        const size_t kw = prefs.putString(kKeyMeshKey, hexKey);
+                        const String rb = prefs.getString(kKeyMeshKey, "");
+                        prefs.end();
+                        savedOk = (kw > 0 && rb == hexKey);
+                    }
+                    if (savedOk) {
+                        gLastProvisionedMeshKeyHex = hexKey.c_str();
+                        Serial.println("[PoleSec] AES-128-GCM mesh key & nonce namespace saved to NVS (redacted).");
+                    } else {
+                        Serial.println("[PoleSec] ERROR: Failed to persist mesh key in NVS.");
+                    }
+                } else {
+                    Serial.printf("[PoleSec] Mesh key rejected (%s).\n",
+                                  gNode ? mscb::security::NonceManager::statusToString(gNode->securityStatus())
+                                        : "UNINITIALIZED");
+                }
+            } else if (gSerialBuf == "SHOW_CONFIG" && gNode) {
+                const auto& vm = gNode->voltageSensor().latest();
+                Serial.printf("[Pole] id=%s relay_pin=%d polarity=%u zmpt_pin=%d zmpt_cal=%s volt_st=%u seq=%lu time_valid=%s\n",
+                              mscb::mesh::formatNodeId(gNode->selfId()).c_str(),
+                              gNode->relay().pin(),
+                              static_cast<unsigned>(gNode->relay().polarity()),
+                              gNode->voltageSensor().adcPin(),
+                              gNode->voltageSensor().isCalibrationVerified() ? "YES" : "NO",
+                              static_cast<unsigned>(vm.status),
+                              static_cast<unsigned long>(gNode->lastExecutedSeq()),
+                              gNode->isTimeValid() ? "YES" : "NO");
+            }
+            gSerialBuf.clear();
+        } else if (gSerialBuf.length() < 96) {
+            gSerialBuf += ch;
+        }
+    }
+}
+
+bool initPoleLora() {
+    const auto& pins = mscb::pole::kConfigurablePoleLoraPins;
+    SPI.begin(pins.sck, pins.miso, pins.mosi, pins.nss);
+    LoRa.setPins(pins.nss, pins.rst, pins.dio0);
+
+    const auto& rf = mscb::lora::kActiveRadioConfig;
+    if (!LoRa.begin(rf.frequencyHz)) {
+        Serial.println("[PoleLoRa] ERROR: LoRa.begin(433E6) failed. Check configurable pins & 3.3V power.");
+        return false;
+    }
+
+    LoRa.setSpreadingFactor(rf.spreadingFactor);
+    LoRa.setSignalBandwidth(rf.signalBandwidth);
+    LoRa.setCodingRate4(rf.codingRateDenom);
+    LoRa.setPreambleLength(rf.preambleSymbols);
+    LoRa.setTxPower(rf.txPowerDbm);
+    LoRa.setSyncWord(rf.syncWord);
+    if (rf.crcEnabled) {
+        LoRa.enableCrc();
+    } else {
+        LoRa.disableCrc();
+    }
+    LoRa.receive();
+    return true;
+}
+
+} // namespace
+
+void evaluatePoleBootValidation() {
+    if (gBootValidator.isLocalValidationComplete()) {
+        return;
+    }
+    if (gBootValidator.state() == mscb::ota::OtaBootState::ROLLBACK_FAILED ||
+        gBootValidator.state() == mscb::ota::OtaBootState::LOCAL_HEALTH_FAILED ||
+        gBootValidator.state() == mscb::ota::OtaBootState::ROLLBACK_REQUESTED) {
+        return;
+    }
+
+    mscb::ota::OtaLocalHealthChecks checks;
+    checks.runningPartitionValid = gBootValidator.runningPartition().valid;
+    checks.appDescReadable       = gBootValidator.runningPartition().appDescReadable;
+    checks.sessionMatchesTarget  =
+        (gBootCtx.pendingOtaSess == 0) ||
+        (gBootCtx.pendingOtaTargetPart == 0) ||
+        (gBootValidator.runningPartition().address == gBootCtx.pendingOtaTargetPart);
+
+    checks.nvsAccessible = gBootCtx.nvsOpened;
+    checks.identityValid = (gNode != nullptr) &&
+                           (gNode->selfId() >= 2) &&
+                           (gNode->selfId() <= mscb::security::kMaxNonceSenderId);
+    checks.configValid   = gBootCtx.configValid;
+
+    checks.securityRequired  = gBootValidator.isTrialBoot() || gBootCtx.meshKeyPresentInNvs;
+    checks.meshKeyLoaded     = (gNode != nullptr) && gNode->isSecurityReady();
+    checks.nonceManagerReady = (gNode != nullptr) &&
+                               (gNode->securityStatus() == mscb::security::NonceManagerStatus::READY);
+
+    checks.radioRequired    = true;
+    checks.radioInitialized = gRadioReady;
+    checks.storageHealthy   = true;
+    checks.meshInitialized  = (gNode != nullptr) && gBootCtx.relayPinValid && gBootCtx.zmptPinValid;
+    checks.servicesInitialized = true;
+
+    if (!checks.allRequiredPassed()) {
+        checks.fatalInitError = true;
+        checks.fatalReason    = checks.describeFailure();
+    }
+
+    const auto nextState = gBootValidator.evaluate(checks, millis());
+    if (nextState == mscb::ota::OtaBootState::APP_MARKED_VALID ||
+        nextState == mscb::ota::OtaBootState::GW_CONFIRM_PENDING) {
+        Serial.printf("[PoleOTA] Trial firmware passed local health checks -> marked VALID (%s).\n",
+                      mscb::ota::OtaBootValidator::stateToString(nextState));
+    } else if (nextState == mscb::ota::OtaBootState::ROLLBACK_FAILED ||
+               nextState == mscb::ota::OtaBootState::LOCAL_HEALTH_FAILED) {
+        Serial.printf("[PoleOTA] CRITICAL: Trial boot health check failed (%s), state=%s err=%ld.\n",
+                      gBootValidator.failureReason().c_str(),
+                      mscb::ota::OtaBootValidator::stateToString(nextState),
+                      static_cast<long>(gBootValidator.lastApiError()));
+    }
+}
+
+void setup() {
+    Serial.begin(115200);
+    delay(200);
+
+    const uint64_t poleId = mscb::mesh::normalizePoleIdFromMac(ESP.getEfuseMac());
+    gNode = new mscb::pole::PoleMeshNode(poleId);
+    gNode->setNonceStore(&gPoleNonceStore);
+    gNode->setOtaSessionStore(&gOtaSessionStore);
+
+    const bool relayOk = gNode->relay().begin();
+    const bool zmptOk  = gNode->voltageSensor().begin();
+    loadSavedConfig(*gNode, gBootCtx);
+    gBootCtx.relayPinValid = gNode->relay().isPinValid();
+    gBootCtx.zmptPinValid  = zmptOk;
+
+    const esp_partition_t* nextOtaPart = esp_ota_get_next_update_partition(nullptr);
+    if (nextOtaPart) {
+        gNode->setPendingOtaTargetPartition(nextOtaPart->address);
+    }
+
+    gBootValidator.setPreRollbackCallback(&onPrePoleRollback, &gOtaSessionStore);
+    const auto bootState = gBootValidator.begin(
+        millis(),
+        gBootCtx.pendingOtaSess,
+        gBootCtx.pendingOtaTargetPart,
+        gBootCtx.rolledBackOtaSess);
+
+    if (bootState == mscb::ota::OtaBootState::ROLLED_BACK_RECOVERY) {
+        const uint32_t rbSess = gBootValidator.rolledBackSessionId();
+        gOtaSessionStore.saveRolledBackSession(rbSess);
+        gOtaSessionStore.clearPendingSession();
+        gOtaSessionStore.clearPendingTargetPartition();
+        gNode->setRolledBackOtaSession(rbSess);
+        Serial.printf("[PoleOTA] WARNING: Rollback detected for OTA session=%lu; reporting ROLLBACK_DETECTED.\n",
+                      static_cast<unsigned long>(rbSess));
+    } else if (gBootCtx.pendingOtaSess != 0) {
+        gNode->setPendingOtaVerifySession(gBootCtx.pendingOtaSess);
+        Serial.printf("[PoleOTA] Restored pending post-OTA verification session=%lu (retained in NVS until Gateway ACK).\n",
+                      static_cast<unsigned long>(gBootCtx.pendingOtaSess));
+    }
+    gNode->setOtaBootValidator(&gBootValidator);
+
+    Serial.println("====================================================");
+    Serial.printf("MSCB Smart Street Light Pole (%s)\n", MSCB_FW_VERSION);
+    Serial.printf("Pole Hardware ID: %s | BootState=%s (%s)\n",
+                  mscb::mesh::formatNodeId(poleId).c_str(),
+                  mscb::ota::OtaBootValidator::stateToString(bootState),
+                  mscb::ota::OtaBootValidator::imageStateToString(gBootValidator.initialImageState()));
+    Serial.printf("Relay GPIO: %d (Init=%s) | ZMPT101B ADC GPIO: %d (PinOK=%s, Cal=%s)\n",
+                  gNode->relay().pin(),
+                  relayOk ? "READY" : "UNCONFIRMED/BLOCKED",
+                  gNode->voltageSensor().adcPin(),
+                  zmptOk ? "YES" : "INVALID",
+                  gNode->voltageSensor().isCalibrationVerified() ? "YES" : "UNCALIBRATED");
+    Serial.printf("Restored: DesiredRelay=%d | SchedEnabled=%s | LastSEQ=%lu\n",
+                  gNode->desiredRelayOn(),
+                  gNode->scheduler().schedule().enabled ? "YES" : "NO",
+                  static_cast<unsigned long>(gNode->lastExecutedSeq()));
+    Serial.println("====================================================");
+
+    gRadioReady = initPoleLora();
+}
+
+void loop() {
+    pollSerialProvisioning();
+
+    evaluatePoleBootValidation();
+
+    if (!gBootValidator.isLocalValidationComplete()) {
+        if (!gBootFailureLogged &&
+            (gBootValidator.state() == mscb::ota::OtaBootState::ROLLBACK_FAILED ||
+             gBootValidator.state() == mscb::ota::OtaBootState::LOCAL_HEALTH_FAILED)) {
+            gBootFailureLogged = true;
+            Serial.printf("[PoleOTA] Boot halted in %s: %s\n",
+                          mscb::ota::OtaBootValidator::stateToString(gBootValidator.state()),
+                          gBootValidator.failureReason().c_str());
+        }
+        delay(50);
+        return;
+    }
+
+    if (!gNode || !gRadioReady) {
+        delay(50);
+        return;
+    }
+
+    const uint32_t now = millis();
+
+    // Sample ZMPT101B AC voltage periodically (every 5s)
+    if (gLastVoltageSampleMs == 0 || (now - gLastVoltageSampleMs >= 5000)) {
+        gLastVoltageSampleMs = now;
+        gNode->voltageSensor().sampleHardware(now);
+    }
+
+    int packetSize = LoRa.parsePacket();
+    while (packetSize > 0) {
+        uint8_t buf[255];
+        size_t len = 0;
+        while (LoRa.available() && len < sizeof(buf)) {
+            buf[len++] = static_cast<uint8_t>(LoRa.read());
+        }
+        while (LoRa.available()) {
+            (void)LoRa.read();
+        }
+        const int16_t rssi = static_cast<int16_t>(LoRa.packetRssi());
+        const float snr    = LoRa.packetSnr();
+
+        mscb::mesh::MeshPacket pkt;
+        if (mscb::mesh::decodePacket(buf, len, pkt)) {
+            gNode->onReceivePacket(pkt, rssi, snr, now);
+        }
+        packetSize = LoRa.parsePacket();
+    }
+
+    gNode->tick(now);
+    persistRuntimeState(*gNode);
+
+    if (gTxPacer.canTransmitRadio(millis())) {
+        mscb::mesh::MeshPacket txPkt;
+        if (gNode->popTxPacket(txPkt)) {
+            uint8_t wire[mscb::mesh::kMaxPacketBytes];
+            size_t wireLen = 0;
+            if (mscb::mesh::encodePacket(txPkt, wire, sizeof(wire), wireLen)) {
+                if (LoRa.beginPacket()) {
+                    LoRa.write(wire, wireLen);
+                    const bool ok = (LoRa.endPacket() == 1);
+                    LoRa.receive();
+                    gTxPacer.onRadioTxComplete(wireLen, millis());
+                    if (!ok && txPkt.nextHopId == gNode->primaryParentId()) {
+                        gNode->reportParentTxFailure(now);
+                    }
+                } else {
+                    LoRa.receive();
+                }
+            }
+        }
+    }
+
+    if (gNode->consumeOtaPersistFailure()) {
+        const esp_partition_t* running = esp_ota_get_running_partition();
+        if (running) {
+            esp_ota_set_boot_partition(running);
+        }
+        Serial.println("[PoleOTA] ERROR: Failed to persist ota_psess in NVS; aborted OTA reboot.");
+    }
+
+    if (gNode->shouldRebootForOta()) {
+        const uint32_t sess = gNode->pendingOtaSessionId();
+        const esp_partition_t* bootPart = esp_ota_get_boot_partition();
+        const uint32_t targetAddr = bootPart ? bootPart->address : gNode->pendingOtaTargetPartition();
+        const bool sessPersisted = (sess != 0) &&
+            ((gOtaSessionStore.loadPendingSession() == sess) || gOtaSessionStore.savePendingSession(sess));
+        const bool partPersisted = (targetAddr == 0) ||
+            ((gOtaSessionStore.loadPendingTargetPartition() == targetAddr) ||
+             gOtaSessionStore.savePendingTargetPartition(targetAddr));
+        if (!sessPersisted || !partPersisted) {
+            const esp_partition_t* running = esp_ota_get_running_partition();
+            if (running) {
+                esp_ota_set_boot_partition(running);
+            }
+            gOtaSessionStore.clearPendingSession();
+            gOtaSessionStore.clearPendingTargetPartition();
+            gNode->cancelPendingOtaReboot();
+            gNode->clearPendingOtaVerify();
+            Serial.println("[PoleOTA] ERROR: NVS verification of ota_psess/ota_tpart failed; reboot aborted.");
+        } else {
+            Serial.println("[PoleOTA] Verified SHA-256, image header & NVS ota_psess. Rebooting to activate new firmware...");
+            delay(300);
+            ESP.restart();
+        }
+    }
+
+    if (now - gLastStatusMs >= 15000) {
+        gLastStatusMs = now;
+        const auto& vm = gNode->voltageSensor().latest();
+        Serial.printf("[Pole] id=%s parent=%s hops=%u relay=%u volt_st=%u volt=%.1fV hb=%lu time=%s\n",
+                      mscb::mesh::formatNodeId(gNode->selfId()).c_str(),
+                      mscb::mesh::formatNodeId(gNode->primaryParentId()).c_str(),
+                      static_cast<unsigned>(gNode->hopCount()),
+                      static_cast<unsigned>(gNode->relay().currentState()),
+                      static_cast<unsigned>(vm.status),
+                      vm.valid ? (static_cast<double>(vm.voltageDeciV) / 10.0) : 0.0,
+                      static_cast<unsigned long>(gNode->heartbeatSentCount()),
+                      gNode->isTimeValid() ? "SYNCED" : "UNSYNCED");
+    }
+}

@@ -11,6 +11,7 @@
 #include <string>
 
 #include "config_store.h"
+#include "ota_boot_validator.h"
 #include "ota_protocol.h"
 
 namespace mscb {
@@ -36,6 +37,10 @@ public:
     explicit GatewayOtaManager(ConfigStore& configStore);
 
     void begin();
+    ota::OtaBootState beginBootValidation(uint32_t nowMs);
+    ota::OtaBootState evaluateLocalBootHealth(const ota::OtaLocalHealthChecks& checks, uint32_t nowMs);
+    const ota::OtaBootValidator& bootValidator() const { return bootValidator_; }
+    ota::OtaBootValidator& bootValidator() { return bootValidator_; }
     bool confirmBootIfPending(std::string& outConfirmedNotice);
 
     // Downloads, validates (ESP32-S3 0xE9/0x0009 + optional SHA-256), and flashes Gateway OTA
@@ -54,6 +59,12 @@ public:
 private:
     ConfigStore& configStore_;
     StagedPoleFirmwareInfo stagedPole_{};
+#if !defined(MSCB_NATIVE_TEST)
+    ota::Esp32OtaBootPlatform bootPlatform_{};
+    ota::OtaBootValidator bootValidator_{&bootPlatform_};
+#else
+    ota::OtaBootValidator bootValidator_{};
+#endif
 
     void loadStagedPoleMetadata();
     bool saveStagedPoleMetadata(const StagedPoleFirmwareInfo& info);

@@ -16,6 +16,7 @@
 #include <string>
 
 #include "mesh_protocol.h"
+#include "nonce_manager.h"
 
 namespace mscb {
 namespace security {
@@ -90,12 +91,34 @@ class SecureMeshCodec {
 public:
     SecureMeshCodec() = default;
 
+    SecureMeshCodec(const SecureMeshCodec&) = delete;
+    SecureMeshCodec& operator=(const SecureMeshCodec&) = delete;
+
+    void setNonceStore(INonceStore* store);
+    void setNonceBlockSize(uint64_t blockSize);
+
+    // Low-level key setter for raw NIST SP 800-38D vector tests (does NOT enable seal*() / allocateNonce())
     bool setKey(const uint8_t key[kAes128KeyBytes]);
     bool setKeyHex(const std::string& hexKey);
-    void clearKey();
-    bool isKeyConfigured() const { return keyConfigured_; }
 
-    void setNonceState(uint64_t nodeId, uint32_t bootEpoch);
+    // Reboot-safe key activation / provisioning bound to persistent NonceManager
+    bool activateExistingKey(const uint8_t key[kAes128KeyBytes], uint64_t senderId);
+    bool activateExistingKeyHex(const std::string& hexKey, uint64_t senderId);
+    bool provisionNewKey(const uint8_t key[kAes128KeyBytes],
+                         uint64_t senderId,
+                         const uint8_t* previousKeyOrNull = nullptr);
+    bool provisionNewKeyHex(const std::string& hexKey,
+                            uint64_t senderId,
+                            const std::string& previousHexKey = "");
+
+    void clearKey();
+    bool isKeyConfigured() const;
+    bool hasRawKey() const { return keyConfigured_; }
+    NonceManagerStatus nonceStatus() const { return nonceMgr_.status(); }
+    const NonceManager& nonceManager() const { return nonceMgr_; }
+
+    // Central fail-closed nonce allocation shared by all AES-GCM seal*() callers
+    bool allocateNonce(uint64_t expectedSenderId, uint8_t outIv[kGcmIvBytes]);
 
     // Low-level AES-128-GCM primitives (also tested directly against NIST vectors)
     bool encryptGcm(const uint8_t iv[kGcmIvBytes],
@@ -170,11 +193,7 @@ public:
 private:
     bool keyConfigured_ = false;
     uint8_t key_[kAes128KeyBytes]{};
-    uint64_t nodeId_    = 0;
-    uint32_t bootEpoch_ = 1;
-    uint32_t txCounter_ = 1;
-
-    void nextIv(uint8_t outIv[kGcmIvBytes]);
+    NonceManager nonceMgr_;
 };
 
 } // namespace security

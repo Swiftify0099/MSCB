@@ -52,6 +52,9 @@ public:
     void sendActionNotice(const char* chatId, const std::string& text, bool withMainMenu = false);
 
     bool isApiVerified() const { return apiVerified_; }
+    bool isServiceInitialized() const {
+        return actionQueue_ != nullptr && outboundNoticeQueue_ != nullptr && taskHandle_ != nullptr;
+    }
     uint32_t lastPollDurationMs() const { return lastPollDurationMs_; }
 
 private:

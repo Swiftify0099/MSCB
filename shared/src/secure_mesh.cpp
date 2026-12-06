@@ -216,6 +216,14 @@ void buildMeshAad(mesh::MeshMsgType msgType,
     writeU64Le(outAad + 9, finalDestId);
 }
 
+void SecureMeshCodec::setNonceStore(INonceStore* store) {
+    nonceMgr_.setStore(store);
+}
+
+void SecureMeshCodec::setNonceBlockSize(uint64_t blockSize) {
+    nonceMgr_.setBlockSize(blockSize);
+}
+
 bool SecureMeshCodec::setKey(const uint8_t key[kAes128KeyBytes]) {
     if (!key) return false;
     std::memcpy(key_, key, kAes128KeyBytes);
@@ -231,20 +239,75 @@ bool SecureMeshCodec::setKeyHex(const std::string& hexKey) {
     return setKey(parsed);
 }
 
+bool SecureMeshCodec::activateExistingKey(const uint8_t key[kAes128KeyBytes], uint64_t senderId) {
+    clearKey();
+    if (!key) return false;
+    if (!nonceMgr_.initExistingKey(senderId, key)) {
+        return false;
+    }
+    std::memcpy(key_, key, kAes128KeyBytes);
+    keyConfigured_ = true;
+    return true;
+}
+
+bool SecureMeshCodec::activateExistingKeyHex(const std::string& hexKey, uint64_t senderId) {
+    uint8_t parsed[kAes128KeyBytes];
+    if (!parseHexKey128(hexKey, parsed)) {
+        clearKey();
+        return false;
+    }
+    const bool ok = activateExistingKey(parsed, senderId);
+    std::memset(parsed, 0, sizeof(parsed));
+    return ok;
+}
+
+bool SecureMeshCodec::provisionNewKey(const uint8_t key[kAes128KeyBytes],
+                                      uint64_t senderId,
+                                      const uint8_t* previousKeyOrNull) {
+    clearKey();
+    if (!key) return false;
+    if (!nonceMgr_.provisionNewKey(senderId, key, previousKeyOrNull)) {
+        return false;
+    }
+    std::memcpy(key_, key, kAes128KeyBytes);
+    keyConfigured_ = true;
+    return true;
+}
+
+bool SecureMeshCodec::provisionNewKeyHex(const std::string& hexKey,
+                                         uint64_t senderId,
+                                         const std::string& previousHexKey) {
+    uint8_t parsed[kAes128KeyBytes];
+    if (!parseHexKey128(hexKey, parsed)) {
+        clearKey();
+        return false;
+    }
+    uint8_t prevParsed[kAes128KeyBytes];
+    const uint8_t* prevPtr = nullptr;
+    if (!previousHexKey.empty() && parseHexKey128(previousHexKey, prevParsed)) {
+        prevPtr = prevParsed;
+    }
+    const bool ok = provisionNewKey(parsed, senderId, prevPtr);
+    std::memset(parsed, 0, sizeof(parsed));
+    std::memset(prevParsed, 0, sizeof(prevParsed));
+    return ok;
+}
+
 void SecureMeshCodec::clearKey() {
     std::memset(key_, 0, sizeof(key_));
     keyConfigured_ = false;
+    nonceMgr_.reset();
 }
 
-void SecureMeshCodec::setNonceState(uint64_t nodeId, uint32_t bootEpoch) {
-    nodeId_    = nodeId;
-    bootEpoch_ = bootEpoch;
+bool SecureMeshCodec::isKeyConfigured() const {
+    return keyConfigured_ && nonceMgr_.isReady();
 }
 
-void SecureMeshCodec::nextIv(uint8_t outIv[kGcmIvBytes]) {
-    writeU32Le(outIv + 0, static_cast<uint32_t>(nodeId_ & 0xFFFFFFFFULL));
-    writeU32Le(outIv + 4, bootEpoch_);
-    writeU32Le(outIv + 8, txCounter_++);
+bool SecureMeshCodec::allocateNonce(uint64_t expectedSenderId, uint8_t outIv[kGcmIvBytes]) {
+    if (!keyConfigured_ || !outIv) {
+        return false;
+    }
+    return nonceMgr_.allocateNonce(expectedSenderId, outIv);
 }
 
 bool SecureMeshCodec::encryptGcm(const uint8_t iv[kGcmIvBytes],
@@ -424,7 +487,9 @@ bool SecureMeshCodec::sealRelayCommand(const RelayCommandPlain& cmd,
     plain[17] = cmd.scope;
 
     uint8_t iv[kGcmIvBytes];
-    nextIv(iv);
+    if (!allocateNonce(originId, iv)) {
+        return false;
+    }
 
     uint8_t aad[kAadBytes];
     buildMeshAad(mesh::MeshMsgType::RELAY_CMD, originId, finalDestId, aad);
@@ -494,7 +559,9 @@ bool SecureMeshCodec::sealRelayAck(const RelayAckPlain& ack,
     plain[19] = ack.hopCount;
 
     uint8_t iv[kGcmIvBytes];
-    nextIv(iv);
+    if (!allocateNonce(originId, iv)) {
+        return false;
+    }
 
     uint8_t aad[kAadBytes];
     buildMeshAad(mesh::MeshMsgType::RELAY_ACK, originId, finalDestId, aad);
@@ -565,7 +632,9 @@ bool SecureMeshCodec::sealScheduleSet(const ScheduleSetPlain& sched,
     plain[16] = sched.offMinute;
 
     uint8_t iv[kGcmIvBytes];
-    nextIv(iv);
+    if (!allocateNonce(originId, iv)) {
+        return false;
+    }
     uint8_t aad[kAadBytes];
     buildMeshAad(mesh::MeshMsgType::SCHEDULE_SET, originId, finalDestId, aad);
 
@@ -628,7 +697,9 @@ bool SecureMeshCodec::sealScheduleAck(const ScheduleAckPlain& ack,
     plain[17] = ack.offMinute;
 
     uint8_t iv[kGcmIvBytes];
-    nextIv(iv);
+    if (!allocateNonce(originId, iv)) {
+        return false;
+    }
     uint8_t aad[kAadBytes];
     buildMeshAad(mesh::MeshMsgType::SCHEDULE_ACK, originId, finalDestId, aad);
 

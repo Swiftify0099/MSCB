@@ -17,6 +17,7 @@
 #endif
 
 #include <string>
+#include "nonce_manager.h"
 
 namespace mscb {
 
@@ -33,10 +34,13 @@ struct GatewayConfig {
     std::string telegramAdminChatId;
     std::string meshAesKeyHex;
     uint32_t    meshBootEpoch = 1;
+    uint32_t    meshKeyRevision = 0;
     int32_t     tzOffsetSec = 19800;
     std::string gwOtaUrl;
     std::string poleOtaUrl;
     bool        gwOtaPendingVerify = false;
+    uint32_t    gwOtaTargetPartAddr = 0;
+    bool        gwOtaRolledBack = false;
 
     bool hasWifiCredentials() const { return !wifiSsid.empty(); }
     bool hasTelegramCredentials() const {
@@ -56,6 +60,7 @@ std::string redactSecret(const std::string& secret);
 #if !defined(MSCB_NATIVE_TEST)
 class ConfigStore {
 public:
+    void setNonceStore(security::INonceStore* store) { nonceStore_ = store; }
     bool begin();
     const GatewayConfig& get() const { return config_; }
 
@@ -70,12 +75,15 @@ public:
     bool saveGwOtaUrl(const std::string& url);
     bool savePoleOtaUrl(const std::string& url);
     bool saveGwOtaPendingVerify(bool pending);
+    bool saveGwOtaPendingState(bool pending, uint32_t targetPartAddr);
+    bool saveGwOtaRolledBack(bool rolledBack);
 
     // Non-blocking serial provisioning CLI (for initial bench provisioning without hardcoding secrets)
     void pollSerialProvisioning();
 
 private:
     GatewayConfig config_{};
+    security::INonceStore* nonceStore_ = nullptr;
     String serialBuf_;
 
     std::string deriveDefaultGatewayId() const;

@@ -20,6 +20,16 @@ constexpr char kStagedPoleMetaPath[] = "/mscb_pole_ota.meta";
 bool isHttpOrHttpsUrl(const std::string& url) {
     return url.rfind("http://", 0) == 0 || url.rfind("https://", 0) == 0;
 }
+
+void onPreGatewayRollback(uint32_t sessionId, void* ctx) {
+    (void)sessionId;
+    auto* cfgStore = static_cast<ConfigStore*>(ctx);
+    if (!cfgStore) {
+        return;
+    }
+    cfgStore->saveGwOtaRolledBack(true);
+    cfgStore->saveGwOtaPendingState(false, 0);
+}
 } // namespace
 
 GatewayOtaManager::GatewayOtaManager(ConfigStore& configStore)
@@ -29,16 +39,62 @@ void GatewayOtaManager::begin() {
     loadStagedPoleMetadata();
 }
 
-bool GatewayOtaManager::confirmBootIfPending(std::string& outConfirmedNotice) {
-    // Always mark current running app valid on ESP-IDF rollback-enabled bootloaders
-    // once Gateway core services (NVS, LittleFS, Wi-Fi, Telegram API) are verified up.
-    esp_ota_mark_app_valid_cancel_rollback();
+ota::OtaBootState GatewayOtaManager::beginBootValidation(uint32_t nowMs) {
+    bootValidator_.setPreRollbackCallback(&onPreGatewayRollback, &configStore_);
+    const auto& cfg = configStore_.get();
+    const uint32_t pendingSess = cfg.gwOtaPendingVerify ? 1U : 0U;
+    const uint32_t rbSess      = cfg.gwOtaRolledBack ? 1U : 0U;
+    const auto st = bootValidator_.begin(nowMs, pendingSess, cfg.gwOtaTargetPartAddr, rbSess);
+    if (st == ota::OtaBootState::ROLLED_BACK_RECOVERY) {
+        configStore_.saveGwOtaRolledBack(true);
+        configStore_.saveGwOtaPendingState(false, 0);
+        Serial.println("[GatewayOTA] WARNING: Rollback recovery detected; prior firmware restored.");
+    }
+    return st;
+}
 
-    if (!configStore_.get().gwOtaPendingVerify) {
+ota::OtaBootState GatewayOtaManager::evaluateLocalBootHealth(const ota::OtaLocalHealthChecks& checks,
+                                                             uint32_t nowMs) {
+    return bootValidator_.evaluate(checks, nowMs);
+}
+
+bool GatewayOtaManager::confirmBootIfPending(std::string& outConfirmedNotice) {
+    const auto& cfg = configStore_.get();
+    if (cfg.gwOtaRolledBack) {
+        configStore_.saveGwOtaRolledBack(false);
+        bootValidator_.clearRolledBackSession();
+        const esp_partition_t* running = esp_ota_get_running_partition();
+        char buf[256];
+        snprintf(buf, sizeof(buf),
+                 "Gateway OTA Update FAILED & ROLLED BACK\n"
+                 "Running Restored Firmware: %s\n"
+                 "Active Partition: %s\n"
+                 "Gateway configuration and Pole registry preserved.",
+                 MSCB_FW_VERSION,
+                 running ? running->label : "ota");
+        outConfirmedNotice = buf;
+        return true;
+    }
+
+    if (!cfg.gwOtaPendingVerify) {
         return false;
     }
 
-    configStore_.saveGwOtaPendingVerify(false);
+    if (!bootValidator_.isAppValidForMessaging()) {
+        return false;
+    }
+
+    if (cfg.gwOtaTargetPartAddr != 0 &&
+        bootValidator_.runningPartition().valid &&
+        bootValidator_.runningPartition().address != cfg.gwOtaTargetPartAddr) {
+        return false;
+    }
+
+    if (!configStore_.saveGwOtaPendingState(false, 0)) {
+        return false;
+    }
+    bootValidator_.onGatewayVerifyAcked(1U);
+
     const esp_partition_t* running = esp_ota_get_running_partition();
     char buf[256];
     snprintf(buf, sizeof(buf),
@@ -132,6 +188,10 @@ GatewayOtaResult GatewayOtaManager::performGatewayOta(const std::string& url,
                                                       const std::string& expectedSha256Hex,
                                                       bool isTelegramDocumentUrl) {
     GatewayOtaResult res;
+    if (bootValidator_.isTrialBoot() && !bootValidator_.isAppValidForMessaging()) {
+        res.message = "Gateway boot validation incomplete; cannot start new OTA.";
+        return res;
+    }
     if (!isHttpOrHttpsUrl(url)) {
         res.message = "Invalid OTA URL (must start with http:// or https://).";
         return res;
@@ -253,12 +313,23 @@ GatewayOtaResult GatewayOtaManager::performGatewayOta(const std::string& url,
         return res;
     }
 
+    const esp_partition_t* nextPart = esp_ota_get_next_update_partition(nullptr);
+    const uint32_t targetPartAddr = nextPart ? nextPart->address : 0;
+
     if (!Update.end(false)) {
         res.message = "Update.end() validation failed (err=" + std::to_string(Update.getError()) + ").";
         return res;
     }
 
-    configStore_.saveGwOtaPendingVerify(true);
+    if (!configStore_.saveGwOtaPendingState(true, targetPartAddr) ||
+        !configStore_.saveGwOtaRolledBack(false)) {
+        const esp_partition_t* running = esp_ota_get_running_partition();
+        if (running) {
+            esp_ota_set_boot_partition(running);
+        }
+        res.message = "Failed to persist Gateway OTA pending verification state in NVS; reboot aborted.";
+        return res;
+    }
     res.ok            = true;
     res.rebootPending = true;
     res.totalBytes    = static_cast<uint32_t>(totalRead);

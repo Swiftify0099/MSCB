@@ -1,0 +1,3 @@
+-std=gnu++17
+-DMSCB_PHASE=5
+-DMSCB_FW_VERSION=\"5.0.0-phase5\"

@@ -168,8 +168,14 @@ void test_individual_schedule_time_sync_and_power_restart_recovery() {
 
     // Independent per-Pole schedules & power-restart recovery on PoleMeshNode
     const uint64_t poleId = 0x444400000001ULL;
+    security::MemoryNonceStore poleNonce, gwNonce;
+    pole::PoleMeshNode initialPole(poleId);
+    initialPole.setNonceStore(&poleNonce);
+    TEST_ASSERT_TRUE(initialPole.provisionNewMeshKeyHex(kAesKeyHex, 1));
+
     pole::PoleMeshNode rebootedPole(poleId);
-    rebootedPole.setSecurityKeyHex(kAesKeyHex, 2);
+    rebootedPole.setNonceStore(&poleNonce);
+    TEST_ASSERT_TRUE(rebootedPole.setSecurityKeyHex(kAesKeyHex, 2));
     rebootedPole.relay().setConfig(26, pole::RelayPolarity::ACTIVE_HIGH);
     TEST_ASSERT_TRUE(rebootedPole.relay().begin());
 
@@ -203,8 +209,8 @@ void test_individual_schedule_time_sync_and_power_restart_recovery() {
 
     // 3. Outdated/superseded command (SEQ=4 <= 5) MUST be rejected after reboot
     security::SecureMeshCodec gwCodec;
-    TEST_ASSERT_TRUE(gwCodec.setKeyHex(kAesKeyHex));
-    gwCodec.setNonceState(mesh::kGatewayNodeId, 2);
+    gwCodec.setNonceStore(&gwNonce);
+    TEST_ASSERT_TRUE(gwCodec.provisionNewKeyHex(kAesKeyHex, mesh::kGatewayNodeId));
     uint8_t sealed[64];
     uint8_t sealedLen = 0;
     security::RelayCommandPlain staleCmd{poleId, 90, 4, 0, 0}; // OFF with stale SEQ=4

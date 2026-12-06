@@ -20,13 +20,76 @@ void GatewayApp::begin() {
     Serial.println("Target: ESP32-S3-WROOM + LoRa RA-02 433 MHz");
     Serial.println("====================================================");
 
-    configStore_.begin();
-    poleRegistry_.begin();
+    configStore_.setNonceStore(&gwNonceStore_);
+    gatewayMesh_.setNonceStore(&gwNonceStore_);
+
+    configStoreOk_ = configStore_.begin();
+    poleRegistryOk_ = poleRegistry_.begin();
     otaManager_.begin();
     loraRadio_.begin();
     gatewayMesh_.begin();
     wifiManager_.begin();
-    telegramService_.begin();
+    telegramServiceOk_ = telegramService_.begin();
+
+    const auto bootState = otaManager_.beginBootValidation(millis());
+    Serial.printf("[GatewayOTA] Initial BootState=%s (%s)\n",
+                  ota::OtaBootValidator::stateToString(bootState),
+                  ota::OtaBootValidator::imageStateToString(otaManager_.bootValidator().initialImageState()));
+    evaluateGatewayBootValidation();
+}
+
+void GatewayApp::evaluateGatewayBootValidation() {
+    auto& validator = otaManager_.bootValidator();
+    if (validator.isLocalValidationComplete() ||
+        validator.state() == ota::OtaBootState::ROLLBACK_FAILED ||
+        validator.state() == ota::OtaBootState::LOCAL_HEALTH_FAILED ||
+        validator.state() == ota::OtaBootState::ROLLBACK_REQUESTED) {
+        return;
+    }
+
+    const auto& cfg = configStore_.get();
+    ota::OtaLocalHealthChecks checks;
+    checks.runningPartitionValid = validator.runningPartition().valid;
+    checks.appDescReadable       = validator.runningPartition().appDescReadable;
+    checks.sessionMatchesTarget  =
+        !cfg.gwOtaPendingVerify ||
+        cfg.gwOtaTargetPartAddr == 0 ||
+        validator.runningPartition().address == cfg.gwOtaTargetPartAddr;
+
+    checks.nvsAccessible = configStoreOk_;
+    checks.identityValid = !cfg.gatewayId.empty();
+    checks.configValid   = configStoreOk_ && !cfg.gatewayId.empty();
+
+    checks.securityRequired  = cfg.hasMeshKey();
+    checks.meshKeyLoaded     = gatewayMesh_.isSecurityReady();
+    checks.nonceManagerReady = gatewayMesh_.securityNonceStatus() == security::NonceManagerStatus::READY;
+
+    // Preserve documented ESP32-S3 GPIO 19/23 conflict handling (GATEWAY_LORA_PIN_PROPOSAL.md):
+    // if board pins are valid, radio SPI init failure is fatal; PIN_CONFLICT is not a firmware regression.
+    checks.radioRequired    = (loraRadio_.status() != LoraInitStatus::PIN_CONFLICT);
+    checks.radioInitialized = loraRadio_.isReady();
+    checks.storageHealthy   = poleRegistryOk_;
+
+    checks.meshInitialized     = gatewayMesh_.isOperational();
+    checks.servicesInitialized = telegramServiceOk_;
+
+    if (!checks.allRequiredPassed()) {
+        checks.fatalInitError = true;
+        checks.fatalReason    = checks.describeFailure();
+    }
+
+    const auto nextState = otaManager_.evaluateLocalBootHealth(checks, millis());
+    if (nextState == ota::OtaBootState::APP_MARKED_VALID ||
+        nextState == ota::OtaBootState::GW_CONFIRM_PENDING) {
+        Serial.printf("[GatewayOTA] Local health checks passed -> marked VALID (%s).\n",
+                      ota::OtaBootValidator::stateToString(nextState));
+    } else if (nextState == ota::OtaBootState::ROLLBACK_FAILED ||
+               nextState == ota::OtaBootState::LOCAL_HEALTH_FAILED) {
+        Serial.printf("[GatewayOTA] CRITICAL: Local health check failed (%s), state=%s err=%ld.\n",
+                      validator.failureReason().c_str(),
+                      ota::OtaBootValidator::stateToString(nextState),
+                      static_cast<long>(validator.lastApiError()));
+    }
 }
 
 void GatewayApp::processPendingTelegramActions() {
@@ -258,6 +321,21 @@ void GatewayApp::processPendingTelegramActions() {
 
 void GatewayApp::loop() {
     const uint32_t startUs = micros();
+
+    evaluateGatewayBootValidation();
+    const auto& bv = otaManager_.bootValidator();
+    if (!bv.isLocalValidationComplete() &&
+        (bv.state() == ota::OtaBootState::ROLLBACK_FAILED ||
+         bv.state() == ota::OtaBootState::LOCAL_HEALTH_FAILED)) {
+        if (!bootFailureLogged_) {
+            bootFailureLogged_ = true;
+            Serial.printf("[GatewayOTA] Boot halted in %s: %s\n",
+                          ota::OtaBootValidator::stateToString(bv.state()),
+                          bv.failureReason().c_str());
+        }
+        delay(50);
+        return;
+    }
 
     configStore_.pollSerialProvisioning();
     wifiManager_.poll();

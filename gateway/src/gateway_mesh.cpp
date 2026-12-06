@@ -9,7 +9,6 @@ namespace mscb {
 namespace {
 constexpr uint32_t kGatewayBeaconIntervalMs = 4000;
 constexpr uint32_t kCmdTxSpacingMs          = 120;
-constexpr uint32_t kOtaStepSpacingMs        = 90;
 constexpr uint32_t kOfflineEvalIntervalMs   = 1000;
 constexpr uint32_t kMinValidUnixEpoch       = 1700000000UL;
 } // namespace
@@ -34,13 +33,17 @@ GatewayMesh::GatewayMesh(LoraRadio& radio,
 
 void GatewayMesh::syncSecurityKey() {
     const auto& cfg = configStore_.get();
-    if (cfg.meshAesKeyHex != activeKeyHex_) {
-        activeKeyHex_ = cfg.meshAesKeyHex;
-        if (!activeKeyHex_.empty() && codec_.setKeyHex(activeKeyHex_)) {
-            codec_.setNonceState(mesh::kGatewayNodeId, cfg.meshBootEpoch);
-            Serial.println("[MeshSec] AES-128-GCM mesh security key active.");
+    if (cfg.meshAesKeyHex != activeKeyHex_ || cfg.meshKeyRevision != activeKeyRevision_) {
+        activeKeyHex_      = cfg.meshAesKeyHex;
+        activeKeyRevision_ = cfg.meshKeyRevision;
+        if (!activeKeyHex_.empty() && codec_.activateExistingKeyHex(activeKeyHex_, mesh::kGatewayNodeId)) {
+            Serial.println("[MeshSec] AES-128-GCM mesh security key & persistent nonce state active.");
         } else {
             codec_.clearKey();
+            if (!activeKeyHex_.empty()) {
+                Serial.printf("[MeshSec] ERROR: Failed to activate AES-128-GCM key (%s); encryption disabled.\n",
+                              security::NonceManager::statusToString(codec_.nonceStatus()));
+            }
         }
     }
 }
@@ -51,6 +54,12 @@ void GatewayMesh::begin() {
     dedup_.clear();
 
     syncSecurityKey();
+
+    // Seed OTA session counter monotonically across Gateway reboots
+    const uint32_t epochSeed = ((configStore_.get().meshBootEpoch & 0xFFFFUL) << 12) + 100UL;
+    xSemaphoreTake(cmdMutex_, portMAX_DELAY);
+    otaCampaign_.seedSessionBase(epochSeed);
+    xSemaphoreGive(cmdMutex_);
 
     // Seed CommandManager with persisted per-Pole SEQ so SEQ strictly increases across reboots
     const auto all = registry_.snapshotAll();
@@ -88,6 +97,7 @@ bool GatewayMesh::transmitPacket(const mesh::MeshPacket& pkt) {
     }
     if (radio_.sendFrame(wire, wireLen)) {
         ++txCount_;
+        txPacer_.onRadioTxComplete(wireLen, millis());
         return true;
     }
     return false;
@@ -311,18 +321,17 @@ bool GatewayMesh::isPoleOtaRunning() const {
 
 void GatewayMesh::drivePoleOtaCampaign() {
     const uint32_t now = millis();
-    if (now - lastOtaStepMs_ < kOtaStepSpacingMs) {
-        return;
-    }
-    lastOtaStepMs_ = now;
 
     xSemaphoreTake(cmdMutex_, portMAX_DELAY);
     const auto timeoutErrors = otaCampaign_.checkTimeouts(now);
     ota::OtaPoleJob* job = otaCampaign_.currentActiveJob();
     ota::OtaPoleJob jobCopy{};
     bool hasJob = (job != nullptr);
+    uint16_t chunkIdxToSend = 0;
+    bool hasChunkToSend = false;
     if (hasJob) {
         jobCopy = *job;
+        hasChunkToSend = otaCampaign_.peekNextChunkToSend(chunkIdxToSend);
     }
     const uint32_t totalBytes = otaCampaign_.stagedTotalBytes();
     const uint16_t totalChunks = otaCampaign_.stagedTotalChunks();
@@ -339,7 +348,11 @@ void GatewayMesh::drivePoleOtaCampaign() {
         enqueueNotice(n);
     }
 
-    if (!hasJob || !radio_.isReady()) {
+    if (!hasJob || !radio_.isReady() || !codec_.isKeyConfigured()) {
+        return;
+    }
+
+    if (!txPacer_.canTransmitOta(now)) {
         return;
     }
 
@@ -350,21 +363,12 @@ void GatewayMesh::drivePoleOtaCampaign() {
     std::vector<uint64_t> route;
     if (!registry_.computeRouteTo(jobCopy.poleId, route) || route.empty()) {
         xSemaphoreTake(cmdMutex_, portMAX_DELAY);
-        ota::OtaPoleJob* active = otaCampaign_.currentActiveJob();
-        if (active && active->poleId == jobCopy.poleId) {
-            active->state  = ota::OtaJobState::UNREACHABLE;
-            active->detail = "No active multi-hop route to target Pole";
-            otaCampaign_.advanceToNextJob(now);
-        }
+        otaCampaign_.noteRouteUnavailable(now);
         xSemaphoreGive(cmdMutex_);
-        MeshAdminNotice n;
-        n.type   = MeshNoticeType::POLE_OTA_EVENT;
-        n.poleId = jobCopy.poleId;
-        std::snprintf(n.detail, sizeof(n.detail), "%s: Unreachable (no active mesh route)",
-                      jobCopy.poleName.c_str());
-        enqueueNotice(n);
         return;
     }
+
+    const uint8_t routeHops = static_cast<uint8_t>(route.size());
 
     if (jobCopy.state == ota::OtaJobState::SENDING_META) {
         ota::OtaMetaPlain meta;
@@ -390,17 +394,19 @@ void GatewayMesh::drivePoleOtaCampaign() {
             pkt.maxHops     = mesh::kMaxMeshHops;
             if (mesh::wrapRouteEnvelope(route, sealed, sealedLen,
                                          pkt.payload, sizeof(pkt.payload), pkt.payloadLen)) {
-                transmitPacket(pkt);
+                const size_t wireLen = mesh::kPacketHeaderBytes + pkt.payloadLen + mesh::kPacketCrcBytes;
+                if (transmitPacket(pkt)) {
+                    txPacer_.onOtaTxComplete(wireLen, routeHops, true, millis());
+                }
             }
         }
         return;
     }
 
-    if (jobCopy.state == ota::OtaJobState::TRANSFERRING_CHUNKS &&
-        jobCopy.nextChunkToSend < totalChunks) {
+    if (jobCopy.state == ota::OtaJobState::TRANSFERRING_CHUNKS && hasChunkToSend) {
         ota::OtaChunkWire chunk;
         chunk.sessionId  = jobCopy.sessionId;
-        chunk.chunkIndex = jobCopy.nextChunkToSend;
+        chunk.chunkIndex = chunkIdxToSend;
         if (!otaMgr_.readStagedPoleChunk(chunk.chunkIndex,
                                          chunk.data,
                                          sizeof(chunk.data),
@@ -423,13 +429,14 @@ void GatewayMesh::drivePoleOtaCampaign() {
         pkt.maxHops     = mesh::kMaxMeshHops;
         if (mesh::wrapRouteEnvelope(route, inner, innerLen,
                                      pkt.payload, sizeof(pkt.payload), pkt.payloadLen)) {
+            const size_t wireLen = mesh::kPacketHeaderBytes + pkt.payloadLen + mesh::kPacketCrcBytes;
             if (transmitPacket(pkt)) {
+                txPacer_.onOtaTxComplete(wireLen, routeHops, false, millis());
                 xSemaphoreTake(cmdMutex_, portMAX_DELAY);
                 ota::OtaPoleJob* active = otaCampaign_.currentActiveJob();
                 if (active && active->poleId == jobCopy.poleId &&
-                    active->nextChunkToSend == jobCopy.nextChunkToSend) {
-                    ++active->nextChunkToSend;
-                    active->lastActivityMs = now;
+                    active->sessionId == jobCopy.sessionId) {
+                    otaCampaign_.markChunkTransmitted(chunkIdxToSend, now);
                 }
                 xSemaphoreGive(cmdMutex_);
             }
@@ -578,6 +585,46 @@ void GatewayMesh::dispatchNextQueuedCommand() {
         cmdMgr_.markSendFailed(cmdRec.commandId, "LoRa TX failed", nowMs);
         xSemaphoreGive(cmdMutex_);
     }
+}
+
+bool GatewayMesh::sendOtaVerifyAck(uint64_t poleId, uint32_t sessionId) {
+    syncSecurityKey();
+    if (!codec_.isKeyConfigured() || !radio_.isReady() || sessionId == 0) {
+        return false;
+    }
+
+    std::vector<uint64_t> route;
+    if (!registry_.computeRouteTo(poleId, route) || route.empty()) {
+        route.clear();
+        route.push_back(poleId);
+    }
+
+    ota::OtaVerifyAckPlain ack;
+    ack.targetPoleId = poleId;
+    ack.sessionId    = sessionId;
+    ack.ackStatus    = static_cast<uint8_t>(ota::OtaVerifyAckStatus::CONFIRMED);
+
+    uint8_t sealed[64];
+    uint8_t sealedLen = 0;
+    if (!ota::sealOtaVerifyAck(codec_, ack, mesh::kGatewayNodeId, poleId,
+                               sealed, sizeof(sealed), sealedLen)) {
+        return false;
+    }
+
+    mesh::MeshPacket rp;
+    rp.msgType     = mesh::MeshMsgType::OTA_VERIFY_ACK;
+    rp.originId    = mesh::kGatewayNodeId;
+    rp.finalDestId = poleId;
+    rp.prevHopId   = mesh::kGatewayNodeId;
+    rp.nextHopId   = route[0];
+    rp.packetId    = nextPacketId_++;
+    rp.hopCount    = 0;
+    rp.maxHops     = mesh::kMaxMeshHops;
+    if (!mesh::wrapRouteEnvelope(route, sealed, sealedLen,
+                                 rp.payload, sizeof(rp.payload), rp.payloadLen)) {
+        return false;
+    }
+    return transmitPacket(rp);
 }
 
 void GatewayMesh::handleIncomingPacket(const mesh::MeshPacket& pkt, int rxRssi, float rxSnr) {
@@ -819,12 +866,17 @@ void GatewayMesh::handleIncomingPacket(const mesh::MeshPacket& pkt, int rxRssi, 
         xSemaphoreTake(cmdMutex_, portMAX_DELAY);
         const bool handled = otaCampaign_.handlePoleStatus(st, millis(), eventMsg);
         xSemaphoreGive(cmdMutex_);
-        if (handled && !eventMsg.empty()) {
-            MeshAdminNotice n;
-            n.type   = MeshNoticeType::POLE_OTA_EVENT;
-            n.poleId = st.poleId;
-            std::snprintf(n.detail, sizeof(n.detail), "%s", eventMsg.c_str());
-            enqueueNotice(n);
+        if (handled) {
+            if (!eventMsg.empty()) {
+                MeshAdminNotice n;
+                n.type   = MeshNoticeType::POLE_OTA_EVENT;
+                n.poleId = st.poleId;
+                std::snprintf(n.detail, sizeof(n.detail), "%s", eventMsg.c_str());
+                enqueueNotice(n);
+            }
+            if (st.statusCode == static_cast<uint8_t>(ota::OtaPoleStatusCode::INSTALLED_VERIFIED)) {
+                sendOtaVerifyAck(st.poleId, st.sessionId);
+            }
         }
     }
 }
@@ -870,14 +922,7 @@ void GatewayMesh::poll() {
         return;
     }
 
-    if (lastBeaconMs_ == 0 || (now - lastBeaconMs_ >= kGatewayBeaconIntervalMs)) {
-        lastBeaconMs_ = now;
-        sendGatewayBeacon();
-    }
-
-    dispatchNextQueuedCommand();
-    drivePoleOtaCampaign();
-
+    // Drain incoming RX frames first so ACKs/MISSING_CHUNK_REQ update state before TX
     LoraRxFrame frame;
     while (radio_.receiveFrame(frame)) {
         mesh::MeshPacket pkt;
@@ -886,6 +931,19 @@ void GatewayMesh::poll() {
             handleIncomingPacket(pkt, frame.rssi, frame.snr);
         }
     }
+
+    if (txPacer_.canTransmitRadio(millis())) {
+        if (lastBeaconMs_ == 0 || (now - lastBeaconMs_ >= kGatewayBeaconIntervalMs)) {
+            lastBeaconMs_ = now;
+            sendGatewayBeacon();
+        }
+    }
+
+    if (txPacer_.canTransmitRadio(millis())) {
+        dispatchNextQueuedCommand();
+    }
+
+    drivePoleOtaCampaign();
 }
 
 } // namespace mscb

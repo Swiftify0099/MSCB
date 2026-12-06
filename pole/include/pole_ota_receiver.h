@@ -66,6 +66,10 @@ struct OtaReceiverStepResult {
 
 class PoleOtaReceiver {
 public:
+    static constexpr size_t   kReorderBufferSlots = 4;
+    static constexpr size_t   kRecentHistorySlots = 64;
+    static constexpr uint16_t kAckEveryNChunks    = 4;
+
     PoleOtaReceiver();
 
     void setFlashWriter(IPoleFlashWriter* writer);
@@ -74,11 +78,27 @@ public:
     OtaReceiverStepResult onChunk(uint64_t selfId, const ota::OtaChunkWire& chunk);
 
     bool isActive() const { return active_; }
-    uint32_t sessionId() const { return meta_.sessionId; }
+    uint32_t sessionId() const { return active_ ? meta_.sessionId : completedSessionId_; }
     uint16_t expectedNextChunk() const { return expectedNextChunk_; }
+    uint32_t conflictRejectCount() const { return conflictRejectCount_; }
     const ota::OtaChunkTracker& tracker() const { return tracker_; }
 
 private:
+    struct ReorderSlot {
+        bool     occupied   = false;
+        uint16_t chunkIndex = 0;
+        uint8_t  dataLen    = 0;
+        uint16_t crc16      = 0;
+        uint8_t  data[ota::kOtaChunkBytes]{};
+    };
+
+    struct CommittedChunkRecord {
+        bool     valid      = false;
+        uint16_t chunkIndex = 0;
+        uint8_t  dataLen    = 0;
+        uint16_t crc16      = 0;
+    };
+
     IPoleFlashWriter* writer_ = nullptr;
 #if defined(MSCB_NATIVE_TEST)
     MemoryFlashWriter defaultWriter_;
@@ -94,10 +114,27 @@ private:
     uint32_t bytesWritten_      = 0;
     uint8_t  firstHeader_[24]{};
     size_t   headerCollected_   = 0;
-    bool     missingAlertedForIdx_ = false;
-    uint16_t missingAlertedIdx_    = 0;
+
+    ReorderSlot reorderSlots_[kReorderBufferSlots]{};
+    CommittedChunkRecord recentHistory_[kRecentHistorySlots]{};
+    size_t recentHistoryCursor_ = 0;
+    uint32_t conflictRejectCount_ = 0;
+
+    uint32_t completedSessionId_     = 0;
+    uint16_t completedTotalChunks_   = 0;
+    uint16_t completedFinalChunkIdx_ = 0;
+    uint8_t  completedFinalChunkLen_ = 0;
+    uint16_t completedFinalChunkCrc_ = 0;
 
     void resetSession();
+    void recordCommittedChunk(uint16_t chunkIdx, uint8_t dataLen, uint16_t crc16);
+    bool checkCommittedConflict(uint16_t chunkIdx, uint8_t dataLen, uint16_t crc16) const;
+    bool commitSequentialChunk(uint64_t selfId,
+                               uint16_t chunkIndex,
+                               const uint8_t* data,
+                               uint8_t dataLen,
+                               uint16_t crc16,
+                               OtaReceiverStepResult& outErrRes);
 };
 
 } // namespace pole

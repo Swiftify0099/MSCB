@@ -13,6 +13,7 @@
 
 #include "link_quality.h"
 #include "mesh_protocol.h"
+#include "ota_boot_validator.h"
 #include "ota_protocol.h"
 #include "pole_ota_receiver.h"
 #include "pole_scheduler.h"
@@ -31,6 +32,30 @@ struct PoleMeshConfig {
     uint32_t childOfflineTimeoutMs  = 45000;
     uint32_t timeSyncIntervalMs     = 21600000UL; // 6 hours when synced
     uint32_t timeSyncRetryMs        = 15000;      // Retry every 15s when unsynced
+    uint32_t otaVerifyRetryIntervalMs = 5000;     // Controlled retry for post-OTA INSTALLED_VERIFIED
+    uint32_t otaMissingReqCooldownMs  = 400;      // Throttle duplicate MISSING_CHUNK_REQ only after successful enqueue
+};
+
+class IPoleOtaSessionStore {
+public:
+    virtual ~IPoleOtaSessionStore() = default;
+    virtual bool savePendingSession(uint32_t sessionId) = 0;
+    virtual uint32_t loadPendingSession() = 0;
+    virtual bool clearPendingSession() = 0;
+
+    virtual bool savePendingTargetPartition(uint32_t targetPartitionAddr) {
+        (void)targetPartitionAddr;
+        return true;
+    }
+    virtual uint32_t loadPendingTargetPartition() { return 0; }
+    virtual bool clearPendingTargetPartition() { return true; }
+
+    virtual bool saveRolledBackSession(uint32_t sessionId) {
+        (void)sessionId;
+        return true;
+    }
+    virtual uint32_t loadRolledBackSession() { return 0; }
+    virtual bool clearRolledBackSession() { return true; }
 };
 
 struct ChildHealthEntry {
@@ -43,6 +68,7 @@ struct ChildHealthEntry {
 class PoleMeshNode {
 public:
     static constexpr size_t kMaxTrackedChildren = 16;
+    static constexpr size_t kMaxTxQueueSize     = 32;
 
     explicit PoleMeshNode(uint64_t selfId, PoleMeshConfig cfg = PoleMeshConfig{});
 
@@ -54,8 +80,15 @@ public:
     bool hasPendingTx() const { return !txQueue_.empty(); }
 
     // Phase 3 & 4 security, relay, sensor, schedule, time & recovery hooks
+    void setNonceStore(security::INonceStore* store);
+    bool provisionNewMeshKeyHex(const std::string& hexKey,
+                                uint32_t bootEpoch = 1,
+                                const std::string& previousHexKey = "");
     bool setSecurityKeyHex(const std::string& hexKey, uint32_t bootEpoch = 1);
     void setBootEpoch(uint32_t bootEpoch);
+    bool isSecurityReady() const { return codec_.isKeyConfigured(); }
+    security::NonceManagerStatus securityStatus() const { return codec_.nonceStatus(); }
+    const security::SecureMeshCodec& securityCodec() const { return codec_; }
     void restorePersistedState(mesh::RegStateWire regState,
                                uint32_t lastSeq,
                                int8_t persistedDesiredRelayOn, // -1=unset, 0=OFF, 1=ON
@@ -70,9 +103,25 @@ public:
     PoleOtaReceiver& otaReceiver() { return otaReceiver_; }
 
     // Phase 5 OTA reboot & post-boot verification hooks
+    void setOtaSessionStore(IPoleOtaSessionStore* store);
+    void setOtaBootValidator(ota::OtaBootValidator* validator);
+    void setPendingOtaTargetPartition(uint32_t targetPartitionAddr);
     void setPendingOtaVerifySession(uint32_t sessionId);
+    void setRolledBackOtaSession(uint32_t sessionId);
     bool shouldRebootForOta() const { return otaRebootPending_; }
     uint32_t pendingOtaSessionId() const { return otaPendingVerifySession_; }
+    uint32_t pendingOtaTargetPartition() const { return otaPendingTargetPartition_; }
+    uint32_t rolledBackOtaSessionId() const { return otaRolledBackSession_; }
+    bool hasPendingOtaVerify() const { return otaPendingVerifySession_ != 0; }
+    bool isOtaBootAllowedToVerify() const;
+    bool isOtaVerifyConfirmed() const { return otaVerifyConfirmed_; }
+    bool isOtaNvsCleanupPending() const { return otaNeedsNvsClear_; }
+    bool isOtaVerifyTxAttempted() const { return otaVerifyTxAttempted_; }
+    uint32_t otaVerifyAttemptCount() const { return otaVerifyAttemptCount_; }
+    uint32_t otaRollbackNoticeCount() const { return otaRollbackNoticeCount_; }
+    uint32_t otaNvsClearFailCount() const { return otaNvsClearFailCount_; }
+    bool consumeOtaPersistFailure();
+    void cancelPendingOtaReboot();
     void clearPendingOtaVerify();
 
     uint64_t selfId() const { return selfId_; }
@@ -95,6 +144,9 @@ public:
     uint32_t heartbeatSentCount() const { return heartbeatSentCount_; }
     uint32_t securityRejectCount() const { return securityRejectCount_; }
     uint32_t staleSeqRejectCount() const { return staleSeqRejectCount_; }
+    uint32_t txQueueDropCount() const { return txQueueDropCount_; }
+    uint32_t otaTxDropCount() const { return otaTxDropCount_; }
+    bool hasPendingOtaStatusRetry() const { return hasPendingOtaStatusRetry_; }
 
     void setPersistedRegState(mesh::RegStateWire state) { regState_ = state; }
     void setPersistedLastSeq(uint32_t seq) { lastExecutedSeq_ = seq; }
@@ -114,9 +166,24 @@ private:
     PoleOtaReceiver otaReceiver_;
     ChildHealthEntry children_[kMaxTrackedChildren]{};
 
-    bool     otaRebootPending_        = false;
-    uint32_t otaPendingVerifySession_ = 0;
-    bool     otaVerifySent_           = false;
+    IPoleOtaSessionStore* otaSessionStore_ = nullptr;
+    ota::OtaBootValidator* bootValidator_  = nullptr;
+    bool     otaRebootPending_         = false;
+    bool     otaVerifyPersistFailed_   = false;
+    uint32_t otaPendingVerifySession_  = 0;
+    uint32_t otaPendingTargetPartition_ = 0;
+    uint32_t otaRolledBackSession_     = 0;
+    uint32_t otaRollbackNoticeCount_   = 0;
+    uint32_t otaLastRollbackTxMs_      = 0;
+    uint32_t otaLastConfirmedSession_  = 0;
+    bool     otaVerifyTxAttempted_     = false;
+    uint32_t otaLastVerifyTxMs_        = 0;
+    uint32_t otaVerifyAttemptCount_    = 0;
+    bool     otaVerifyConfirmed_       = false;
+    bool     otaNeedsNvsClear_         = false;
+    bool     otaNvsClearRetryAttempted_ = false;
+    uint32_t otaLastNvsClearAttemptMs_ = 0;
+    uint32_t otaNvsClearFailCount_     = 0;
 
     mesh::RegStateWire regState_ = mesh::RegStateWire::UNREGISTERED_OR_PENDING;
     uint32_t lastExecutedSeq_    = 0;
@@ -142,6 +209,15 @@ private:
     uint32_t heartbeatSentCount_ = 0;
     uint32_t securityRejectCount_ = 0;
     uint32_t staleSeqRejectCount_ = 0;
+    uint32_t txQueueDropCount_    = 0;
+    uint32_t otaTxDropCount_      = 0;
+
+    bool     hasPendingOtaStatusRetry_ = false;
+    ota::OtaStatusPlain pendingOtaStatusRetry_{};
+    bool     lastMissingReqSentOk_  = false;
+    uint32_t lastMissingReqSentMs_  = 0;
+    uint32_t lastMissingReqSession_ = 0;
+    uint16_t lastMissingReqChunk_   = 0;
 
     std::vector<mesh::MeshPacket> txQueue_;
 
@@ -158,8 +234,11 @@ private:
     void handleRelayCommand(const mesh::MeshPacket& pkt);
     void handleScheduleSet(const mesh::MeshPacket& pkt, uint32_t nowMs);
     void handleOtaMeta(const mesh::MeshPacket& pkt);
-    void handleOtaChunk(const mesh::MeshPacket& pkt);
-    void sendOtaStatus(const ota::OtaStatusPlain& st);
+    void handleOtaChunk(const mesh::MeshPacket& pkt, uint32_t nowMs);
+    void handleOtaVerifyAck(const mesh::MeshPacket& pkt, uint32_t nowMs);
+    bool enqueueTx(const mesh::MeshPacket& pkt, bool highPriority);
+    void queueOrScheduleOtaStatus(const ota::OtaStatusPlain& st);
+    bool sendOtaStatus(const ota::OtaStatusPlain& st);
     void sendRelayAck(uint32_t commandId,
                       uint32_t seq,
                       security::AckExecStatus execStatus,

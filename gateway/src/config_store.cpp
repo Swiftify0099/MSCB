@@ -1,8 +1,11 @@
 #include "config_store.h"
 #include "app_config.h"
+#include "mesh_protocol.h"
+#include "secure_mesh.h"
 
 #include <cctype>
 #include <cstdio>
+#include <cstring>
 
 namespace mscb {
 
@@ -157,6 +160,8 @@ constexpr char kKeyTzOffset[]    = "tz_off";
 constexpr char kKeyGwOtaUrl[]    = "gw_ota_url";
 constexpr char kKeyPoleOtaUrl[]  = "pl_ota_url";
 constexpr char kKeyGwOtaPend[]   = "gw_ota_pnd";
+constexpr char kKeyGwOtaTpart[]  = "gw_ota_tp";
+constexpr char kKeyGwOtaRb[]     = "gw_ota_rb";
 } // namespace
 
 std::string ConfigStore::deriveDefaultGatewayId() const {
@@ -202,9 +207,35 @@ bool ConfigStore::begin() {
         prefs.putString(kKeyTgAdmin, admin);
     }
     if (meshK.isEmpty() && strlen(MSCB_MESH_AES_KEY_HEX) == 32) {
-        meshK = MSCB_MESH_AES_KEY_HEX;
-        prefs.putString(kKeyMeshKey, meshK);
+        uint8_t bootKey[security::kAes128KeyBytes]{};
+        bool provisioned = security::parseHexKey128(MSCB_MESH_AES_KEY_HEX, bootKey);
+        if (provisioned) {
+            if (!nonceStore_) {
+                provisioned = false;
+                Serial.println("[Config] ERROR: Nonce store unavailable; initial mesh key bootstrap blocked.");
+            } else {
+                security::NonceManager nm;
+                nm.setStore(nonceStore_);
+                provisioned = nm.provisionNewKey(mesh::kGatewayNodeId, bootKey, nullptr);
+                if (!provisioned) {
+                    Serial.printf("[Config] ERROR: Initial mesh nonce setup failed (%s); key not saved.\n",
+                                  security::NonceManager::statusToString(nm.status()));
+                }
+            }
+        }
+        std::memset(bootKey, 0, sizeof(bootKey));
+        if (provisioned) {
+            meshK = MSCB_MESH_AES_KEY_HEX;
+            prefs.putString(kKeyMeshKey, meshK);
+        }
     }
+
+    const int32_t tzOffsetSec = prefs.getInt(kKeyTzOffset, MSCB_DEFAULT_TZ_OFFSET_SEC);
+    const String gwOtaUrl     = prefs.getString(kKeyGwOtaUrl, "");
+    const String poleOtaUrl   = prefs.getString(kKeyPoleOtaUrl, "");
+    const bool gwOtaPending   = prefs.getBool(kKeyGwOtaPend, false);
+    const uint32_t gwOtaTpart = prefs.getUInt(kKeyGwOtaTpart, 0);
+    const bool gwOtaRolledBk  = prefs.getBool(kKeyGwOtaRb, false);
 
     prefs.end();
 
@@ -215,10 +246,12 @@ bool ConfigStore::begin() {
     config_.telegramAdminChatId = admin.c_str();
     config_.meshAesKeyHex       = meshK.c_str();
     config_.meshBootEpoch       = epoch;
-    config_.tzOffsetSec         = prefs.getInt(kKeyTzOffset, MSCB_DEFAULT_TZ_OFFSET_SEC);
-    config_.gwOtaUrl            = prefs.getString(kKeyGwOtaUrl, "").c_str();
-    config_.poleOtaUrl          = prefs.getString(kKeyPoleOtaUrl, "").c_str();
-    config_.gwOtaPendingVerify  = prefs.getBool(kKeyGwOtaPend, false);
+    config_.tzOffsetSec         = tzOffsetSec;
+    config_.gwOtaUrl            = gwOtaUrl.c_str();
+    config_.poleOtaUrl          = poleOtaUrl.c_str();
+    config_.gwOtaPendingVerify  = gwOtaPending;
+    config_.gwOtaTargetPartAddr = gwOtaTpart;
+    config_.gwOtaRolledBack     = gwOtaRolledBk;
 
     Serial.printf("[Config] Loaded NVS: gw_id=%s ssid=%s pass=%s tg_token=%s tg_admin=%s mesh_key=%s epoch=%lu\n",
                   config_.gatewayId.c_str(),
@@ -306,16 +339,43 @@ bool ConfigStore::saveGatewayId(const std::string& gatewayId) {
 }
 
 bool ConfigStore::saveMeshKeyHex(const std::string& hexKey) {
+    uint8_t newKey[security::kAes128KeyBytes]{};
+    if (!security::parseHexKey128(hexKey, newKey)) {
+        return false;
+    }
+    if (!nonceStore_) {
+        std::memset(newKey, 0, sizeof(newKey));
+        Serial.println("[Config] ERROR: Nonce store unavailable; refusing mesh key update.");
+        return false;
+    }
+    uint8_t prevKey[security::kAes128KeyBytes]{};
+    const bool hasPrev = !config_.meshAesKeyHex.empty() &&
+                         security::parseHexKey128(config_.meshAesKeyHex, prevKey);
+    security::NonceManager nm;
+    nm.setStore(nonceStore_);
+    const bool nonceOk = nm.provisionNewKey(mesh::kGatewayNodeId,
+                                            newKey,
+                                            hasPrev ? prevKey : nullptr);
+    std::memset(newKey, 0, sizeof(newKey));
+    std::memset(prevKey, 0, sizeof(prevKey));
+    if (!nonceOk) {
+        Serial.printf("[Config] ERROR: Mesh key nonce provisioning failed (%s).\n",
+                      security::NonceManager::statusToString(nm.status()));
+        return false;
+    }
+
     Preferences prefs;
     if (!prefs.begin(config::kNvsNamespace, false)) {
         return false;
     }
     const size_t written = prefs.putString(kKeyMeshKey, hexKey.c_str());
+    const String readback = prefs.getString(kKeyMeshKey, "");
     prefs.end();
-    if (written == 0 && !hexKey.empty()) {
+    if ((written == 0 && !hexKey.empty()) || std::string(readback.c_str()) != hexKey) {
         return false;
     }
     config_.meshAesKeyHex = hexKey;
+    ++config_.meshKeyRevision;
     return true;
 }
 
@@ -353,13 +413,39 @@ bool ConfigStore::savePoleOtaUrl(const std::string& url) {
 }
 
 bool ConfigStore::saveGwOtaPendingVerify(bool pending) {
+    return saveGwOtaPendingState(pending, pending ? config_.gwOtaTargetPartAddr : 0);
+}
+
+bool ConfigStore::saveGwOtaPendingState(bool pending, uint32_t targetPartAddr) {
     Preferences prefs;
     if (!prefs.begin(config::kNvsNamespace, false)) {
         return false;
     }
     prefs.putBool(kKeyGwOtaPend, pending);
+    prefs.putUInt(kKeyGwOtaTpart, pending ? targetPartAddr : 0);
+    const bool rbPend = prefs.getBool(kKeyGwOtaPend, !pending);
+    const uint32_t rbPart = prefs.getUInt(kKeyGwOtaTpart, 0xFFFFFFFFUL);
     prefs.end();
-    config_.gwOtaPendingVerify = pending;
+    if (rbPend != pending || rbPart != (pending ? targetPartAddr : 0)) {
+        return false;
+    }
+    config_.gwOtaPendingVerify  = pending;
+    config_.gwOtaTargetPartAddr = pending ? targetPartAddr : 0;
+    return true;
+}
+
+bool ConfigStore::saveGwOtaRolledBack(bool rolledBack) {
+    Preferences prefs;
+    if (!prefs.begin(config::kNvsNamespace, false)) {
+        return false;
+    }
+    prefs.putBool(kKeyGwOtaRb, rolledBack);
+    const bool rb = prefs.getBool(kKeyGwOtaRb, !rolledBack);
+    prefs.end();
+    if (rb != rolledBack) {
+        return false;
+    }
+    config_.gwOtaRolledBack = rolledBack;
     return true;
 }
 

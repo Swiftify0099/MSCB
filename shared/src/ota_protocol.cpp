@@ -142,12 +142,10 @@ bool sealOtaMeta(security::SecureMeshCodec& codec,
     plain[18] = meta.chunkSize;
     std::memcpy(plain + 19, meta.sha256, kSha256Bytes);
 
-    // Build deterministic unique IV from codec nonce via encryptGcm using a stack counter
-    static uint32_t sMetaNonce = 1;
     uint8_t iv[security::kGcmIvBytes]{};
-    writeU32Le(iv + 0, static_cast<uint32_t>(originId & 0xFFFFFFFFULL));
-    writeU32Le(iv + 4, meta.sessionId);
-    writeU32Le(iv + 8, sMetaNonce++);
+    if (!codec.allocateNonce(originId, iv)) {
+        return false;
+    }
 
     uint8_t aad[security::kAadBytes];
     security::buildMeshAad(mesh::MeshMsgType::OTA_META, originId, finalDestId, aad);
@@ -251,11 +249,10 @@ bool sealOtaStatus(security::SecureMeshCodec& codec,
     writeU16Le(plain + 17, st.totalChunks);
     plain[19] = st.hopCount;
 
-    static uint32_t sStNonce = 1;
     uint8_t iv[security::kGcmIvBytes]{};
-    writeU32Le(iv + 0, static_cast<uint32_t>(originId & 0xFFFFFFFFULL));
-    writeU32Le(iv + 4, st.sessionId);
-    writeU32Le(iv + 8, 0x80000000UL | (sStNonce++));
+    if (!codec.allocateNonce(originId, iv)) {
+        return false;
+    }
 
     uint8_t aad[security::kAadBytes];
     security::buildMeshAad(mesh::MeshMsgType::OTA_STATUS, originId, finalDestId, aad);
@@ -296,6 +293,66 @@ bool openOtaStatus(const security::SecureMeshCodec& codec,
     outSt.receivedChunks   = readU16Le(plain + 15);
     outSt.totalChunks      = readU16Le(plain + 17);
     outSt.hopCount         = plain[19];
+    return true;
+}
+
+bool sealOtaVerifyAck(security::SecureMeshCodec& codec,
+                      const OtaVerifyAckPlain& ack,
+                      uint64_t originId,
+                      uint64_t finalDestId,
+                      uint8_t* outBuf,
+                      size_t maxOut,
+                      uint8_t& outLen) {
+    constexpr size_t kPlainLen = 13; // 8 + 4 + 1
+    constexpr size_t kTotalLen = security::kGcmIvBytes + kPlainLen + security::kGcmTagBytes; // 41
+    if (!outBuf || maxOut < kTotalLen || !codec.isKeyConfigured()) {
+        return false;
+    }
+    uint8_t plain[kPlainLen];
+    writeU64Le(plain + 0, ack.targetPoleId);
+    writeU32Le(plain + 8, ack.sessionId);
+    plain[12] = ack.ackStatus;
+
+    uint8_t iv[security::kGcmIvBytes]{};
+    if (!codec.allocateNonce(originId, iv)) {
+        return false;
+    }
+
+    uint8_t aad[security::kAadBytes];
+    security::buildMeshAad(mesh::MeshMsgType::OTA_VERIFY_ACK, originId, finalDestId, aad);
+
+    std::memcpy(outBuf, iv, security::kGcmIvBytes);
+    if (!codec.encryptGcm(iv, aad, sizeof(aad), plain, kPlainLen,
+                          outBuf + security::kGcmIvBytes,
+                          outBuf + security::kGcmIvBytes + kPlainLen)) {
+        return false;
+    }
+    outLen = static_cast<uint8_t>(kTotalLen);
+    return true;
+}
+
+bool openOtaVerifyAck(const security::SecureMeshCodec& codec,
+                      const uint8_t* inBuf,
+                      size_t inLen,
+                      uint64_t originId,
+                      uint64_t finalDestId,
+                      OtaVerifyAckPlain& outAck) {
+    constexpr size_t kPlainLen = 13;
+    constexpr size_t kTotalLen = security::kGcmIvBytes + kPlainLen + security::kGcmTagBytes;
+    if (!inBuf || inLen != kTotalLen || !codec.isKeyConfigured()) {
+        return false;
+    }
+    uint8_t aad[security::kAadBytes];
+    security::buildMeshAad(mesh::MeshMsgType::OTA_VERIFY_ACK, originId, finalDestId, aad);
+    uint8_t plain[kPlainLen];
+    if (!codec.decryptGcm(inBuf, aad, sizeof(aad),
+                          inBuf + security::kGcmIvBytes, kPlainLen,
+                          inBuf + security::kGcmIvBytes + kPlainLen, plain)) {
+        return false;
+    }
+    outAck.targetPoleId = readU64Le(plain + 0);
+    outAck.sessionId    = readU32Le(plain + 8);
+    outAck.ackStatus    = plain[12];
     return true;
 }
 
@@ -451,7 +508,155 @@ bool OtaChunkTracker::findNextMissing(uint16_t& outIndex) const {
     return false;
 }
 
+// ---------------- LoRa Airtime & Multi-Hop Pacing ----------------
+
+bool isValidLoRaBandwidthHz(long bandwidthHz) {
+    switch (bandwidthHz) {
+        case 7800L:
+        case 10400L:
+        case 15600L:
+        case 20800L:
+        case 31250L:
+        case 41700L:
+        case 62500L:
+        case 125000L:
+        case 250000L:
+        case 500000L:
+            return true;
+        default:
+            return false;
+    }
+}
+
+bool isValidLoRaRadioConfig(const lora::LoRaRadioConfig& cfg) {
+    return cfg.spreadingFactor >= 6 &&
+           cfg.spreadingFactor <= 12 &&
+           cfg.codingRateDenom >= 5 &&
+           cfg.codingRateDenom <= 8 &&
+           cfg.preambleSymbols >= 1 &&
+           isValidLoRaBandwidthHz(cfg.signalBandwidth);
+}
+
+uint32_t calculateLoRaAirtimeMs(size_t wirePacketBytes,
+                                uint8_t sf,
+                                long bandwidthHz,
+                                uint8_t codingRateDenom,
+                                uint16_t preambleSymbols,
+                                bool implicitHeader,
+                                bool crcEnabled) {
+    if (wirePacketBytes > lora::kMaxRadioPayloadBytes ||
+        sf < 6 || sf > 12 ||
+        !isValidLoRaBandwidthHz(bandwidthHz) ||
+        codingRateDenom < 5 || codingRateDenom > 8 ||
+        preambleSymbols == 0) {
+        return 0;
+    }
+
+    const uint64_t cr = static_cast<uint64_t>(codingRateDenom - 4);
+    const uint64_t symCount = 1ULL << sf;
+    // LDRO enabled when T_sym = (2^SF * 1000 / BW) >= 16 ms
+    const uint64_t de = ((symCount * 1000ULL) >= (16ULL * static_cast<uint64_t>(bandwidthHz))) ? 1ULL : 0ULL;
+    const int64_t ih = implicitHeader ? 1 : 0;
+    const int64_t crc = crcEnabled ? 1 : 0;
+
+    const int64_t num = 8LL * static_cast<int64_t>(wirePacketBytes)
+                      - 4LL * static_cast<int64_t>(sf)
+                      + 28LL
+                      + 16LL * crc
+                      - 20LL * ih;
+    const int64_t den = 4LL * (static_cast<int64_t>(sf) - 2LL * static_cast<int64_t>(de));
+    uint64_t payloadBlocks = 0;
+    if (num > 0 && den > 0) {
+        payloadBlocks = static_cast<uint64_t>((num + den - 1LL) / den);
+    }
+
+    const uint64_t nPayload = 8ULL + payloadBlocks * (cr + 4ULL);
+    // Total symbols in quarter-symbols: (preamble + 4.25 + nPayload) * 4
+    const uint64_t totalQuarterSymbols = 4ULL * static_cast<uint64_t>(preambleSymbols) + 17ULL + 4ULL * nPayload;
+    const uint64_t numMs = totalQuarterSymbols * symCount * 1000ULL;
+    const uint64_t denMs = 4ULL * static_cast<uint64_t>(bandwidthHz);
+    const uint64_t roundedUp = (numMs + denMs - 1ULL) / denMs;
+    if (roundedUp > 0xFFFFFFFFULL) {
+        return 0;
+    }
+    return (roundedUp > 0ULL) ? static_cast<uint32_t>(roundedUp) : 1U;
+}
+
+uint32_t calculateLoRaAirtimeMs(size_t wirePacketBytes, const lora::LoRaRadioConfig& cfg) {
+    return calculateLoRaAirtimeMs(wirePacketBytes,
+                                  cfg.spreadingFactor,
+                                  cfg.signalBandwidth,
+                                  cfg.codingRateDenom,
+                                  cfg.preambleSymbols,
+                                  cfg.implicitHeader,
+                                  cfg.crcEnabled);
+}
+
+uint32_t calculateOtaPacketPacingMs(size_t wirePacketBytes,
+                                    uint8_t hopCount,
+                                    const lora::LoRaRadioConfig& cfg) {
+    const uint32_t singleHopAirMs = calculateLoRaAirtimeMs(wirePacketBytes, cfg);
+    if (singleHopAirMs == 0) {
+        return 0;
+    }
+    const uint8_t hops = (hopCount == 0) ? 1 : hopCount;
+    // Allow full single-hop airtime plus per-hop turnaround/RX-switch guard so
+    // intermediate repeaters finish forwarding before the next downstream packet.
+    const uint8_t forwardWindowHops = (hops > 3) ? 3 : hops;
+    constexpr uint32_t kRadioTurnaroundGuardMs = 45;
+    return singleHopAirMs * static_cast<uint32_t>(forwardWindowHops) +
+           kRadioTurnaroundGuardMs * static_cast<uint32_t>(hops);
+}
+
+RadioTxPacer::RadioTxPacer(uint32_t turnaroundGuardMs, const lora::LoRaRadioConfig& radioCfg)
+    : turnaroundGuardMs_(turnaroundGuardMs), radioCfg_(radioCfg) {}
+
+bool RadioTxPacer::canTransmitRadio(uint32_t nowMs) const {
+    if (!hasRadioDeadline_) {
+        return true;
+    }
+    return static_cast<int32_t>(nowMs - nextRadioTxAllowedMs_) >= 0;
+}
+
+bool RadioTxPacer::canTransmitOta(uint32_t nowMs) const {
+    if (!canTransmitRadio(nowMs)) {
+        return false;
+    }
+    if (!hasOtaDeadline_) {
+        return true;
+    }
+    return static_cast<int32_t>(nowMs - nextOtaTxAllowedMs_) >= 0;
+}
+
+uint32_t RadioTxPacer::onRadioTxComplete(size_t wirePacketBytes, uint32_t txDoneMs) {
+    const uint32_t airMs = calculateLoRaAirtimeMs(wirePacketBytes, radioCfg_);
+    const uint32_t guardWindowMs = airMs + turnaroundGuardMs_;
+    nextRadioTxAllowedMs_ = txDoneMs + guardWindowMs;
+    hasRadioDeadline_ = true;
+    return guardWindowMs;
+}
+
+uint32_t RadioTxPacer::onOtaTxComplete(size_t wirePacketBytes,
+                                       uint8_t hopCount,
+                                       bool isMetaPacket,
+                                       uint32_t txDoneMs) {
+    onRadioTxComplete(wirePacketBytes, txDoneMs);
+    uint32_t paceMs = calculateOtaPacketPacingMs(wirePacketBytes, hopCount, radioCfg_);
+    if (isMetaPacket && paceMs < kOtaMetaRetryMinSpacingMs) {
+        paceMs = kOtaMetaRetryMinSpacingMs;
+    }
+    nextOtaTxAllowedMs_ = txDoneMs + paceMs;
+    hasOtaDeadline_ = true;
+    return paceMs;
+}
+
 // ---------------- OtaCampaignManager ----------------
+
+void OtaCampaignManager::seedSessionBase(uint32_t nextBase) {
+    if (nextBase > nextSessionId_) {
+        nextSessionId_ = nextBase;
+    }
+}
 
 bool OtaCampaignManager::startCampaign(const std::vector<OtaPoleJob>& targets,
                                        uint32_t totalBytes,
@@ -468,14 +673,19 @@ bool OtaCampaignManager::startCampaign(const std::vector<OtaPoleJob>& targets,
     std::memcpy(stagedSha256_, sha256, kSha256Bytes);
 
     for (size_t i = 0; i < jobs_.size(); ++i) {
-        jobs_[i].sessionId       = nextSessionId_++;
-        jobs_[i].totalChunks     = totalChunks;
-        jobs_[i].confirmedChunks = 0;
-        jobs_[i].nextChunkToSend = 0;
-        jobs_[i].retries         = 0;
-        jobs_[i].lastActivityMs  = nowMs;
-        jobs_[i].state           = (i == 0) ? OtaJobState::SENDING_META : OtaJobState::QUEUED;
-        jobs_[i].detail          = (i == 0) ? "Sending OTA metadata" : "Queued in campaign";
+        jobs_[i].sessionId              = nextSessionId_++;
+        jobs_[i].totalChunks            = totalChunks;
+        jobs_[i].confirmedChunks        = 0;
+        jobs_[i].ackedUpTo              = 0;
+        jobs_[i].nextChunkToSend        = 0;
+        jobs_[i].highWaterSent          = 0;
+        jobs_[i].retries                = 0;
+        jobs_[i].lastActivityMs         = nowMs;
+        jobs_[i].timedOutAwaitingVerify = false;
+        jobs_[i].routePaused            = false;
+        jobs_[i].selectiveResendQueue.clear();
+        jobs_[i].state                  = (i == 0) ? OtaJobState::SENDING_META : OtaJobState::QUEUED;
+        jobs_[i].detail                 = (i == 0) ? "Sending OTA metadata" : "Queued in campaign";
     }
     return true;
 }
@@ -486,6 +696,7 @@ void OtaCampaignManager::abortCampaign(const std::string& reason) {
             j.state != OtaJobState::FAILED &&
             j.state != OtaJobState::UNREACHABLE) {
             j.state = OtaJobState::FAILED;
+            j.selectiveResendQueue.clear();
             j.detail = reason;
         }
     }
@@ -520,12 +731,74 @@ OtaPoleJob* OtaCampaignManager::currentActiveJob() {
     return nullptr;
 }
 
+bool OtaCampaignManager::peekNextChunkToSend(uint16_t& outChunkIdx) const {
+    if (activeIdx_ >= jobs_.size()) {
+        return false;
+    }
+    const auto& job = jobs_[activeIdx_];
+    if (job.state != OtaJobState::TRANSFERRING_CHUNKS) {
+        return false;
+    }
+    if (!job.selectiveResendQueue.empty()) {
+        outChunkIdx = job.selectiveResendQueue.front();
+        return outChunkIdx < job.totalChunks;
+    }
+    uint32_t windowEnd = static_cast<uint32_t>(job.ackedUpTo) + kOtaWindowSize;
+    if (windowEnd > job.totalChunks) {
+        windowEnd = job.totalChunks;
+    }
+    const uint16_t candidate = (job.nextChunkToSend >= job.highWaterSent)
+        ? job.nextChunkToSend
+        : job.highWaterSent;
+    if (candidate < windowEnd) {
+        outChunkIdx = candidate;
+        return true;
+    }
+    return false;
+}
+
+void OtaCampaignManager::markChunkTransmitted(uint16_t chunkIdx, uint32_t nowMs) {
+    OtaPoleJob* job = currentActiveJob();
+    if (!job || job->state != OtaJobState::TRANSFERRING_CHUNKS) {
+        return;
+    }
+    job->routePaused = false;
+    job->lastActivityMs = nowMs;
+
+    if (!job->selectiveResendQueue.empty() && job->selectiveResendQueue.front() == chunkIdx) {
+        job->selectiveResendQueue.erase(job->selectiveResendQueue.begin());
+        if (job->nextChunkToSend < job->highWaterSent) {
+            job->nextChunkToSend = job->highWaterSent;
+        }
+        return;
+    }
+
+    if (chunkIdx >= job->highWaterSent) {
+        job->highWaterSent = static_cast<uint16_t>(chunkIdx + 1);
+    }
+    if (job->nextChunkToSend <= chunkIdx) {
+        job->nextChunkToSend = static_cast<uint16_t>(chunkIdx + 1);
+    }
+}
+
+void OtaCampaignManager::noteRouteUnavailable(uint32_t nowMs) {
+    (void)nowMs;
+    OtaPoleJob* job = currentActiveJob();
+    if (!job) return;
+    if (!job->routePaused) {
+        job->routePaused = true;
+        job->detail = "Waiting for mesh route recovery";
+    }
+}
+
 void OtaCampaignManager::advanceToNextJob(uint32_t nowMs) {
     ++activeIdx_;
     if (activeIdx_ < jobs_.size() && jobs_[activeIdx_].state == OtaJobState::QUEUED) {
         jobs_[activeIdx_].state = OtaJobState::SENDING_META;
         jobs_[activeIdx_].retries = 0;
         jobs_[activeIdx_].lastActivityMs = nowMs;
+        jobs_[activeIdx_].routePaused = false;
+        jobs_[activeIdx_].selectiveResendQueue.clear();
         jobs_[activeIdx_].detail = "Sending OTA metadata";
     }
 }
@@ -544,37 +817,146 @@ bool OtaCampaignManager::handlePoleStatus(const OtaStatusPlain& st,
         return false;
     }
 
+    const auto code = static_cast<OtaPoleStatusCode>(st.statusCode);
+    if (matched->state == OtaJobState::UNREACHABLE ||
+        (matched->state == OtaJobState::FAILED &&
+         code != OtaPoleStatusCode::INSTALLED_VERIFIED &&
+         code != OtaPoleStatusCode::ROLLBACK_DETECTED &&
+         code != OtaPoleStatusCode::FAILED_HASH_MISMATCH &&
+         code != OtaPoleStatusCode::FAILED_BAD_IMAGE &&
+         code != OtaPoleStatusCode::FAILED_FLASH_WRITE &&
+         code != OtaPoleStatusCode::REJECTED_TARGET &&
+         code != OtaPoleStatusCode::REJECTED_SECURITY)) {
+        return false;
+    }
+
+    if (matched->state == OtaJobState::CONFIRMED_UPDATED) {
+        if (code == OtaPoleStatusCode::INSTALLED_VERIFIED) {
+            outSummaryEvent.clear();
+            return true;
+        }
+        return false;
+    }
+
     matched->lastActivityMs = nowMs;
     matched->retries = 0;
-    matched->confirmedChunks = st.receivedChunks;
+    matched->routePaused = false;
+    if (st.receivedChunks > matched->confirmedChunks && st.receivedChunks <= matched->totalChunks) {
+        matched->confirmedChunks = st.receivedChunks;
+    }
 
-    const auto code = static_cast<OtaPoleStatusCode>(st.statusCode);
     switch (code) {
         case OtaPoleStatusCode::META_ACK:
+            if (matched->state == OtaJobState::AWAITING_FINAL_VERIFY) {
+                return false;
+            }
             matched->state = OtaJobState::TRANSFERRING_CHUNKS;
-            matched->nextChunkToSend = st.nextMissingChunk;
+            if (st.nextMissingChunk <= matched->totalChunks) {
+                matched->ackedUpTo = st.nextMissingChunk;
+                if (matched->nextChunkToSend < matched->ackedUpTo) {
+                    matched->nextChunkToSend = matched->ackedUpTo;
+                }
+                if (matched->highWaterSent < matched->ackedUpTo) {
+                    matched->highWaterSent = matched->ackedUpTo;
+                }
+            }
+            matched->selectiveResendQueue.clear();
             matched->detail = "Metadata accepted; transferring chunks";
             return true;
 
-        case OtaPoleStatusCode::MISSING_CHUNK_REQ:
-            matched->state = OtaJobState::TRANSFERRING_CHUNKS;
+        case OtaPoleStatusCode::CHUNK_ACK: {
+            if (matched->state != OtaJobState::TRANSFERRING_CHUNKS) {
+                return false;
+            }
+            if (st.nextMissingChunk > matched->totalChunks) {
+                return false;
+            }
+            if (st.nextMissingChunk > matched->ackedUpTo) {
+                matched->ackedUpTo = st.nextMissingChunk;
+            }
+            if (matched->ackedUpTo > matched->confirmedChunks) {
+                matched->confirmedChunks = matched->ackedUpTo;
+            }
+            if (matched->nextChunkToSend < matched->ackedUpTo) {
+                matched->nextChunkToSend = matched->ackedUpTo;
+            }
+            if (matched->highWaterSent < matched->ackedUpTo) {
+                matched->highWaterSent = matched->ackedUpTo;
+            }
+            // Prune any selective resend entries that are now confirmed written
+            for (size_t i = 0; i < matched->selectiveResendQueue.size();) {
+                if (matched->selectiveResendQueue[i] < matched->ackedUpTo) {
+                    matched->selectiveResendQueue.erase(matched->selectiveResendQueue.begin() + i);
+                } else {
+                    ++i;
+                }
+            }
+            matched->detail = "Confirmed " + std::to_string(matched->ackedUpTo) +
+                              "/" + std::to_string(matched->totalChunks) + " chunks";
+            return true;
+        }
+
+        case OtaPoleStatusCode::MISSING_CHUNK_REQ: {
+            if (matched->state != OtaJobState::TRANSFERRING_CHUNKS ||
+                st.nextMissingChunk >= matched->totalChunks) {
+                return false;
+            }
+            if (st.nextMissingChunk > matched->ackedUpTo) {
+                matched->ackedUpTo = st.nextMissingChunk;
+            }
+            if (matched->ackedUpTo > matched->confirmedChunks) {
+                matched->confirmedChunks = matched->ackedUpTo;
+            }
+            if (matched->nextChunkToSend > matched->highWaterSent) {
+                matched->highWaterSent = matched->nextChunkToSend;
+            }
+            bool alreadyQueued = false;
+            for (uint16_t q : matched->selectiveResendQueue) {
+                if (q == st.nextMissingChunk) {
+                    alreadyQueued = true;
+                    break;
+                }
+            }
+            if (!alreadyQueued && matched->selectiveResendQueue.size() < kOtaWindowSize) {
+                matched->selectiveResendQueue.push_back(st.nextMissingChunk);
+            }
             matched->nextChunkToSend = st.nextMissingChunk;
             matched->detail = "Retransmitting missing chunk #" + std::to_string(st.nextMissingChunk);
             return true;
+        }
 
         case OtaPoleStatusCode::READY_TO_REBOOT:
+            if (matched->state == OtaJobState::AWAITING_FINAL_VERIFY) {
+                outSummaryEvent.clear();
+                return true;
+            }
             matched->state = OtaJobState::AWAITING_FINAL_VERIFY;
+            matched->ackedUpTo = matched->totalChunks;
             matched->confirmedChunks = matched->totalChunks;
+            matched->selectiveResendQueue.clear();
             matched->detail = "SHA-256 verified; Pole rebooting to verify";
             outSummaryEvent = matched->poleName + ": firmware verified, rebooting to confirm...";
             return true;
 
         case OtaPoleStatusCode::INSTALLED_VERIFIED:
-            matched->state = OtaJobState::CONFIRMED_UPDATED;
-            matched->confirmedChunks = matched->totalChunks;
-            matched->detail = "OTA Installed & Post-Reboot Verified";
-            outSummaryEvent = matched->poleName + ": OTA CONFIRMED & verified after reboot.";
-            advanceToNextJob(nowMs);
+            if (matched->state != OtaJobState::AWAITING_FINAL_VERIFY &&
+                matched->state != OtaJobState::SENDING_META &&
+                matched->state != OtaJobState::TRANSFERRING_CHUNKS &&
+                !(matched->state == OtaJobState::FAILED && matched->timedOutAwaitingVerify)) {
+                return false;
+            }
+            matched->state                  = OtaJobState::CONFIRMED_UPDATED;
+            matched->timedOutAwaitingVerify = false;
+            matched->ackedUpTo              = matched->totalChunks;
+            matched->confirmedChunks        = matched->totalChunks;
+            matched->selectiveResendQueue.clear();
+            matched->detail                 = "OTA Installed & Post-Reboot Verified";
+            outSummaryEvent                 = matched->poleName + ": OTA CONFIRMED & verified after reboot.";
+            if (activeIdx_ < jobs_.size() &&
+                jobs_[activeIdx_].poleId == matched->poleId &&
+                jobs_[activeIdx_].sessionId == matched->sessionId) {
+                advanceToNextJob(nowMs);
+            }
             return true;
 
         case OtaPoleStatusCode::FAILED_HASH_MISMATCH:
@@ -583,10 +965,21 @@ bool OtaCampaignManager::handlePoleStatus(const OtaStatusPlain& st,
         case OtaPoleStatusCode::REJECTED_TARGET:
         case OtaPoleStatusCode::REJECTED_SECURITY:
         case OtaPoleStatusCode::ROLLBACK_DETECTED:
+            if (matched->state == OtaJobState::FAILED) {
+                outSummaryEvent.clear();
+                return true;
+            }
             matched->state = OtaJobState::FAILED;
-            matched->detail = "Pole rejected/failed OTA (code=" + std::to_string(st.statusCode) + ")";
+            matched->selectiveResendQueue.clear();
+            matched->detail = (code == OtaPoleStatusCode::ROLLBACK_DETECTED)
+                ? "Pole OTA rolled back to prior firmware (ROLLBACK_DETECTED)"
+                : ("Pole rejected/failed OTA (code=" + std::to_string(st.statusCode) + ")");
             outSummaryEvent = matched->poleName + ": " + matched->detail;
-            advanceToNextJob(nowMs);
+            if (activeIdx_ < jobs_.size() &&
+                jobs_[activeIdx_].poleId == matched->poleId &&
+                jobs_[activeIdx_].sessionId == matched->sessionId) {
+                advanceToNextJob(nowMs);
+            }
             return true;
 
         default:
@@ -610,6 +1003,7 @@ std::vector<OtaPoleJob> OtaCampaignManager::checkTimeouts(uint32_t nowMs) {
     job->lastActivityMs = nowMs;
     if (job->state == OtaJobState::AWAITING_FINAL_VERIFY) {
         job->state = OtaJobState::FAILED;
+        job->timedOutAwaitingVerify = true;
         job->detail = "Post-reboot OTA verification timed out (possible rollback)";
         finishedErrors.push_back(*job);
         advanceToNextJob(nowMs);
@@ -618,9 +1012,33 @@ std::vector<OtaPoleJob> OtaCampaignManager::checkTimeouts(uint32_t nowMs) {
 
     if (++job->retries >= kMaxRetriesPerStep) {
         job->state = OtaJobState::UNREACHABLE;
+        job->selectiveResendQueue.clear();
         job->detail = "Pole unreachable / OTA transfer stalled";
         finishedErrors.push_back(*job);
         advanceToNextJob(nowMs);
+        return finishedErrors;
+    }
+
+    // Re-queue unacknowledged window on timeout (recovers lost final chunk or lost ACK)
+    if (job->state == OtaJobState::TRANSFERRING_CHUNKS && job->ackedUpTo < job->totalChunks) {
+        uint32_t winEnd = static_cast<uint32_t>(job->ackedUpTo) + kOtaWindowSize;
+        if (winEnd > job->totalChunks) {
+            winEnd = job->totalChunks;
+        }
+        for (uint32_t idx = job->ackedUpTo; idx < winEnd; ++idx) {
+            bool present = false;
+            for (uint16_t q : job->selectiveResendQueue) {
+                if (q == static_cast<uint16_t>(idx)) {
+                    present = true;
+                    break;
+                }
+            }
+            if (!present && job->selectiveResendQueue.size() < kOtaWindowSize) {
+                job->selectiveResendQueue.push_back(static_cast<uint16_t>(idx));
+            }
+        }
+        job->nextChunkToSend = job->ackedUpTo;
+        job->detail = "Timeout retry from chunk #" + std::to_string(job->ackedUpTo);
     }
     return finishedErrors;
 }

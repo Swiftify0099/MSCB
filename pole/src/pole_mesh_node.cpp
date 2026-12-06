@@ -14,11 +14,24 @@ void PoleMeshNode::setBootEpoch(uint32_t bootEpoch) {
     nextPacketId_ = ((bootEpoch & 0xFFFFUL) << 16) + 1UL;
 }
 
-bool PoleMeshNode::setSecurityKeyHex(const std::string& hexKey, uint32_t bootEpoch) {
-    if (!codec_.setKeyHex(hexKey)) {
+void PoleMeshNode::setNonceStore(security::INonceStore* store) {
+    codec_.setNonceStore(store);
+}
+
+bool PoleMeshNode::provisionNewMeshKeyHex(const std::string& hexKey,
+                                          uint32_t bootEpoch,
+                                          const std::string& previousHexKey) {
+    if (!codec_.provisionNewKeyHex(hexKey, selfId_, previousHexKey)) {
         return false;
     }
-    codec_.setNonceState(selfId_, bootEpoch);
+    setBootEpoch(bootEpoch);
+    return true;
+}
+
+bool PoleMeshNode::setSecurityKeyHex(const std::string& hexKey, uint32_t bootEpoch) {
+    if (!codec_.activateExistingKeyHex(hexKey, selfId_)) {
+        return false;
+    }
     setBootEpoch(bootEpoch);
     return true;
 }
@@ -37,14 +50,65 @@ void PoleMeshNode::restorePersistedState(mesh::RegStateWire regState,
     }
 }
 
+void PoleMeshNode::setOtaSessionStore(IPoleOtaSessionStore* store) {
+    otaSessionStore_ = store;
+}
+
+void PoleMeshNode::setOtaBootValidator(ota::OtaBootValidator* validator) {
+    bootValidator_ = validator;
+}
+
+void PoleMeshNode::setPendingOtaTargetPartition(uint32_t targetPartitionAddr) {
+    otaPendingTargetPartition_ = targetPartitionAddr;
+}
+
 void PoleMeshNode::setPendingOtaVerifySession(uint32_t sessionId) {
-    otaPendingVerifySession_ = sessionId;
-    otaVerifySent_           = false;
+    otaPendingVerifySession_   = sessionId;
+    otaVerifyTxAttempted_      = false;
+    otaLastVerifyTxMs_         = 0;
+    otaVerifyConfirmed_        = false;
+    otaNeedsNvsClear_          = false;
+    otaNvsClearRetryAttempted_ = false;
+    otaLastNvsClearAttemptMs_  = 0;
+}
+
+void PoleMeshNode::setRolledBackOtaSession(uint32_t sessionId) {
+    otaRolledBackSession_   = sessionId;
+    otaRollbackNoticeCount_ = 0;
+    otaLastRollbackTxMs_    = 0;
+    if (sessionId != 0) {
+        otaPendingVerifySession_ = 0;
+    }
+}
+
+bool PoleMeshNode::isOtaBootAllowedToVerify() const {
+    if (!bootValidator_) {
+        return true;
+    }
+    if (bootValidator_->isRolledBackRecovery()) {
+        return false;
+    }
+    return bootValidator_->canSendInstalledVerified();
+}
+
+bool PoleMeshNode::consumeOtaPersistFailure() {
+    const bool failed = otaVerifyPersistFailed_;
+    otaVerifyPersistFailed_ = false;
+    return failed;
+}
+
+void PoleMeshNode::cancelPendingOtaReboot() {
+    otaRebootPending_ = false;
 }
 
 void PoleMeshNode::clearPendingOtaVerify() {
-    otaPendingVerifySession_ = 0;
-    otaVerifySent_           = false;
+    otaPendingVerifySession_   = 0;
+    otaVerifyTxAttempted_      = false;
+    otaLastVerifyTxMs_         = 0;
+    otaVerifyConfirmed_        = false;
+    otaNeedsNvsClear_          = false;
+    otaNvsClearRetryAttempted_ = false;
+    otaLastNvsClearAttemptMs_  = 0;
 }
 
 uint32_t PoleMeshNode::currentLocalEpochSec(uint32_t nowMs) const {
@@ -96,7 +160,7 @@ void PoleMeshNode::enqueueBeacon() {
     pkt.maxHops     = 1;
 
     if (mesh::encodePoleBeacon(bp, pkt.payload, sizeof(pkt.payload), pkt.payloadLen)) {
-        txQueue_.push_back(pkt);
+        enqueueTx(pkt, false);
     }
 }
 
@@ -142,9 +206,10 @@ void PoleMeshNode::enqueueDiscoveryReport(uint32_t nowMs) {
     pkt.maxHops     = mesh::kMaxMeshHops;
 
     if (mesh::encodeDiscoveryReport(rpt, pkt.payload, sizeof(pkt.payload), pkt.payloadLen)) {
-        txQueue_.push_back(pkt);
-        discoveryPending_ = false;
-        lastDiscoveryMs_ = nowMs;
+        if (enqueueTx(pkt, false)) {
+            discoveryPending_ = false;
+            lastDiscoveryMs_ = nowMs;
+        }
     }
 }
 
@@ -180,9 +245,10 @@ void PoleMeshNode::enqueueHeartbeat(uint32_t nowMs) {
     pkt.maxHops     = mesh::kMaxMeshHops;
 
     if (mesh::encodeHeartbeat(hb, pkt.payload, sizeof(pkt.payload), pkt.payloadLen)) {
-        txQueue_.push_back(pkt);
-        ++heartbeatSentCount_;
-        lastHeartbeatMs_ = nowMs;
+        if (enqueueTx(pkt, false)) {
+            ++heartbeatSentCount_;
+            lastHeartbeatMs_ = nowMs;
+        }
     }
 }
 
@@ -205,8 +271,9 @@ void PoleMeshNode::enqueueTimeSyncReq(uint32_t nowMs) {
     pkt.maxHops     = mesh::kMaxMeshHops;
 
     if (mesh::encodeTimeSyncReq(req, pkt.payload, sizeof(pkt.payload), pkt.payloadLen)) {
-        txQueue_.push_back(pkt);
-        lastTimeSyncReqMs_ = nowMs;
+        if (enqueueTx(pkt, true)) {
+            lastTimeSyncReqMs_ = nowMs;
+        }
     }
 }
 
@@ -253,7 +320,7 @@ void PoleMeshNode::noteDirectChildHeard(uint64_t childId, uint32_t nowMs) {
         pkt.hopCount    = 0;
         pkt.maxHops     = mesh::kMaxMeshHops;
         if (mesh::encodeChildStatus(ev, pkt.payload, sizeof(pkt.payload), pkt.payloadLen)) {
-            txQueue_.push_back(pkt);
+            enqueueTx(pkt, true);
         }
     }
 }
@@ -285,7 +352,7 @@ void PoleMeshNode::evaluateChildHealth(uint32_t nowMs) {
             pkt.hopCount    = 0;
             pkt.maxHops     = mesh::kMaxMeshHops;
             if (mesh::encodeChildStatus(ev, pkt.payload, sizeof(pkt.payload), pkt.payloadLen)) {
-                txQueue_.push_back(pkt);
+                enqueueTx(pkt, true);
             }
         }
     }
@@ -326,14 +393,66 @@ void PoleMeshNode::tick(uint32_t nowMs) {
         }
         evaluateChildHealth(nowMs);
 
-        if (otaPendingVerifySession_ != 0 && !otaVerifySent_ && codec_.isKeyConfigured()) {
-            ota::OtaStatusPlain st{};
-            st.poleId     = selfId_;
-            st.sessionId  = otaPendingVerifySession_;
-            st.statusCode = static_cast<uint8_t>(ota::OtaPoleStatusCode::INSTALLED_VERIFIED);
-            st.hopCount   = selection_.hopCount;
-            sendOtaStatus(st);
-            otaVerifySent_ = true;
+        if (hasPendingOtaStatusRetry_ && codec_.isKeyConfigured()) {
+            if (sendOtaStatus(pendingOtaStatusRetry_)) {
+                hasPendingOtaStatusRetry_ = false;
+            }
+        }
+
+        if (otaRolledBackSession_ != 0 && codec_.isKeyConfigured()) {
+            constexpr uint32_t kMaxRollbackNoticeAttempts = 3;
+            if (otaRollbackNoticeCount_ == 0 ||
+                (otaRollbackNoticeCount_ < kMaxRollbackNoticeAttempts &&
+                 (nowMs - otaLastRollbackTxMs_ >= cfg_.otaVerifyRetryIntervalMs))) {
+                ota::OtaStatusPlain rbSt{};
+                rbSt.poleId     = selfId_;
+                rbSt.sessionId  = otaRolledBackSession_;
+                rbSt.statusCode = static_cast<uint8_t>(ota::OtaPoleStatusCode::ROLLBACK_DETECTED);
+                rbSt.hopCount   = selection_.hopCount;
+                if (sendOtaStatus(rbSt)) {
+                    otaLastRollbackTxMs_ = nowMs;
+                    ++otaRollbackNoticeCount_;
+                    if (otaRollbackNoticeCount_ >= kMaxRollbackNoticeAttempts) {
+                        otaRolledBackSession_ = 0;
+                        if (otaSessionStore_) {
+                            otaSessionStore_->clearRolledBackSession();
+                        }
+                        if (bootValidator_) {
+                            bootValidator_->clearRolledBackSession();
+                        }
+                    }
+                }
+            }
+        }
+
+        if (otaPendingVerifySession_ != 0 && !otaVerifyConfirmed_ &&
+            codec_.isKeyConfigured() && isOtaBootAllowedToVerify()) {
+            if (!otaVerifyTxAttempted_ || (nowMs - otaLastVerifyTxMs_ >= cfg_.otaVerifyRetryIntervalMs)) {
+                ota::OtaStatusPlain st{};
+                st.poleId     = selfId_;
+                st.sessionId  = otaPendingVerifySession_;
+                st.statusCode = static_cast<uint8_t>(ota::OtaPoleStatusCode::INSTALLED_VERIFIED);
+                st.hopCount   = selection_.hopCount;
+                if (sendOtaStatus(st)) {
+                    otaVerifyTxAttempted_ = true;
+                    otaLastVerifyTxMs_    = nowMs;
+                    ++otaVerifyAttemptCount_;
+                }
+            }
+        }
+    }
+
+    if (otaNeedsNvsClear_ && otaSessionStore_ &&
+        (!otaNvsClearRetryAttempted_ || (nowMs - otaLastNvsClearAttemptMs_ >= cfg_.otaVerifyRetryIntervalMs))) {
+        otaNvsClearRetryAttempted_ = true;
+        otaLastNvsClearAttemptMs_  = nowMs;
+        if (otaSessionStore_->clearPendingSession()) {
+            otaSessionStore_->clearPendingTargetPartition();
+            otaPendingVerifySession_ = 0;
+            otaNeedsNvsClear_        = false;
+            otaVerifyTxAttempted_    = false;
+        } else {
+            ++otaNvsClearFailCount_;
         }
     }
 
@@ -383,8 +502,9 @@ void PoleMeshNode::sendRelayAck(uint32_t commandId,
                              reply.payload,
                              sizeof(reply.payload),
                              reply.payloadLen)) {
-        txQueue_.push_back(reply);
-        ++ackSentCount_;
+        if (enqueueTx(reply, true)) {
+            ++ackSentCount_;
+        }
     }
 }
 
@@ -407,13 +527,52 @@ void PoleMeshNode::sendScheduleAck(const security::ScheduleAckPlain& ack) {
                                 reply.payload,
                                 sizeof(reply.payload),
                                 reply.payloadLen)) {
-        txQueue_.push_back(reply);
+        enqueueTx(reply, true);
     }
 }
 
-void PoleMeshNode::sendOtaStatus(const ota::OtaStatusPlain& st) {
-    if (!selection_.hasParent || selection_.primaryParentId == 0 || !codec_.isKeyConfigured()) {
+bool PoleMeshNode::enqueueTx(const mesh::MeshPacket& pkt, bool highPriority) {
+    constexpr size_t kReservedHighPrioritySlots = 4;
+    const size_t limit = highPriority ? kMaxTxQueueSize : (kMaxTxQueueSize - kReservedHighPrioritySlots);
+    if (txQueue_.size() >= limit) {
+        ++txQueueDropCount_;
+        if (pkt.msgType == mesh::MeshMsgType::OTA_CHUNK ||
+            pkt.msgType == mesh::MeshMsgType::OTA_META ||
+            pkt.msgType == mesh::MeshMsgType::OTA_STATUS ||
+            pkt.msgType == mesh::MeshMsgType::OTA_VERIFY_ACK) {
+            ++otaTxDropCount_;
+        }
+        return false;
+    }
+    txQueue_.push_back(pkt);
+    return true;
+}
+
+void PoleMeshNode::queueOrScheduleOtaStatus(const ota::OtaStatusPlain& st) {
+    if (sendOtaStatus(st)) {
+        if (hasPendingOtaStatusRetry_ && pendingOtaStatusRetry_.sessionId == st.sessionId &&
+            pendingOtaStatusRetry_.statusCode == st.statusCode) {
+            hasPendingOtaStatusRetry_ = false;
+        }
         return;
+    }
+    const uint8_t readyCode = static_cast<uint8_t>(ota::OtaPoleStatusCode::READY_TO_REBOOT);
+    if (!hasPendingOtaStatusRetry_ ||
+        pendingOtaStatusRetry_.statusCode != readyCode ||
+        st.statusCode == readyCode) {
+        pendingOtaStatusRetry_    = st;
+        hasPendingOtaStatusRetry_ = true;
+    }
+}
+
+bool PoleMeshNode::sendOtaStatus(const ota::OtaStatusPlain& st) {
+    if (!selection_.hasParent || selection_.primaryParentId == 0 || !codec_.isKeyConfigured()) {
+        return false;
+    }
+    if (txQueue_.size() >= kMaxTxQueueSize) {
+        ++txQueueDropCount_;
+        ++otaTxDropCount_;
+        return false;
     }
     ota::OtaStatusPlain copy = st;
     copy.poleId   = selfId_;
@@ -428,10 +587,12 @@ void PoleMeshNode::sendOtaStatus(const ota::OtaStatusPlain& st) {
     reply.packetId    = nextPacketId_++;
     reply.hopCount    = 0;
     reply.maxHops     = mesh::kMaxMeshHops;
-    if (ota::sealOtaStatus(codec_, copy, selfId_, mesh::kGatewayNodeId,
-                           reply.payload, sizeof(reply.payload), reply.payloadLen)) {
-        txQueue_.push_back(reply);
+    if (!ota::sealOtaStatus(codec_, copy, selfId_, mesh::kGatewayNodeId,
+                            reply.payload, sizeof(reply.payload), reply.payloadLen)) {
+        return false;
     }
+    txQueue_.push_back(reply);
+    return true;
 }
 
 void PoleMeshNode::handleOtaMeta(const mesh::MeshPacket& pkt) {
@@ -457,17 +618,22 @@ void PoleMeshNode::handleOtaMeta(const mesh::MeshPacket& pkt) {
         rej.poleId     = selfId_;
         rej.sessionId  = meta.sessionId;
         rej.statusCode = static_cast<uint8_t>(ota::OtaPoleStatusCode::REJECTED_TARGET);
-        sendOtaStatus(rej);
+        queueOrScheduleOtaStatus(rej);
         return;
     }
 
+    lastMissingReqSentOk_ = false;
     const auto res = otaReceiver_.onMeta(selfId_, meta);
     if (res.sendStatus) {
-        sendOtaStatus(res.status);
+        queueOrScheduleOtaStatus(res.status);
     }
 }
 
-void PoleMeshNode::handleOtaChunk(const mesh::MeshPacket& pkt) {
+void PoleMeshNode::handleOtaChunk(const mesh::MeshPacket& pkt, uint32_t nowMs) {
+    if (pkt.originId != mesh::kGatewayNodeId || pkt.finalDestId != selfId_) {
+        ++securityRejectCount_;
+        return;
+    }
     mesh::RouteEnvelope env;
     const uint8_t* inner = pkt.payload;
     uint8_t innerLen     = pkt.payloadLen;
@@ -477,15 +643,128 @@ void PoleMeshNode::handleOtaChunk(const mesh::MeshPacket& pkt) {
     }
     ota::OtaChunkWire chunk;
     if (!ota::decodeOtaChunk(inner, innerLen, chunk)) {
-        return; // Drop corrupted CRC chunk -> next chunk triggers MISSING_CHUNK_REQ
+        return; // Drop corrupted CRC chunk -> next chunk or timeout triggers recovery
     }
     const auto res = otaReceiver_.onChunk(selfId_, chunk);
-    if (res.sendStatus) {
-        sendOtaStatus(res.status);
-    }
     if (res.rebootReady) {
-        otaPendingVerifySession_ = chunk.sessionId;
-        otaRebootPending_        = true;
+        bool persistOk = true;
+        if (otaSessionStore_) {
+            persistOk = otaSessionStore_->savePendingSession(chunk.sessionId);
+            if (persistOk && otaPendingTargetPartition_ != 0) {
+                persistOk = otaSessionStore_->savePendingTargetPartition(otaPendingTargetPartition_);
+            }
+            if (persistOk) {
+                otaSessionStore_->clearRolledBackSession();
+            }
+        }
+        if (!persistOk) {
+            if (otaSessionStore_) {
+                otaSessionStore_->clearPendingSession();
+                otaSessionStore_->clearPendingTargetPartition();
+            }
+            ota::OtaStatusPlain failSt = res.status;
+            failSt.statusCode = static_cast<uint8_t>(ota::OtaPoleStatusCode::FAILED_FLASH_WRITE);
+            queueOrScheduleOtaStatus(failSt);
+            otaRebootPending_        = false;
+            otaPendingVerifySession_ = 0;
+            otaVerifyPersistFailed_  = true;
+            return;
+        }
+        otaPendingVerifySession_   = chunk.sessionId;
+        otaRolledBackSession_      = 0;
+        otaVerifyConfirmed_        = false;
+        otaNeedsNvsClear_          = false;
+        otaVerifyTxAttempted_      = false;
+        otaLastVerifyTxMs_         = 0;
+        otaNvsClearRetryAttempted_ = false;
+        otaLastNvsClearAttemptMs_  = 0;
+        otaRebootPending_          = true;
+    }
+    if (res.sendStatus) {
+        if (res.status.statusCode == static_cast<uint8_t>(ota::OtaPoleStatusCode::MISSING_CHUNK_REQ)) {
+            const bool throttled = lastMissingReqSentOk_ &&
+                                   lastMissingReqSession_ == res.status.sessionId &&
+                                   lastMissingReqChunk_ == res.status.nextMissingChunk &&
+                                   ((nowMs - lastMissingReqSentMs_) < cfg_.otaMissingReqCooldownMs);
+            if (!throttled) {
+                if (sendOtaStatus(res.status)) {
+                    lastMissingReqSentOk_  = true;
+                    lastMissingReqSentMs_  = nowMs;
+                    lastMissingReqSession_ = res.status.sessionId;
+                    lastMissingReqChunk_   = res.status.nextMissingChunk;
+                } else {
+                    lastMissingReqSentOk_ = false;
+                    queueOrScheduleOtaStatus(res.status);
+                }
+            }
+        } else {
+            lastMissingReqSentOk_ = false;
+            queueOrScheduleOtaStatus(res.status);
+        }
+    }
+}
+
+void PoleMeshNode::handleOtaVerifyAck(const mesh::MeshPacket& pkt, uint32_t nowMs) {
+    if (!codec_.isKeyConfigured()) {
+        ++securityRejectCount_;
+        return;
+    }
+    mesh::RouteEnvelope env;
+    const uint8_t* sealed = pkt.payload;
+    uint8_t sealedLen     = pkt.payloadLen;
+    if (mesh::unwrapRouteEnvelope(pkt.payload, pkt.payloadLen, env)) {
+        sealed    = env.innerPayload;
+        sealedLen = env.innerLen;
+    }
+    ota::OtaVerifyAckPlain ack;
+    if (!ota::openOtaVerifyAck(codec_, sealed, sealedLen, pkt.originId, pkt.finalDestId, ack)) {
+        ++securityRejectCount_;
+        return;
+    }
+    if (pkt.originId != mesh::kGatewayNodeId ||
+        pkt.finalDestId != selfId_ ||
+        ack.targetPoleId != selfId_ ||
+        ack.ackStatus != static_cast<uint8_t>(ota::OtaVerifyAckStatus::CONFIRMED)) {
+        ++securityRejectCount_;
+        return;
+    }
+
+    if (otaPendingVerifySession_ == 0) {
+        if (otaLastConfirmedSession_ != 0 && ack.sessionId == otaLastConfirmedSession_) {
+            return; // Benign duplicate ACK for already-confirmed and cleaned session
+        }
+        ++securityRejectCount_;
+        return;
+    }
+
+    if (ack.sessionId != otaPendingVerifySession_) {
+        ++securityRejectCount_;
+        return;
+    }
+
+    otaVerifyConfirmed_      = true;
+    otaLastConfirmedSession_ = ack.sessionId;
+    if (bootValidator_) {
+        bootValidator_->onGatewayVerifyAcked(ack.sessionId);
+    }
+
+    if (otaSessionStore_) {
+        if (otaSessionStore_->clearPendingSession()) {
+            otaSessionStore_->clearPendingTargetPartition();
+            otaPendingVerifySession_   = 0;
+            otaNeedsNvsClear_          = false;
+            otaVerifyTxAttempted_      = false;
+            otaNvsClearRetryAttempted_ = false;
+        } else {
+            ++otaNvsClearFailCount_;
+            otaNeedsNvsClear_          = true;
+            otaNvsClearRetryAttempted_ = true;
+            otaLastNvsClearAttemptMs_  = nowMs;
+        }
+    } else {
+        otaPendingVerifySession_ = 0;
+        otaNeedsNvsClear_        = false;
+        otaVerifyTxAttempted_    = false;
     }
 }
 
@@ -634,7 +913,12 @@ void PoleMeshNode::handleLocalDestination(const mesh::MeshPacket& pkt,
     }
 
     if (pkt.msgType == mesh::MeshMsgType::OTA_CHUNK) {
-        handleOtaChunk(pkt);
+        handleOtaChunk(pkt, nowMs);
+        return;
+    }
+
+    if (pkt.msgType == mesh::MeshMsgType::OTA_VERIFY_ACK) {
+        handleOtaVerifyAck(pkt, nowMs);
         return;
     }
 
@@ -691,8 +975,9 @@ void PoleMeshNode::handleLocalDestination(const mesh::MeshPacket& pkt,
         reply.hopCount    = 0;
         reply.maxHops     = mesh::kMaxMeshHops;
         if (mesh::encodeMeshPong(pong, reply.payload, sizeof(reply.payload), reply.payloadLen)) {
-            txQueue_.push_back(reply);
-            ++pongSentCount_;
+            if (enqueueTx(reply, true)) {
+                ++pongSentCount_;
+            }
         }
     }
 }
@@ -711,8 +996,12 @@ void PoleMeshNode::forwardUpstream(const mesh::MeshPacket& pkt) {
     fwd.prevHopId = selfId_;
     fwd.nextHopId = selection_.primaryParentId;
     fwd.hopCount  = static_cast<uint8_t>(pkt.hopCount + 1);
-    txQueue_.push_back(fwd);
-    ++forwardedCount_;
+    const bool highPrio = (pkt.msgType == mesh::MeshMsgType::OTA_STATUS ||
+                           pkt.msgType == mesh::MeshMsgType::RELAY_ACK ||
+                           pkt.msgType == mesh::MeshMsgType::SCHEDULE_ACK);
+    if (enqueueTx(fwd, highPrio)) {
+        ++forwardedCount_;
+    }
 }
 
 void PoleMeshNode::forwardDownstream(const mesh::MeshPacket& pkt) {
@@ -736,8 +1025,12 @@ void PoleMeshNode::forwardDownstream(const mesh::MeshPacket& pkt) {
     fwd.nextHopId = nextHop;
     fwd.hopCount  = static_cast<uint8_t>(pkt.hopCount + 1);
     fwd.payload[1] = env.routeCursor;
-    txQueue_.push_back(fwd);
-    ++forwardedCount_;
+    const bool highPrio = (pkt.msgType == mesh::MeshMsgType::RELAY_CMD ||
+                           pkt.msgType == mesh::MeshMsgType::SCHEDULE_SET ||
+                           pkt.msgType == mesh::MeshMsgType::OTA_VERIFY_ACK);
+    if (enqueueTx(fwd, highPrio)) {
+        ++forwardedCount_;
+    }
 }
 
 void PoleMeshNode::onReceivePacket(const mesh::MeshPacket& pkt,

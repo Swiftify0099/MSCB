@@ -42,31 +42,38 @@ bool LoraRadio::begin() {
     SPI.begin(pins.sck, pins.miso, pins.mosi, pins.nss);
     LoRa.setPins(pins.nss, pins.rst, pins.dio0);
 
-    if (!LoRa.begin(lora::kFrequencyHz)) {
+    const auto& rf = lora::kActiveRadioConfig;
+
+    if (!LoRa.begin(rf.frequencyHz)) {
         status_ = LoraInitStatus::RADIO_INIT_FAILED;
         Serial.println("[LoRa] ERROR: LoRa.begin(433E6) failed. Check RA-02 3.3V power and SPI wiring.");
         return false;
     }
 
-    LoRa.setSpreadingFactor(lora::kSpreadingFactor);
-    LoRa.setSignalBandwidth(lora::kSignalBandwidth);
-    LoRa.setCodingRate4(lora::kCodingRateDenom);
-    LoRa.setTxPower(lora::kTxPowerDbm);
-    LoRa.setSyncWord(lora::kSyncWord);
-    if (lora::kEnableCrc) {
+    LoRa.setSpreadingFactor(rf.spreadingFactor);
+    LoRa.setSignalBandwidth(rf.signalBandwidth);
+    LoRa.setCodingRate4(rf.codingRateDenom);
+    LoRa.setPreambleLength(rf.preambleSymbols);
+    LoRa.setTxPower(rf.txPowerDbm);
+    LoRa.setSyncWord(rf.syncWord);
+    if (rf.crcEnabled) {
         LoRa.enableCrc();
+    } else {
+        LoRa.disableCrc();
     }
 
     LoRa.receive();
     status_ = LoraInitStatus::READY;
 
-    Serial.printf("[LoRa] Ready: freq=%ld Hz SF%u BW=%ld Hz CR=4/%u TX=%u dBm Sync=0x%02X\n",
-                  lora::kFrequencyHz,
-                  lora::kSpreadingFactor,
-                  lora::kSignalBandwidth,
-                  lora::kCodingRateDenom,
-                  lora::kTxPowerDbm,
-                  lora::kSyncWord);
+    Serial.printf("[LoRa] Ready: freq=%ld Hz SF%u BW=%ld Hz CR=4/%u Preamble=%u CRC=%s TX=%u dBm Sync=0x%02X\n",
+                  rf.frequencyHz,
+                  rf.spreadingFactor,
+                  rf.signalBandwidth,
+                  rf.codingRateDenom,
+                  static_cast<unsigned>(rf.preambleSymbols),
+                  rf.crcEnabled ? "ON" : "OFF",
+                  rf.txPowerDbm,
+                  rf.syncWord);
     return true;
 }
 

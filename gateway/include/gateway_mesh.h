@@ -18,6 +18,7 @@
 #include "config_store.h"
 #include "gateway_ota.h"
 #include "lora_radio.h"
+#include "lora_radio_config.h"
 #include "mesh_protocol.h"
 #include "offline_monitor.h"
 #include "ota_protocol.h"
@@ -77,6 +78,7 @@ public:
                 ConfigStore& configStore,
                 GatewayOtaManager& otaMgr);
 
+    void setNonceStore(security::INonceStore* store) { codec_.setNonceStore(store); }
     void begin();
     void poll();
 
@@ -102,6 +104,8 @@ public:
     std::vector<PoleCommandRecord> snapshotRecentCommands(size_t maxItems = 32) const;
     bool dequeueAdminNotice(MeshAdminNotice& outNotice);
     bool isSecurityReady() const;
+    security::NonceManagerStatus securityNonceStatus() const { return codec_.nonceStatus(); }
+    bool isOperational() const { return cmdMutex_ != nullptr && noticeQueue_ != nullptr; }
 
     uint32_t rxPacketCount() const { return rxCount_; }
     uint32_t txPacketCount() const { return txCount_; }
@@ -121,10 +125,11 @@ private:
     QueueHandle_t noticeQueue_ = nullptr;
 
     std::string activeKeyHex_;
+    uint32_t activeKeyRevision_ = 0xFFFFFFFFUL;
     uint32_t lastBeaconMs_ = 0;
     uint32_t lastCmdDispatchMs_ = 0;
     uint32_t lastOfflineEvalMs_ = 0;
-    uint32_t lastOtaStepMs_ = 0;
+    ota::RadioTxPacer txPacer_{ota::RadioTxPacer::kDefaultGatewayGuardMs, lora::kActiveRadioConfig};
     uint32_t beaconSeq_    = 0;
     uint32_t nextPacketId_ = 1;
     uint32_t nextPingNonce_ = 1;
@@ -139,6 +144,7 @@ private:
     void sendGatewayBeacon();
     void dispatchNextQueuedCommand();
     void drivePoleOtaCampaign();
+    bool sendOtaVerifyAck(uint64_t poleId, uint32_t sessionId);
     void handleIncomingPacket(const mesh::MeshPacket& pkt, int rxRssi, float rxSnr);
     void enqueueNotice(const MeshAdminNotice& notice);
     bool transmitPacket(const mesh::MeshPacket& pkt);

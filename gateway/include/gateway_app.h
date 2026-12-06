@@ -11,6 +11,7 @@
 #include "gateway_mesh.h"
 #include "gateway_ota.h"
 #include "lora_radio.h"
+#include "nonce_manager.h"
 #include "pole_registry_store.h"
 #include "telegram_service.h"
 #include "wifi_manager.h"
@@ -25,6 +26,7 @@ public:
     void loop();
 
 private:
+    security::Esp32NonceStore gwNonceStore_{"mscb_gw_nonce"};
     ConfigStore configStore_;
     WifiManager wifiManager_;
     LoraRadio loraRadio_;
@@ -35,7 +37,12 @@ private:
 
     uint32_t lastHeartbeatMs_ = 0;
     uint32_t maxLoopDurationUs_ = 0;
+    bool     configStoreOk_ = false;
+    bool     poleRegistryOk_ = false;
+    bool     telegramServiceOk_ = false;
+    bool     bootFailureLogged_ = false;
 
+    void evaluateGatewayBootValidation();
     void processPendingTelegramActions();
 };
 

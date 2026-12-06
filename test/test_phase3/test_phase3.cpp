@@ -196,10 +196,13 @@ void test_latest_command_supersession_replay_rejection_and_end_to_end_ack() {
     reg.onDiscoveryReport(r2, 100);
     TEST_ASSERT_TRUE(reg.registerPendingPole(p2Id, "P2", "Rd 2", p1Id, 10, err));
 
+    security::MemoryNonceStore p1Nonce, p2Nonce, gwNonce, atkNonce;
     pole::PoleMeshNode p1(p1Id);
     pole::PoleMeshNode p2(p2Id);
-    p1.setSecurityKeyHex(kTestAesKeyHex, 1);
-    p2.setSecurityKeyHex(kTestAesKeyHex, 1);
+    p1.setNonceStore(&p1Nonce);
+    p2.setNonceStore(&p2Nonce);
+    TEST_ASSERT_TRUE(p1.provisionNewMeshKeyHex(kTestAesKeyHex, 1));
+    TEST_ASSERT_TRUE(p2.provisionNewMeshKeyHex(kTestAesKeyHex, 1));
     p1.relay().setConfig(26, pole::RelayPolarity::ACTIVE_HIGH);
     p2.relay().setConfig(26, pole::RelayPolarity::ACTIVE_HIGH);
     TEST_ASSERT_TRUE(p1.relay().begin());
@@ -223,8 +226,8 @@ void test_latest_command_supersession_replay_rejection_and_end_to_end_ack() {
     while (p2.popTxPacket(tx)) {}
 
     security::SecureMeshCodec gwCodec;
-    TEST_ASSERT_TRUE(gwCodec.setKeyHex(kTestAesKeyHex));
-    gwCodec.setNonceState(mesh::kGatewayNodeId, 1);
+    gwCodec.setNonceStore(&gwNonce);
+    TEST_ASSERT_TRUE(gwCodec.provisionNewKeyHex(kTestAesKeyHex, mesh::kGatewayNodeId));
 
     CommandManager cmdMgr;
 
@@ -313,7 +316,8 @@ void test_latest_command_supersession_replay_rejection_and_end_to_end_ack() {
 
     // --- 4. Tampered / Wrong-Key Security Rejection ---
     security::SecureMeshCodec attackerCodec;
-    TEST_ASSERT_TRUE(attackerCodec.setKeyHex(kWrongAesKeyHex));
+    attackerCodec.setNonceStore(&atkNonce);
+    TEST_ASSERT_TRUE(attackerCodec.provisionNewKeyHex(kWrongAesKeyHex, mesh::kGatewayNodeId));
     uint8_t badSealed[64];
     uint8_t badLen = 0;
     security::RelayCommandPlain atkPlain{p2Id, 999, 99, 1, 0};
