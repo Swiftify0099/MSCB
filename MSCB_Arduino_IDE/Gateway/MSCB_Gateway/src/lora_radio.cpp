@@ -7,7 +7,7 @@
 namespace mscb {
 
 bool LoraRadio::begin() {
-    const auto& pins = hardware::kSuppliedGatewayLoraPins;
+    const auto& pins = hardware::kGatewayLoraPins;
 
 #if defined(ARDUINO_USB_MODE) && (ARDUINO_USB_MODE == 1)
     const bool nativeUsbActive = true;
@@ -17,8 +17,8 @@ bool LoraRadio::begin() {
 
     pinReport_ = hardware::validateGatewayLoraPins(pins, nativeUsbActive);
 
-    Serial.println("[LoRa] Validating supplied Gateway RA-02 pin configuration:");
-    Serial.printf("       NSS=%d RST=%d DIO0=%d SCK=%d MISO=%d MOSI=%d (VCC=3.3V)\n",
+    Serial.println("[LoRa] Validating Gateway RA-02 pin configuration:");
+    Serial.printf("       Resolved pins: NSS=%d RST=%d DIO0=%d SCK=%d MISO=%d MOSI=%d (VCC=3.3V)\n",
                   pins.nss, pins.rst, pins.dio0, pins.sck, pins.miso, pins.mosi);
 
     for (size_t i = 0; i < pinReport_.issueCount; ++i) {
@@ -30,23 +30,30 @@ bool LoraRadio::begin() {
                       issue.reason);
     }
 
+    Serial.printf("[LoRa] Pin validation result: %s (issues=%u)\n",
+                  pinReport_.validForBoard ? "PASS" : "FAIL",
+                  static_cast<unsigned>(pinReport_.issueCount));
+
     if (!pinReport_.validForBoard) {
         status_ = LoraInitStatus::PIN_CONFLICT;
         Serial.println("[LoRa] ERROR: Board-level GPIO conflict detected on ESP32-S3. "
-                       "Preserving supplied pin table without silent remapping; "
                        "SPI/LoRa hardware init skipped to avoid invalid GPIO access.");
         return false;
     }
 
-    // Validated pins: initialize custom SPI bus and SX1278 radio with locked Phase 1 parameters
-    SPI.begin(pins.sck, pins.miso, pins.mosi, pins.nss);
+    // Validated pins: initialize custom FSPI bus and SX1278 radio with locked RF parameters
+    if (!SPI.begin(pins.sck, pins.miso, pins.mosi, pins.nss)) {
+        status_ = LoraInitStatus::RADIO_INIT_FAILED;
+        Serial.println("[LoRa] ERROR: SPI.begin() failed for Gateway RA-02.");
+        return false;
+    }
     LoRa.setPins(pins.nss, pins.rst, pins.dio0);
 
     const auto& rf = lora::kActiveRadioConfig;
 
     if (!LoRa.begin(rf.frequencyHz)) {
         status_ = LoraInitStatus::RADIO_INIT_FAILED;
-        Serial.println("[LoRa] ERROR: LoRa.begin(433E6) failed. Check RA-02 3.3V power and SPI wiring.");
+        Serial.println("[LoRa] ERROR: LoRa.begin(433E6) failed. Check RA-02 3.3V power, SPI wiring, and reset pin.");
         return false;
     }
 
@@ -65,7 +72,7 @@ bool LoraRadio::begin() {
     LoRa.receive();
     status_ = LoraInitStatus::READY;
 
-    Serial.printf("[LoRa] Ready: freq=%ld Hz SF%u BW=%ld Hz CR=4/%u Preamble=%u CRC=%s TX=%u dBm Sync=0x%02X\n",
+    Serial.printf("[LoRa] LoRa.begin() SUCCESS -> Ready: freq=%ld Hz SF%u BW=%ld Hz CR=4/%u Preamble=%u CRC=%s TX=%u dBm Sync=0x%02X\n",
                   rf.frequencyHz,
                   rf.spreadingFactor,
                   rf.signalBandwidth,
@@ -119,7 +126,7 @@ String LoraRadio::statusSummary() const {
         case LoraInitStatus::READY:
             return "Ready (433 MHz, SF7, BW 125 kHz, CR 4/5, 20 dBm, Sync 0x12)";
         case LoraInitStatus::PIN_CONFLICT:
-            return "GPIO Conflict on ESP32-S3 (supplied MOSI=GPIO23 invalid, MISO=GPIO19 USB D-)";
+            return "GPIO Conflict on ESP32-S3 (pin validation blocked SPI/LoRa init)";
         case LoraInitStatus::RADIO_INIT_FAILED:
             return "Radio Init Failed (SX1278/RA-02 not responding on SPI)";
         case LoraInitStatus::UNINITIALIZED:

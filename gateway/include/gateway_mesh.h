@@ -109,6 +109,12 @@ public:
 
     uint32_t rxPacketCount() const { return rxCount_; }
     uint32_t txPacketCount() const { return txCount_; }
+    uint32_t beaconTxCount() const { return beaconTxCount_; }
+    uint32_t discoveryRxCount() const { return discoveryRxCount_; }
+    uint32_t discoveryDecodeFailCount() const { return discoveryDecodeFailCount_; }
+    uint32_t registryNewPendingCount() const { return registryNewPendingCount_; }
+    uint32_t noticeQueueOkCount() const { return noticeQueueOkCount_; }
+    uint32_t noticeQueueFailCount() const { return noticeQueueFailCount_; }
 
 private:
     LoraRadio& radio_;
@@ -139,6 +145,12 @@ private:
 
     uint32_t rxCount_ = 0;
     uint32_t txCount_ = 0;
+    uint32_t beaconTxCount_ = 0;
+    uint32_t discoveryRxCount_ = 0;
+    uint32_t discoveryDecodeFailCount_ = 0;
+    uint32_t registryNewPendingCount_ = 0;
+    uint32_t noticeQueueOkCount_ = 0;
+    uint32_t noticeQueueFailCount_ = 0;
 
     void syncSecurityKey();
     void sendGatewayBeacon();
@@ -146,7 +158,7 @@ private:
     void drivePoleOtaCampaign();
     bool sendOtaVerifyAck(uint64_t poleId, uint32_t sessionId);
     void handleIncomingPacket(const mesh::MeshPacket& pkt, int rxRssi, float rxSnr);
-    void enqueueNotice(const MeshAdminNotice& notice);
+    bool enqueueNotice(const MeshAdminNotice& notice);
     bool transmitPacket(const mesh::MeshPacket& pkt);
 };
 

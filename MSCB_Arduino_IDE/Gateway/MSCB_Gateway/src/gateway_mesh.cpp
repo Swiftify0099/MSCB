@@ -76,9 +76,17 @@ bool GatewayMesh::isSecurityReady() const {
     return codec_.isKeyConfigured();
 }
 
-void GatewayMesh::enqueueNotice(const MeshAdminNotice& notice) {
-    if (!noticeQueue_) return;
-    xQueueSend(noticeQueue_, &notice, 0);
+bool GatewayMesh::enqueueNotice(const MeshAdminNotice& notice) {
+    if (!noticeQueue_) {
+        ++noticeQueueFailCount_;
+        return false;
+    }
+    if (xQueueSend(noticeQueue_, &notice, 0) == pdTRUE) {
+        ++noticeQueueOkCount_;
+        return true;
+    }
+    ++noticeQueueFailCount_;
+    return false;
 }
 
 bool GatewayMesh::dequeueAdminNotice(MeshAdminNotice& outNotice) {
@@ -116,7 +124,13 @@ void GatewayMesh::sendGatewayBeacon() {
 
     mesh::GatewayBeaconPayload bp{++beaconSeq_};
     if (mesh::encodeGatewayBeacon(bp, pkt.payload, sizeof(pkt.payload), pkt.payloadLen)) {
-        transmitPacket(pkt);
+        if (transmitPacket(pkt)) {
+            ++beaconTxCount_;
+            if (beaconTxCount_ == 1) {
+                Serial.printf("[Mesh] First GATEWAY_BEACON transmitted (seq=%lu, origin=GATEWAY, dest=BROADCAST).\n",
+                              static_cast<unsigned long>(bp.gatewaySeq));
+            }
+        }
     }
 }
 
@@ -645,18 +659,35 @@ void GatewayMesh::handleIncomingPacket(const mesh::MeshPacket& pkt, int rxRssi, 
         pkt.finalDestId == mesh::kGatewayNodeId) {
         mesh::DiscoveryReportPayload rpt;
         if (!mesh::decodeDiscoveryReport(pkt.payload, pkt.payloadLen, rpt)) {
+            ++discoveryDecodeFailCount_;
+            Serial.printf("[Mesh] Discovery decode failed from origin=%s len=%u (fail_cnt=%lu).\n",
+                          mesh::formatNodeId(pkt.originId).c_str(),
+                          static_cast<unsigned>(pkt.payloadLen),
+                          static_cast<unsigned long>(discoveryDecodeFailCount_));
             return;
         }
+        if (rpt.poleId != pkt.originId || rpt.poleId <= mesh::kGatewayNodeId) {
+            ++discoveryDecodeFailCount_;
+            Serial.printf("[Mesh] Discovery origin mismatch: pkt_origin=%s rpt_pole=%s (fail_cnt=%lu).\n",
+                          mesh::formatNodeId(pkt.originId).c_str(),
+                          mesh::formatNodeId(rpt.poleId).c_str(),
+                          static_cast<unsigned long>(discoveryDecodeFailCount_));
+            return;
+        }
+        ++discoveryRxCount_;
         if (rpt.hopCount == 1 && rpt.selectedParentId == mesh::kGatewayNodeId) {
             rpt.parentRssi = static_cast<int16_t>(rxRssi);
-            rpt.parentSnrX4 = static_cast<int8_t>(rxSnr * 4.0f);
+            long snrScaled = static_cast<long>(rxSnr * 4.0f);
+            if (snrScaled < -128L) snrScaled = -128L;
+            if (snrScaled > 127L) snrScaled = 127L;
+            rpt.parentSnrX4 = static_cast<int8_t>(snrScaled);
         }
 
         const DiscoveryOutcome outcome = registry_.onDiscoveryReport(rpt, millis());
         PoleRecord rec;
         if (registry_.findCopy(rpt.poleId, rec)) {
             if (outcome == DiscoveryOutcome::NEW_PENDING && !rec.pendingNotified) {
-                registry_.markPendingNotified(rpt.poleId);
+                ++registryNewPendingCount_;
                 MeshAdminNotice n;
                 n.type      = MeshNoticeType::NEW_PENDING_POLE;
                 n.poleId    = rpt.poleId;
@@ -665,9 +696,18 @@ void GatewayMesh::handleIncomingPacket(const mesh::MeshPacket& pkt, int rxRssi, 
                 n.rssi      = rec.rssi;
                 n.snrX4     = rec.snrX4;
                 n.linkScore = rec.linkScore;
-                enqueueNotice(n);
+                const bool queued = enqueueNotice(n);
+                if (queued) {
+                    registry_.markPendingNotified(rpt.poleId);
+                }
+                Serial.printf("[Mesh] NEW_PENDING Pole=%s parent=%s hops=%u rssi=%d persist=%s tg_notice=%s\n",
+                              mesh::formatNodeId(rpt.poleId).c_str(),
+                              mesh::formatNodeId(rec.recommendedParentId).c_str(),
+                              static_cast<unsigned>(rec.hopCount),
+                              static_cast<int>(rec.rssi),
+                              registry_.lastPersistSucceeded() ? "SAVED" : "FAILED",
+                              queued ? "QUEUED" : "QUEUE_FULL");
             } else if (outcome == DiscoveryOutcome::REDETECTED_DELETED && !rec.redetectNotified) {
-                registry_.markRedetectNotified(rpt.poleId);
                 MeshAdminNotice n;
                 n.type      = MeshNoticeType::REDETECTED_DELETED_POLE;
                 n.poleId    = rpt.poleId;
@@ -676,7 +716,13 @@ void GatewayMesh::handleIncomingPacket(const mesh::MeshPacket& pkt, int rxRssi, 
                 n.rssi      = rec.rssi;
                 n.snrX4     = rec.snrX4;
                 n.linkScore = rec.linkScore;
-                enqueueNotice(n);
+                const bool queued = enqueueNotice(n);
+                if (queued) {
+                    registry_.markRedetectNotified(rpt.poleId);
+                }
+                Serial.printf("[Mesh] REDETECTED_DELETED Pole=%s (auto-activation blocked, tg_notice=%s)\n",
+                              mesh::formatNodeId(rpt.poleId).c_str(),
+                              queued ? "QUEUED" : "QUEUE_FULL");
             }
         }
         sendRouteAssign(rpt.poleId);

@@ -128,13 +128,50 @@ bool PoleMeshNode::popTxPacket(mesh::MeshPacket& outPkt) {
     return true;
 }
 
+void PoleMeshNode::emitDiag(PoleDiagEvent ev,
+                            uint64_t primaryParentId,
+                            uint64_t backupParentId,
+                            uint8_t hopCount,
+                            int16_t rssi,
+                            uint8_t regState) {
+    if (diagCb_) {
+        diagCb_(ev, primaryParentId, backupParentId, hopCount, rssi, regState, diagCtx_);
+    }
+}
+
 void PoleMeshNode::evaluateParents(uint32_t nowMs) {
+    const bool prevHasParent = selection_.hasParent;
     const uint64_t prevParent = selection_.primaryParentId;
     const auto nextSel = neighbors_.selectParents(prevParent, nowMs, cfg_.neighborTimeoutMs);
-    const bool parentChanged = (nextSel.hasParent != selection_.hasParent) ||
+    const bool parentChanged = (nextSel.hasParent != prevHasParent) ||
                                (nextSel.primaryParentId != prevParent);
     selection_ = nextSel;
-    if (parentChanged && selection_.hasParent) {
+    if (!prevHasParent && selection_.hasParent) {
+        discoveryPending_ = true;
+        emitDiag(PoleDiagEvent::PARENT_SELECTED,
+                 selection_.primaryParentId,
+                 selection_.backupParentId,
+                 selection_.hopCount,
+                 selection_.primaryRssi,
+                 static_cast<uint8_t>(regState_));
+    } else if (prevHasParent && !selection_.hasParent) {
+        ++parentLossCount_;
+        emitDiag(PoleDiagEvent::PARENT_LOST,
+                 prevParent,
+                 0,
+                 0xFF,
+                 -127,
+                 static_cast<uint8_t>(regState_));
+    } else if (prevHasParent && selection_.hasParent && selection_.primaryParentId != prevParent) {
+        ++parentChangeCount_;
+        discoveryPending_ = true;
+        emitDiag(PoleDiagEvent::PARENT_CHANGED,
+                 selection_.primaryParentId,
+                 selection_.backupParentId,
+                 selection_.hopCount,
+                 selection_.primaryRssi,
+                 static_cast<uint8_t>(regState_));
+    } else if (parentChanged && selection_.hasParent) {
         discoveryPending_ = true;
     }
 }
@@ -206,9 +243,36 @@ void PoleMeshNode::enqueueDiscoveryReport(uint32_t nowMs) {
     pkt.maxHops     = mesh::kMaxMeshHops;
 
     if (mesh::encodeDiscoveryReport(rpt, pkt.payload, sizeof(pkt.payload), pkt.payloadLen)) {
-        if (enqueueTx(pkt, false)) {
+        const bool wasRetry = discoveryRetryPending_ || (lastDiscoveryMs_ != 0 && !discoveryPending_);
+        if (enqueueTx(pkt, discoveryPending_)) {
             discoveryPending_ = false;
+            discoveryRetryPending_ = false;
             lastDiscoveryMs_ = nowMs;
+            ++discoveryQueuedCount_;
+            if (wasRetry) {
+                ++discoveryRetryCount_;
+                emitDiag(PoleDiagEvent::DISCOVERY_RETRY_QUEUED,
+                         selection_.primaryParentId,
+                         selection_.backupParentId,
+                         selection_.hopCount,
+                         selection_.primaryRssi,
+                         static_cast<uint8_t>(regState_));
+            } else {
+                emitDiag(PoleDiagEvent::DISCOVERY_QUEUED,
+                         selection_.primaryParentId,
+                         selection_.backupParentId,
+                         selection_.hopCount,
+                         selection_.primaryRssi,
+                         static_cast<uint8_t>(regState_));
+            }
+        } else {
+            discoveryRetryPending_ = true;
+            emitDiag(PoleDiagEvent::DISCOVERY_TX_DEFERRED,
+                     selection_.primaryParentId,
+                     selection_.backupParentId,
+                     selection_.hopCount,
+                     selection_.primaryRssi,
+                     static_cast<uint8_t>(regState_));
         }
     }
 }
@@ -893,6 +957,13 @@ void PoleMeshNode::handleLocalDestination(const mesh::MeshPacket& pkt,
         mesh::RouteAssignPayload assign;
         if (mesh::decodeRouteAssign(inner, innerLen, assign)) {
             regState_ = static_cast<mesh::RegStateWire>(assign.regState);
+            ++routeAssignRxCount_;
+            emitDiag(PoleDiagEvent::ROUTE_ASSIGN_RX,
+                     assign.assignedParentId,
+                     selection_.backupParentId,
+                     selection_.hopCount,
+                     selection_.primaryRssi,
+                     assign.regState);
         }
         return;
     }
@@ -1042,15 +1113,27 @@ void PoleMeshNode::onReceivePacket(const mesh::MeshPacket& pkt,
     }
 
     if (pkt.msgType == mesh::MeshMsgType::GATEWAY_BEACON) {
-        neighbors_.observeBeacon(selfId_,
-                                 mesh::kGatewayNodeId,
-                                 0,
-                                 0,
-                                 100,
-                                 rxRssi,
-                                 rxSnrDb,
-                                 nowMs);
-        evaluateParents(nowMs);
+        mesh::GatewayBeaconPayload bp;
+        if (pkt.originId == mesh::kGatewayNodeId &&
+            (pkt.nextHopId == mesh::kBroadcastNodeId || pkt.nextHopId == selfId_) &&
+            mesh::decodeGatewayBeacon(pkt.payload, pkt.payloadLen, bp)) {
+            ++gatewayBeaconRxCount_;
+            emitDiag(PoleDiagEvent::GATEWAY_BEACON_RX,
+                     mesh::kGatewayNodeId,
+                     selection_.backupParentId,
+                     0,
+                     rxRssi,
+                     static_cast<uint8_t>(regState_));
+            neighbors_.observeBeacon(selfId_,
+                                     mesh::kGatewayNodeId,
+                                     0,
+                                     0,
+                                     100,
+                                     rxRssi,
+                                     rxSnrDb,
+                                     nowMs);
+            evaluateParents(nowMs);
+        }
         return;
     }
 

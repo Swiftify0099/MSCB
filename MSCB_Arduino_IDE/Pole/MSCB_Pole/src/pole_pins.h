@@ -2,13 +2,21 @@
 
 /**
  * @file pole_pins.h
- * @brief Configurable ESP32 DevKit <-> LoRa RA-02 pin definitions for Pole nodes.
+ * @brief Authoritative ESP32 DevKit V1 <-> LoRa SX1278 RA-02 pin definitions for Pole nodes.
  *
- * IMPORTANT: Pole-side physical wiring is configurable at build time via
- * PlatformIO `build_flags` (e.g., `-DPOLE_LORA_NSS=5`) or in this header.
- * Defaults below follow standard ESP32 DevKit VSPI GPIO numbers as a
- * configurable baseline and must be verified against your Pole PCB/breadboard
- * before powering the RA-02 (3.3V ONLY — never 5V).
+ * Physical connections verified against the owner-supplied EasyEDA schematic:
+ *   NSS / CS : GPIO 5
+ *   RESET    : GPIO 14
+ *   DIO0     : GPIO 33
+ *   SCK      : GPIO 18
+ *   MISO     : GPIO 19
+ *   MOSI     : GPIO 23
+ *   VCC      : 3.3V ONLY (never 5V)
+ *   GND      : Common GND
+ *
+ * Unused RA-02 DIO1-DIO5 pins must remain unassigned unless explicitly required.
+ * Build-time overrides via PlatformIO `build_flags` remain supported, but the
+ * authoritative defaults below match the EasyEDA schematic.
  */
 
 #include <stdint.h>
@@ -22,7 +30,7 @@
 #endif
 
 #ifndef POLE_LORA_DIO0
-#define POLE_LORA_DIO0 2
+#define POLE_LORA_DIO0 33
 #endif
 
 #ifndef POLE_LORA_SCK
@@ -86,6 +94,16 @@ struct PoleLoraPins {
     int8_t mosi;
 };
 
+// Authoritative EasyEDA ESP32 DevKit V1 <-> SX1278 RA-02 pinout
+constexpr PoleLoraPins kEasyEdaPoleLoraPins = {
+    /* nss  */ 5,
+    /* rst  */ 14,
+    /* dio0 */ 33,
+    /* sck  */ 18,
+    /* miso */ 19,
+    /* mosi */ 23
+};
+
 constexpr PoleLoraPins kConfigurablePoleLoraPins = {
     POLE_LORA_NSS,
     POLE_LORA_RST,
@@ -94,6 +112,50 @@ constexpr PoleLoraPins kConfigurablePoleLoraPins = {
     POLE_LORA_MISO,
     POLE_LORA_MOSI
 };
+
+inline bool isValidPoleEsp32Gpio(int8_t gpio, bool outputRequired) {
+    if (gpio < 0 || gpio > 39) {
+        return false;
+    }
+    // Internal SPI flash (6..11) and unbonded pads (24, 28..31)
+    if ((gpio >= 6 && gpio <= 11) || gpio == 24 || (gpio >= 28 && gpio <= 31)) {
+        return false;
+    }
+    // GPIO 34..39 are input-only on classic ESP32
+    if (outputRequired && gpio >= 34) {
+        return false;
+    }
+    return true;
+}
+
+inline bool validatePoleLoraPins(const PoleLoraPins& pins) {
+    if (!isValidPoleEsp32Gpio(pins.nss, true) ||
+        !isValidPoleEsp32Gpio(pins.rst, true) ||
+        !isValidPoleEsp32Gpio(pins.dio0, false) ||
+        !isValidPoleEsp32Gpio(pins.sck, true) ||
+        !isValidPoleEsp32Gpio(pins.miso, false) ||
+        !isValidPoleEsp32Gpio(pins.mosi, true)) {
+        return false;
+    }
+    const int8_t all[6] = {pins.nss, pins.rst, pins.dio0, pins.sck, pins.miso, pins.mosi};
+    for (int i = 0; i < 6; ++i) {
+        for (int j = i + 1; j < 6; ++j) {
+            if (all[i] == all[j]) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+inline bool matchesEasyEdaPoleLoraPins(const PoleLoraPins& pins) {
+    return pins.nss == kEasyEdaPoleLoraPins.nss &&
+           pins.rst == kEasyEdaPoleLoraPins.rst &&
+           pins.dio0 == kEasyEdaPoleLoraPins.dio0 &&
+           pins.sck == kEasyEdaPoleLoraPins.sck &&
+           pins.miso == kEasyEdaPoleLoraPins.miso &&
+           pins.mosi == kEasyEdaPoleLoraPins.mosi;
+}
 
 } // namespace pole
 } // namespace mscb

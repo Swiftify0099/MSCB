@@ -36,6 +36,15 @@ void GatewayApp::begin() {
                   ota::OtaBootValidator::stateToString(bootState),
                   ota::OtaBootValidator::imageStateToString(otaManager_.bootValidator().initialImageState()));
     evaluateGatewayBootValidation();
+
+    const bool localHwHealthy = configStoreOk_ && poleRegistryOk_ && loraRadio_.isReady() &&
+                                gatewayMesh_.isOperational() && telegramServiceOk_;
+    Serial.printf("[Gateway] Local Hardware Health=%s (lora=%s, registry=%s, config=%s, tg_service=%s)\n",
+                  localHwHealthy ? "HEALTHY" : "DEGRADED/BLOCKED",
+                  loraRadio_.statusSummary().c_str(),
+                  poleRegistryOk_ ? "OK" : "FAIL",
+                  configStoreOk_ ? "OK" : "FAIL",
+                  telegramServiceOk_ ? "OK" : "FAIL");
 }
 
 void GatewayApp::evaluateGatewayBootValidation() {
@@ -64,9 +73,8 @@ void GatewayApp::evaluateGatewayBootValidation() {
     checks.meshKeyLoaded     = gatewayMesh_.isSecurityReady();
     checks.nonceManagerReady = gatewayMesh_.securityNonceStatus() == security::NonceManagerStatus::READY;
 
-    // Preserve documented ESP32-S3 GPIO 19/23 conflict handling (GATEWAY_LORA_PIN_PROPOSAL.md):
-    // if board pins are valid, radio SPI init failure is fatal; PIN_CONFLICT is not a firmware regression.
-    checks.radioRequired    = (loraRadio_.status() != LoraInitStatus::PIN_CONFLICT);
+    // A LoRa Gateway cannot be declared locally healthy when its required LoRa subsystem is unavailable.
+    checks.radioRequired    = true;
     checks.radioInitialized = loraRadio_.isReady();
     checks.storageHealthy   = poleRegistryOk_;
 
@@ -351,10 +359,22 @@ void GatewayApp::loop() {
     if (nowMs - lastHeartbeatMs_ >= config::kStatusHeartbeatLogMs) {
         lastHeartbeatMs_ = nowMs;
         const auto snap = wifiManager_.getSnapshot();
-        Serial.printf("[Health] wifi=%s tg_verified=%s lora=%s mesh_rx=%lu mesh_tx=%lu max_core1_loop=%lu us tg_poll=%lu ms heap=%lu\n",
+        const char* loraStateStr = loraRadio_.isReady()
+            ? "READY"
+            : (loraRadio_.status() == LoraInitStatus::PIN_CONFLICT ? "PIN_CONFLICT" : "INIT_FAILED");
+        Serial.printf("[Health] wifi=%s tg_verified=%s lora=%s beacon_tx=%lu disc_rx=%lu disc_fail=%lu "
+                      "new_pending=%lu reg_persist_fail=%lu tg_notice_ok=%lu tg_notice_fail=%lu "
+                      "mesh_rx=%lu mesh_tx=%lu max_core1_loop=%lu us tg_poll=%lu ms heap=%lu\n",
                       snap.connected ? "UP" : "DOWN",
                       telegramService_.isApiVerified() ? "YES" : "NO",
-                      loraRadio_.isReady() ? "READY" : "CONFLICT/ERR",
+                      loraStateStr,
+                      static_cast<unsigned long>(gatewayMesh_.beaconTxCount()),
+                      static_cast<unsigned long>(gatewayMesh_.discoveryRxCount()),
+                      static_cast<unsigned long>(gatewayMesh_.discoveryDecodeFailCount()),
+                      static_cast<unsigned long>(gatewayMesh_.registryNewPendingCount()),
+                      static_cast<unsigned long>(poleRegistry_.persistFailureCount()),
+                      static_cast<unsigned long>(gatewayMesh_.noticeQueueOkCount()),
+                      static_cast<unsigned long>(gatewayMesh_.noticeQueueFailCount()),
                       static_cast<unsigned long>(gatewayMesh_.rxPacketCount()),
                       static_cast<unsigned long>(gatewayMesh_.txPacketCount()),
                       static_cast<unsigned long>(maxLoopDurationUs_),

@@ -180,7 +180,10 @@ void TelegramService::dispatchMeshNotices(const std::string& adminChatId, const 
                      static_cast<double>(notice.snrX4) / 4.0);
             const std::string kb = "[{\"text\":\"Review & Register\",\"callback_data\":\"pv:" +
                                    mesh::formatNodeId(notice.poleId) + "\"}]";
-            sendChunkedMessage(adminChatId, buf, "[" + kb + "]");
+            const bool sentOk = sendChunkedMessage(adminChatId, buf, "[" + kb + "]");
+            Serial.printf("[Telegram] New Pending Pole notice for %s -> %s\n",
+                          mesh::formatNodeId(notice.poleId).c_str(),
+                          sentOk ? "SENT" : "SEND_FAILED");
         } else if (notice.type == MeshNoticeType::REDETECTED_DELETED_POLE) {
             snprintf(buf, sizeof(buf),
                      "Deleted Pole Re-detected\n"

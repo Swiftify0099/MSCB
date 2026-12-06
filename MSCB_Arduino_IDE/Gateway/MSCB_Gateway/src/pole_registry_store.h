@@ -67,11 +67,15 @@ public:
     bool computeRouteTo(uint64_t targetPoleId, std::vector<uint64_t>& outRouteHops) const;
 
     size_t countByState(PoleRegState state) const;
+    uint32_t persistFailureCount() const;
+    bool lastPersistSucceeded() const;
 
 private:
     mutable SemaphoreHandle_t mutex_ = nullptr;
     PoleRegistry registry_;
     bool fsMounted_ = false;
+    bool lastPersistOk_ = true;
+    uint32_t persistFailCount_ = 0;
 
     bool loadFromFlash();
     bool saveToFlashLocked();

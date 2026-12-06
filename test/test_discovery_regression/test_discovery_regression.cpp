@@ -1,0 +1,610 @@
+#include <unity.h>
+
+#include <cstring>
+#include <map>
+#include <string>
+#include <vector>
+
+#include "gateway_pins.h"
+#include "link_quality.h"
+#include "lora_radio_config.h"
+#include "mesh_protocol.h"
+#include "ota_boot_validator.h"
+#include "pole_mesh_node.h"
+#include "pole_pins.h"
+#include "pole_registry.h"
+#include "telegram_router.h"
+
+using namespace mscb;
+
+void setUp() {}
+void tearDown() {}
+
+namespace {
+
+struct SimGatewayNotice {
+    bool isNewPending = false;
+    bool isRedetected = false;
+    uint64_t poleId = 0;
+    uint64_t parentId = 0;
+    uint8_t hopCount = 0;
+    int16_t rssi = -127;
+    int8_t snrX4 = 0;
+    uint8_t linkScore = 0;
+};
+
+// Mirrors GatewayMesh::handleIncomingPacket discovery, dedup, notice, and ROUTE_ASSIGN logic
+class DiscoveryGatewayHarness {
+public:
+    PoleRegistry registry;
+    mesh::PacketDeduplicator dedup;
+    std::vector<SimGatewayNotice> notices;
+    uint32_t nextPacketId = 1;
+    uint32_t beaconSeq = 0;
+    uint32_t discoveryRxCount = 0;
+    uint32_t discoveryDecodeFailCount = 0;
+    uint32_t wrongDestDropCount = 0;
+    uint32_t crcRejectCount = 0;
+
+    mesh::MeshPacket buildBeacon() {
+        mesh::MeshPacket pkt{};
+        pkt.msgType     = mesh::MeshMsgType::GATEWAY_BEACON;
+        pkt.originId    = mesh::kGatewayNodeId;
+        pkt.finalDestId = mesh::kBroadcastNodeId;
+        pkt.prevHopId   = mesh::kGatewayNodeId;
+        pkt.nextHopId   = mesh::kBroadcastNodeId;
+        pkt.packetId    = nextPacketId++;
+        pkt.hopCount    = 0;
+        pkt.maxHops     = 1;
+        mesh::GatewayBeaconPayload bp{++beaconSeq};
+        TEST_ASSERT_TRUE(mesh::encodeGatewayBeacon(bp, pkt.payload, sizeof(pkt.payload), pkt.payloadLen));
+        return pkt;
+    }
+
+    bool ingestRawWire(const uint8_t* wire,
+                       size_t wireLen,
+                       int16_t rxRssi,
+                       float rxSnr,
+                       uint32_t nowMs,
+                       mesh::MeshPacket* outRouteAssign = nullptr) {
+        mesh::MeshPacket pkt;
+        if (!mesh::decodePacket(wire, wireLen, pkt)) {
+            ++crcRejectCount;
+            return false;
+        }
+        return ingestPacket(pkt, rxRssi, rxSnr, nowMs, outRouteAssign);
+    }
+
+    bool ingestPacket(const mesh::MeshPacket& pkt,
+                      int16_t rxRssi,
+                      float rxSnr,
+                      uint32_t nowMs,
+                      mesh::MeshPacket* outRouteAssign = nullptr) {
+        if (pkt.msgType == mesh::MeshMsgType::GATEWAY_BEACON ||
+            pkt.msgType == mesh::MeshMsgType::POLE_BEACON) {
+            return false;
+        }
+        if (pkt.nextHopId != mesh::kGatewayNodeId && pkt.nextHopId != mesh::kBroadcastNodeId) {
+            return false;
+        }
+        if (dedup.seenAndRecord(pkt.originId, pkt.packetId)) {
+            return false;
+        }
+        if (pkt.msgType != mesh::MeshMsgType::DISCOVERY_REPORT) {
+            return false;
+        }
+        if (pkt.finalDestId != mesh::kGatewayNodeId) {
+            ++wrongDestDropCount;
+            return false;
+        }
+        mesh::DiscoveryReportPayload rpt;
+        if (!mesh::decodeDiscoveryReport(pkt.payload, pkt.payloadLen, rpt)) {
+            ++discoveryDecodeFailCount;
+            return false;
+        }
+        if (rpt.poleId != pkt.originId || rpt.poleId <= mesh::kGatewayNodeId) {
+            ++discoveryDecodeFailCount;
+            return false;
+        }
+        ++discoveryRxCount;
+        if (rpt.hopCount == 1 && rpt.selectedParentId == mesh::kGatewayNodeId) {
+            rpt.parentRssi  = rxRssi;
+            rpt.parentSnrX4 = static_cast<int8_t>(rxSnr * 4.0f);
+        }
+
+        const DiscoveryOutcome outcome = registry.onDiscoveryReport(rpt, nowMs);
+        PoleRecord rec;
+        if (const PoleRecord* found = registry.find(rpt.poleId)) {
+            rec = *found;
+            if (outcome == DiscoveryOutcome::NEW_PENDING && !rec.pendingNotified) {
+                registry.markPendingNotified(rpt.poleId);
+                notices.push_back({true, false, rpt.poleId, rec.recommendedParentId,
+                                   rec.hopCount, rec.rssi, rec.snrX4, rec.linkScore});
+            } else if (outcome == DiscoveryOutcome::REDETECTED_DELETED && !rec.redetectNotified) {
+                registry.markRedetectNotified(rpt.poleId);
+                notices.push_back({false, true, rpt.poleId, rec.recommendedParentId,
+                                   rec.hopCount, rec.rssi, rec.snrX4, rec.linkScore});
+            }
+        }
+
+        if (outRouteAssign) {
+            *outRouteAssign = buildRouteAssign(rpt.poleId, nowMs);
+        }
+        return true;
+    }
+
+    mesh::MeshPacket buildRouteAssign(uint64_t poleId, uint32_t nowMs) {
+        const PoleRecord* rec = registry.find(poleId);
+        TEST_ASSERT_NOT_NULL(rec);
+
+        std::vector<uint64_t> route;
+        if (!registry.computeRouteTo(poleId, route) || route.empty()) {
+            route.clear();
+            route.push_back(poleId);
+        }
+
+        mesh::RouteAssignPayload assign{};
+        assign.regState = static_cast<uint8_t>(
+            rec->state == PoleRegState::ACTIVE
+                ? mesh::RegStateWire::ACTIVE
+                : (rec->state == PoleRegState::DELETED
+                       ? mesh::RegStateWire::DELETED
+                       : mesh::RegStateWire::UNREGISTERED_OR_PENDING));
+        assign.assignedParentId = rec->parentId;
+        assign.epoch            = nowMs / 1000UL;
+
+        uint8_t inner[32];
+        uint8_t innerLen = 0;
+        TEST_ASSERT_TRUE(mesh::encodeRouteAssign(assign, inner, sizeof(inner), innerLen));
+
+        mesh::MeshPacket pkt{};
+        pkt.msgType     = mesh::MeshMsgType::ROUTE_ASSIGN;
+        pkt.originId    = mesh::kGatewayNodeId;
+        pkt.finalDestId = poleId;
+        pkt.prevHopId   = mesh::kGatewayNodeId;
+        pkt.nextHopId   = route[0];
+        pkt.packetId    = nextPacketId++;
+        pkt.hopCount    = 0;
+        pkt.maxHops     = mesh::kMaxMeshHops;
+        TEST_ASSERT_TRUE(mesh::wrapRouteEnvelope(route, inner, innerLen,
+                                                 pkt.payload, sizeof(pkt.payload), pkt.payloadLen));
+        return pkt;
+    }
+};
+
+class MockGatewayBootPlatform final : public ota::IOtaBootPlatform {
+public:
+    ota::OtaPartitionImageState partState = ota::OtaPartitionImageState::PENDING_VERIFY;
+    uint32_t markValidCalls = 0;
+    uint32_t rollbackCalls = 0;
+
+    bool getRunningPartitionInfo(ota::OtaRunningPartitionInfo& outInfo) const override {
+        outInfo = {true, 0x150000UL, 0x11, "app1", true, "5.0.0-phase5"};
+        return true;
+    }
+    ota::OtaPartitionImageState getRunningPartitionState() const override { return partState; }
+    uint32_t getLastInvalidPartitionAddress() const override { return 0; }
+    bool isRollbackPossible() const override { return true; }
+    bool markAppValidCancelRollback(int32_t& outErrCode) override {
+        ++markValidCalls;
+        partState = ota::OtaPartitionImageState::VALID;
+        outErrCode = 0;
+        return true;
+    }
+    bool markAppInvalidRollbackAndReboot(int32_t& outErrCode) override {
+        ++rollbackCalls;
+        outErrCode = 0;
+        return true;
+    }
+};
+
+} // namespace
+
+// Tests 1 & 2: Gateway candidate FSPI pin map passes; legacy GPIO19/GPIO23 rejected.
+void test_gateway_candidate_pins_valid_and_legacy_rejected() {
+    const auto& gw = hardware::kGatewayLoraPins;
+    TEST_ASSERT_EQUAL_INT8(10, gw.nss);
+    TEST_ASSERT_EQUAL_INT8(14, gw.rst);
+    TEST_ASSERT_EQUAL_INT8(2, gw.dio0);
+    TEST_ASSERT_EQUAL_INT8(12, gw.sck);
+    TEST_ASSERT_EQUAL_INT8(13, gw.miso);
+    TEST_ASSERT_EQUAL_INT8(11, gw.mosi);
+
+    const auto okReport = hardware::validateGatewayLoraPins(gw, true);
+    TEST_ASSERT_TRUE(okReport.validForBoard);
+    TEST_ASSERT_FALSE(okReport.hasWarnings);
+    TEST_ASSERT_EQUAL_UINT32(0, static_cast<uint32_t>(okReport.issueCount));
+
+    const auto& legacy = hardware::kSuppliedGatewayLoraPins;
+    const auto badReport = hardware::validateGatewayLoraPins(legacy, true);
+    TEST_ASSERT_FALSE(badReport.validForBoard);
+    bool rejected19 = false;
+    bool rejected23 = false;
+    for (size_t i = 0; i < badReport.issueCount; ++i) {
+        if (badReport.issues[i].gpio == 19 && badReport.issues[i].fatal) rejected19 = true;
+        if (badReport.issues[i].gpio == 23 && badReport.issues[i].fatal) rejected23 = true;
+    }
+    TEST_ASSERT_TRUE(rejected19);
+    TEST_ASSERT_TRUE(rejected23);
+}
+
+// Tests 3 & 4: Pole GPIO mapping matches EasyEDA diagram (DIO0=33) and catches DIO0=2 mismatch.
+void test_pole_easyeda_pin_mapping_and_dio0_regression() {
+    const auto& polePins = pole::kConfigurablePoleLoraPins;
+    TEST_ASSERT_EQUAL_INT8(5, polePins.nss);
+    TEST_ASSERT_EQUAL_INT8(14, polePins.rst);
+    TEST_ASSERT_EQUAL_INT8(33, polePins.dio0);
+    TEST_ASSERT_EQUAL_INT8(18, polePins.sck);
+    TEST_ASSERT_EQUAL_INT8(19, polePins.miso);
+    TEST_ASSERT_EQUAL_INT8(23, polePins.mosi);
+
+    TEST_ASSERT_TRUE(pole::validatePoleLoraPins(polePins));
+    TEST_ASSERT_TRUE(pole::matchesEasyEdaPoleLoraPins(polePins));
+
+    // Catch legacy DIO0=2 mismatch
+    const pole::PoleLoraPins legacyMismatch{5, 14, 2, 18, 19, 23};
+    TEST_ASSERT_FALSE(pole::matchesEasyEdaPoleLoraPins(legacyMismatch));
+    TEST_ASSERT_NOT_EQUAL(2, POLE_LORA_DIO0);
+}
+
+// Tests 5, 6, 7, 8, 9, 10, 16, 17, 18:
+// Gateway Beacon encode/decode -> Pole RX -> Direct parent -> Discovery report ->
+// Gateway single Pending record -> Single Telegram notice -> Duplicate update -> Deleted Pole protection.
+void test_direct_pole_discovery_registration_and_telegram_notice() {
+    DiscoveryGatewayHarness gw;
+    const uint64_t poleId = mesh::normalizePoleIdFromMac(0x246F28AABBCCULL);
+    TEST_ASSERT_TRUE(poleId > mesh::kGatewayNodeId);
+
+    pole::PoleMeshNode poleNode(poleId);
+
+    // 5. Gateway Beacon encode/decode
+    const mesh::MeshPacket beacon = gw.buildBeacon();
+    uint8_t beaconWire[mesh::kMaxPacketBytes];
+    size_t beaconWireLen = 0;
+    TEST_ASSERT_TRUE(mesh::encodePacket(beacon, beaconWire, sizeof(beaconWire), beaconWireLen));
+    mesh::MeshPacket rxBeacon;
+    TEST_ASSERT_TRUE(mesh::decodePacket(beaconWire, beaconWireLen, rxBeacon));
+    TEST_ASSERT_EQUAL_UINT64(mesh::kGatewayNodeId, rxBeacon.originId);
+    TEST_ASSERT_EQUAL_UINT64(mesh::kBroadcastNodeId, rxBeacon.finalDestId);
+    TEST_ASSERT_EQUAL_UINT64(mesh::kBroadcastNodeId, rxBeacon.nextHopId);
+    mesh::GatewayBeaconPayload bp;
+    TEST_ASSERT_TRUE(mesh::decodeGatewayBeacon(rxBeacon.payload, rxBeacon.payloadLen, bp));
+    TEST_ASSERT_EQUAL_UINT32(1, bp.gatewaySeq);
+
+    // 6 & 7. Pole receives Beacon and selects Gateway as direct parent
+    poleNode.onReceivePacket(rxBeacon, -64, 9.5f, 1000);
+    TEST_ASSERT_EQUAL_UINT32(1, poleNode.gatewayBeaconRxCount());
+    TEST_ASSERT_TRUE(poleNode.hasParent());
+    TEST_ASSERT_EQUAL_UINT64(mesh::kGatewayNodeId, poleNode.primaryParentId());
+    TEST_ASSERT_EQUAL_UINT8(1, poleNode.hopCount());
+
+    // 8. Pole queues DISCOVERY_REPORT (unencrypted, no AES key required)
+    poleNode.tick(1000);
+    TEST_ASSERT_FALSE(poleNode.isSecurityReady());
+    TEST_ASSERT_TRUE(poleNode.discoveryQueuedCount() >= 1);
+
+    mesh::MeshPacket txPkt;
+    bool foundReport = false;
+    uint8_t rptWire[mesh::kMaxPacketBytes];
+    size_t rptWireLen = 0;
+    while (poleNode.popTxPacket(txPkt)) {
+        if (txPkt.msgType == mesh::MeshMsgType::DISCOVERY_REPORT) {
+            TEST_ASSERT_EQUAL_UINT64(poleId, txPkt.originId);
+            TEST_ASSERT_EQUAL_UINT64(mesh::kGatewayNodeId, txPkt.finalDestId);
+            TEST_ASSERT_EQUAL_UINT64(mesh::kGatewayNodeId, txPkt.nextHopId);
+            TEST_ASSERT_TRUE(mesh::encodePacket(txPkt, rptWire, sizeof(rptWire), rptWireLen));
+            foundReport = true;
+        }
+    }
+    TEST_ASSERT_TRUE(foundReport);
+
+    // 9, 10, 18. Gateway receives report, creates 1 Pending Pole, emits 1 Telegram notice
+    mesh::MeshPacket routeAssignPkt{};
+    TEST_ASSERT_TRUE(gw.ingestRawWire(rptWire, rptWireLen, -63, 9.0f, 1100, &routeAssignPkt));
+    TEST_ASSERT_EQUAL_UINT32(1, gw.discoveryRxCount);
+    TEST_ASSERT_EQUAL_UINT32(1, static_cast<uint32_t>(gw.registry.count()));
+    TEST_ASSERT_EQUAL_UINT32(1, static_cast<uint32_t>(gw.registry.listByState(PoleRegState::PENDING).size()));
+    TEST_ASSERT_EQUAL_UINT32(1, static_cast<uint32_t>(gw.notices.size()));
+    TEST_ASSERT_TRUE(gw.notices[0].isNewPending);
+    TEST_ASSERT_EQUAL_UINT64(poleId, gw.notices[0].poleId);
+    TEST_ASSERT_EQUAL_UINT64(mesh::kGatewayNodeId, gw.notices[0].parentId);
+    TEST_ASSERT_EQUAL_UINT8(1, gw.notices[0].hopCount);
+
+    // Pole receives ROUTE_ASSIGN from Gateway
+    poleNode.onReceivePacket(routeAssignPkt, -63, 9.0f, 1200);
+    TEST_ASSERT_EQUAL_UINT32(1, poleNode.routeAssignRxCount());
+    TEST_ASSERT_EQUAL_UINT8(static_cast<uint8_t>(mesh::RegStateWire::UNREGISTERED_OR_PENDING),
+                            static_cast<uint8_t>(poleNode.regState()));
+
+    // Verify Pole is visible in Telegram Pending Registration list
+    TelegramRouter router;
+    RouterInputContext ctx;
+    ctx.authorizedAdminChatId = "10001";
+    ctx.poles = gw.registry.all();
+    const auto pndReply = router.handleIncoming("10001", "cmd:pending:0", true, ctx);
+    TEST_ASSERT_TRUE(pndReply.replyText.find("Pending Poles (1)") != std::string::npos);
+    TEST_ASSERT_TRUE(pndReply.inlineKeyboardJson.find("pv:" + mesh::formatNodeId(poleId)) != std::string::npos);
+
+    // 16. Duplicate/periodic fresh discovery report updates metrics without duplicate records or repeated notices
+    poleNode.onReceivePacket(gw.buildBeacon(), -64, 9.0f, 12000);
+    poleNode.tick(12000);
+    while (poleNode.popTxPacket(txPkt)) {
+        if (txPkt.msgType == mesh::MeshMsgType::DISCOVERY_REPORT) {
+            TEST_ASSERT_TRUE(mesh::encodePacket(txPkt, rptWire, sizeof(rptWire), rptWireLen));
+            TEST_ASSERT_TRUE(gw.ingestRawWire(rptWire, rptWireLen, -68, 7.5f, 12100));
+        }
+    }
+    TEST_ASSERT_EQUAL_UINT32(1, static_cast<uint32_t>(gw.registry.count()));
+    TEST_ASSERT_EQUAL_UINT32(1, static_cast<uint32_t>(gw.notices.size()));
+    TEST_ASSERT_EQUAL_INT16(-68, gw.registry.find(poleId)->rssi);
+
+    // 17. Register -> Delete -> Re-detection must NOT auto-activate and keeps DELETED state
+    std::string err;
+    TEST_ASSERT_TRUE(gw.registry.registerPendingPole(poleId, "Pole-A", "Main St", mesh::kGatewayNodeId, 200, err));
+    TEST_ASSERT_TRUE(gw.registry.deletePole(poleId, 210, err));
+
+    poleNode.onReceivePacket(gw.buildBeacon(), -64, 9.0f, 23000);
+    poleNode.tick(23000);
+    bool sawRedetectRpt = false;
+    while (poleNode.popTxPacket(txPkt)) {
+        if (txPkt.msgType == mesh::MeshMsgType::DISCOVERY_REPORT) {
+            TEST_ASSERT_TRUE(mesh::encodePacket(txPkt, rptWire, sizeof(rptWire), rptWireLen));
+            mesh::MeshPacket delRoute{};
+            TEST_ASSERT_TRUE(gw.ingestRawWire(rptWire, rptWireLen, -65, 8.0f, 23100, &delRoute));
+            poleNode.onReceivePacket(delRoute, -65, 8.0f, 23200);
+            sawRedetectRpt = true;
+        }
+    }
+    TEST_ASSERT_TRUE(sawRedetectRpt);
+    TEST_ASSERT_EQUAL_UINT8(static_cast<uint8_t>(PoleRegState::DELETED),
+                            static_cast<uint8_t>(gw.registry.find(poleId)->state));
+    TEST_ASSERT_TRUE(gw.registry.find(poleId)->redetectedAfterDelete);
+    TEST_ASSERT_EQUAL_UINT8(static_cast<uint8_t>(mesh::RegStateWire::DELETED),
+                            static_cast<uint8_t>(poleNode.regState()));
+}
+
+// Tests 11, 12, 13: Indirect discovery through 1 intermediate Pole and 3-hop chain,
+// preserving originId and finalDestId.
+void test_indirect_2hop_and_3hop_discovery_preserving_origin_and_dest() {
+    DiscoveryGatewayHarness gw;
+    const uint64_t p1Id = 0x100000000001ULL;
+    const uint64_t p2Id = 0x200000000002ULL;
+    const uint64_t p3Id = 0x300000000003ULL;
+
+    pole::PoleMeshNode p1(p1Id);
+    pole::PoleMeshNode p2(p2Id);
+    pole::PoleMeshNode p3(p3Id);
+
+    auto relayStep = [&](uint32_t nowMs) {
+        p1.tick(nowMs);
+        p2.tick(nowMs);
+        p3.tick(nowMs);
+
+        for (int round = 0; round < 6; ++round) {
+            bool any = false;
+            mesh::MeshPacket tx;
+            while (p1.popTxPacket(tx)) {
+                any = true;
+                uint8_t wire[mesh::kMaxPacketBytes];
+                size_t wireLen = 0;
+                TEST_ASSERT_TRUE(mesh::encodePacket(tx, wire, sizeof(wire), wireLen));
+                // P1 can reach Gateway and P2
+                if (tx.nextHopId == mesh::kGatewayNodeId || tx.nextHopId == mesh::kBroadcastNodeId) {
+                    if (tx.msgType == mesh::MeshMsgType::DISCOVERY_REPORT) {
+                        // Verify P2/P3 forwarded discovery preserves original originId and Gateway finalDestId
+                        if (tx.originId == p2Id || tx.originId == p3Id) {
+                            TEST_ASSERT_EQUAL_UINT64(mesh::kGatewayNodeId, tx.finalDestId);
+                            TEST_ASSERT_EQUAL_UINT64(p1Id, tx.prevHopId);
+                            TEST_ASSERT_EQUAL_UINT64(mesh::kGatewayNodeId, tx.nextHopId);
+                        }
+                    }
+                    gw.ingestRawWire(wire, wireLen, -65, 9.0f, nowMs);
+                }
+                p2.onReceivePacket(tx, -66, 8.5f, nowMs);
+            }
+            while (p2.popTxPacket(tx)) {
+                any = true;
+                // P2 can reach P1 and P3 (cannot reach Gateway directly!)
+                p1.onReceivePacket(tx, -66, 8.5f, nowMs);
+                p3.onReceivePacket(tx, -67, 8.0f, nowMs);
+            }
+            while (p3.popTxPacket(tx)) {
+                any = true;
+                // P3 can only reach P2
+                p2.onReceivePacket(tx, -67, 8.0f, nowMs);
+            }
+            if (!any) break;
+        }
+    };
+
+    for (uint32_t t = 1000; t <= 12000; t += 4000) {
+        p1.onReceivePacket(gw.buildBeacon(), -65, 9.0f, t);
+        relayStep(t);
+    }
+
+    TEST_ASSERT_EQUAL_UINT8(1, p1.hopCount());
+    TEST_ASSERT_EQUAL_UINT8(2, p2.hopCount());
+    TEST_ASSERT_EQUAL_UINT8(3, p3.hopCount());
+    TEST_ASSERT_EQUAL_UINT64(p1Id, p2.primaryParentId());
+    TEST_ASSERT_EQUAL_UINT64(p2Id, p3.primaryParentId());
+
+    const PoleRecord* rec2 = gw.registry.find(p2Id);
+    const PoleRecord* rec3 = gw.registry.find(p3Id);
+    TEST_ASSERT_NOT_NULL(rec2);
+    TEST_ASSERT_NOT_NULL(rec3);
+    TEST_ASSERT_EQUAL_UINT8(2, rec2->hopCount);
+    TEST_ASSERT_EQUAL_UINT64(p1Id, rec2->recommendedParentId);
+    TEST_ASSERT_EQUAL_UINT8(3, rec3->hopCount);
+    TEST_ASSERT_EQUAL_UINT64(p2Id, rec3->recommendedParentId);
+    TEST_ASSERT_EQUAL_UINT32(3, static_cast<uint32_t>(gw.notices.size()));
+}
+
+// Tests 14 & 15: Parent loss triggers discovery retry; queue-full does not suppress discovery.
+void test_parent_loss_and_queue_saturation_retry_discovery() {
+    const uint64_t poleId = 0x444400000001ULL;
+    pole::PoleMeshNode node(poleId);
+
+    mesh::MeshPacket gwB{};
+    gwB.msgType     = mesh::MeshMsgType::GATEWAY_BEACON;
+    gwB.originId    = mesh::kGatewayNodeId;
+    gwB.finalDestId = mesh::kBroadcastNodeId;
+    gwB.prevHopId   = mesh::kGatewayNodeId;
+    gwB.nextHopId   = mesh::kBroadcastNodeId;
+    gwB.packetId    = 1;
+    gwB.maxHops     = 1;
+    mesh::GatewayBeaconPayload gbp{1};
+    TEST_ASSERT_TRUE(mesh::encodeGatewayBeacon(gbp, gwB.payload, sizeof(gwB.payload), gwB.payloadLen));
+
+    node.onReceivePacket(gwB, -65, 9.0f, 1000);
+    node.tick(1000);
+    mesh::MeshPacket drain;
+    while (node.popTxPacket(drain)) {}
+    const uint32_t initialDisc = node.discoveryQueuedCount();
+    TEST_ASSERT_EQUAL_UINT32(1, initialDisc);
+
+    // 14. Lose parent after neighborTimeoutMs (15000 ms)
+    node.tick(17000);
+    TEST_ASSERT_FALSE(node.hasParent());
+    TEST_ASSERT_EQUAL_UINT32(1, node.parentLossCount());
+
+    // Parent returns -> new discovery report triggered immediately!
+    gwB.packetId = 2;
+    gbp.gatewaySeq = 2;
+    TEST_ASSERT_TRUE(mesh::encodeGatewayBeacon(gbp, gwB.payload, sizeof(gwB.payload), gwB.payloadLen));
+    node.onReceivePacket(gwB, -65, 9.0f, 18000);
+    TEST_ASSERT_TRUE(node.hasParent());
+
+    // 15. Saturate txQueue_ to full capacity (32) with MESH_PING replies before tick() runs
+    for (uint32_t i = 0; i < pole::PoleMeshNode::kMaxTxQueueSize; ++i) {
+        mesh::MeshPacket ping{};
+        ping.msgType     = mesh::MeshMsgType::MESH_PING;
+        ping.originId    = mesh::kGatewayNodeId;
+        ping.finalDestId = poleId;
+        ping.prevHopId   = mesh::kGatewayNodeId;
+        ping.nextHopId   = poleId;
+        ping.packetId    = 100 + i;
+        ping.maxHops     = mesh::kMaxMeshHops;
+        mesh::MeshPingPayload pp{i + 1, 18000};
+        TEST_ASSERT_TRUE(mesh::encodeMeshPing(pp, ping.payload, sizeof(ping.payload), ping.payloadLen));
+        node.onReceivePacket(ping, -65, 9.0f, 18000);
+    }
+    TEST_ASSERT_EQUAL_UINT32(pole::PoleMeshNode::kMaxTxQueueSize,
+                             static_cast<uint32_t>(node.txQueueSize()));
+
+    // Queue is saturated -> discovery fails enqueue cleanly without clearing discoveryPending_
+    node.tick(18100);
+    TEST_ASSERT_EQUAL_UINT32(initialDisc, node.discoveryQueuedCount());
+
+    // Drain saturated queue -> next tick retries and succeeds!
+    while (node.popTxPacket(drain)) {}
+    node.tick(18200);
+    TEST_ASSERT_EQUAL_UINT32(initialDisc + 1, node.discoveryQueuedCount());
+    TEST_ASSERT_TRUE(node.discoveryRetryCount() >= 1);
+
+    bool sawRetryDiscovery = false;
+    while (node.popTxPacket(drain)) {
+        if (drain.msgType == mesh::MeshMsgType::DISCOVERY_REPORT) {
+            sawRetryDiscovery = true;
+        }
+    }
+    TEST_ASSERT_TRUE(sawRetryDiscovery);
+}
+
+// Tests 19, 20, 21 & Phase C Gateway radio health check:
+// Invalid CRC, wrong final destination, invalid/mismatched discovery payload rejected,
+// and Gateway boot health rejects blocked LoRa radio.
+void test_invalid_packets_rejected_and_gateway_radio_health_required() {
+    DiscoveryGatewayHarness gw;
+    const uint64_t poleId = 0x555500000001ULL;
+
+    mesh::DiscoveryReportPayload validRpt{};
+    validRpt.poleId           = poleId;
+    validRpt.selectedParentId = mesh::kGatewayNodeId;
+    validRpt.hopCount         = 1;
+    validRpt.parentRssi       = -68;
+    validRpt.parentSnrX4      = 32;
+    validRpt.parentLinkScore  = 85;
+    validRpt.pathScore        = 85;
+
+    mesh::MeshPacket pkt{};
+    pkt.msgType     = mesh::MeshMsgType::DISCOVERY_REPORT;
+    pkt.originId    = poleId;
+    pkt.finalDestId = mesh::kGatewayNodeId;
+    pkt.prevHopId   = poleId;
+    pkt.nextHopId   = mesh::kGatewayNodeId;
+    pkt.packetId    = 1;
+    pkt.maxHops     = mesh::kMaxMeshHops;
+    TEST_ASSERT_TRUE(mesh::encodeDiscoveryReport(validRpt, pkt.payload, sizeof(pkt.payload), pkt.payloadLen));
+
+    uint8_t wire[mesh::kMaxPacketBytes];
+    size_t wireLen = 0;
+    TEST_ASSERT_TRUE(mesh::encodePacket(pkt, wire, sizeof(wire), wireLen));
+
+    // 19. Invalid CRC packet rejected
+    uint8_t badCrc[mesh::kMaxPacketBytes];
+    std::memcpy(badCrc, wire, wireLen);
+    badCrc[wireLen - 1] ^= 0x5A;
+    TEST_ASSERT_FALSE(gw.ingestRawWire(badCrc, wireLen, -68, 8.0f, 1000));
+    TEST_ASSERT_EQUAL_UINT32(1, gw.crcRejectCount);
+    TEST_ASSERT_EQUAL_UINT32(0, static_cast<uint32_t>(gw.registry.count()));
+
+    // 20. Wrong final destination rejected
+    mesh::MeshPacket wrongDest = pkt;
+    wrongDest.finalDestId = 0x999900000001ULL;
+    wrongDest.packetId = 2;
+    TEST_ASSERT_FALSE(gw.ingestPacket(wrongDest, -68, 8.0f, 1100));
+    TEST_ASSERT_EQUAL_UINT32(1, gw.wrongDestDropCount);
+    TEST_ASSERT_EQUAL_UINT32(0, static_cast<uint32_t>(gw.registry.count()));
+
+    // 21a. Truncated discovery payload rejected
+    mesh::MeshPacket truncPkt = pkt;
+    truncPkt.packetId = 3;
+    truncPkt.payloadLen = 10;
+    TEST_ASSERT_FALSE(gw.ingestPacket(truncPkt, -68, 8.0f, 1200));
+    TEST_ASSERT_EQUAL_UINT32(1, gw.discoveryDecodeFailCount);
+
+    // 21b. Spoofed/mismatched originId != rpt.poleId rejected
+    mesh::MeshPacket spoofPkt = pkt;
+    spoofPkt.packetId = 4;
+    spoofPkt.originId = 0x777700000001ULL;
+    TEST_ASSERT_FALSE(gw.ingestPacket(spoofPkt, -68, 8.0f, 1300));
+    TEST_ASSERT_EQUAL_UINT32(2, gw.discoveryDecodeFailCount);
+    TEST_ASSERT_EQUAL_UINT32(0, static_cast<uint32_t>(gw.registry.count()));
+
+    // Phase C check: Gateway intended for LoRa mesh cannot pass local health when radio is unavailable
+    MockGatewayBootPlatform plat;
+    ota::OtaBootValidator gwVal(&plat);
+    gwVal.begin(100, 1, 0x150000UL, 0);
+
+    ota::OtaLocalHealthChecks badRadioChecks{};
+    badRadioChecks.runningPartitionValid = true;
+    badRadioChecks.appDescReadable       = true;
+    badRadioChecks.sessionMatchesTarget  = true;
+    badRadioChecks.nvsAccessible         = true;
+    badRadioChecks.identityValid         = true;
+    badRadioChecks.configValid           = true;
+    badRadioChecks.securityRequired      = false;
+    badRadioChecks.radioRequired         = true;
+    badRadioChecks.radioInitialized      = false;
+    badRadioChecks.storageHealthy        = true;
+    badRadioChecks.meshInitialized       = true;
+    badRadioChecks.servicesInitialized   = true;
+    badRadioChecks.fatalInitError        = !badRadioChecks.allRequiredPassed();
+    badRadioChecks.fatalReason           = badRadioChecks.describeFailure();
+
+    TEST_ASSERT_EQUAL_UINT8(static_cast<uint8_t>(ota::OtaBootState::ROLLBACK_REQUESTED),
+                            static_cast<uint8_t>(gwVal.evaluate(badRadioChecks, 200)));
+    TEST_ASSERT_EQUAL_UINT32(0, plat.markValidCalls);
+    TEST_ASSERT_EQUAL_UINT32(1, plat.rollbackCalls);
+}
+
+int main(int argc, char** argv) {
+    UNITY_BEGIN();
+    RUN_TEST(test_gateway_candidate_pins_valid_and_legacy_rejected);
+    RUN_TEST(test_pole_easyeda_pin_mapping_and_dio0_regression);
+    RUN_TEST(test_direct_pole_discovery_registration_and_telegram_notice);
+    RUN_TEST(test_indirect_2hop_and_3hop_discovery_preserving_origin_and_dest);
+    RUN_TEST(test_parent_loss_and_queue_saturation_retry_discovery);
+    RUN_TEST(test_invalid_packets_rejected_and_gateway_radio_health_required);
+    return UNITY_END();
+}

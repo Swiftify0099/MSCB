@@ -16,17 +16,21 @@ PoleRegistryStore::PoleRegistryStore() {
 
 bool PoleRegistryStore::begin() {
     if (!LittleFS.begin(true)) {
-        Serial.println("[Registry] ERROR: Failed to mount LittleFS; registry will be volatile.");
+        Serial.println("[Registry] ERROR: Failed to mount LittleFS; registry persistence unavailable.");
         fsMounted_ = false;
+        lastPersistOk_ = false;
+        ++persistFailCount_;
         return false;
     }
     fsMounted_ = true;
     const bool loaded = loadFromFlash();
-    Serial.printf("[Registry] Loaded %u pole records from LittleFS (active=%u, pending=%u, deleted=%u).\n",
+    lastPersistOk_ = loaded;
+    Serial.printf("[Registry] Loaded %u pole records from LittleFS (active=%u, pending=%u, deleted=%u, load_ok=%s).\n",
                   static_cast<unsigned>(registry_.count()),
                   static_cast<unsigned>(countByState(PoleRegState::ACTIVE)),
                   static_cast<unsigned>(countByState(PoleRegState::PENDING)),
-                  static_cast<unsigned>(countByState(PoleRegState::DELETED)));
+                  static_cast<unsigned>(countByState(PoleRegState::DELETED)),
+                  loaded ? "YES" : "NO");
     return loaded;
 }
 
@@ -114,6 +118,8 @@ bool PoleRegistryStore::loadFromFlash() {
 
 bool PoleRegistryStore::saveToFlashLocked() {
     if (!fsMounted_) {
+        ++persistFailCount_;
+        lastPersistOk_ = false;
         return false;
     }
     const auto& all = registry_.all();
@@ -153,19 +159,40 @@ bool PoleRegistryStore::saveToFlashLocked() {
         obj["redet"]  = r.redetectedAfterDelete;
     }
 
+    if (doc.overflowed()) {
+        ++persistFailCount_;
+        lastPersistOk_ = false;
+        Serial.println("[Registry] ERROR: JSON document overflowed during LittleFS save.");
+        return false;
+    }
+
     File tmp = LittleFS.open(kRegistryTempPath, "w");
     if (!tmp) {
+        ++persistFailCount_;
+        lastPersistOk_ = false;
         return false;
     }
     const size_t written = serializeJson(doc, tmp);
+    tmp.flush();
     tmp.close();
     if (written == 0) {
+        LittleFS.remove(kRegistryTempPath);
+        ++persistFailCount_;
+        lastPersistOk_ = false;
         return false;
     }
-    if (LittleFS.exists(kRegistryFilePath)) {
-        LittleFS.remove(kRegistryFilePath);
+    if (LittleFS.exists(kRegistryFilePath) && !LittleFS.remove(kRegistryFilePath)) {
+        ++persistFailCount_;
+        lastPersistOk_ = false;
+        return false;
     }
-    return LittleFS.rename(kRegistryTempPath, kRegistryFilePath);
+    if (!LittleFS.rename(kRegistryTempPath, kRegistryFilePath)) {
+        ++persistFailCount_;
+        lastPersistOk_ = false;
+        return false;
+    }
+    lastPersistOk_ = true;
+    return true;
 }
 
 DiscoveryOutcome PoleRegistryStore::onDiscoveryReport(const mesh::DiscoveryReportPayload& report,
@@ -184,7 +211,10 @@ DiscoveryOutcome PoleRegistryStore::onDiscoveryReport(const mesh::DiscoveryRepor
         (outcome == DiscoveryOutcome::UPDATED_ACTIVE && after && after->parentId != prevParent);
 
     if (shouldPersist) {
-        saveToFlashLocked();
+        if (!saveToFlashLocked()) {
+            Serial.printf("[Registry] ERROR: Failed to persist discovery record for %s to LittleFS!\n",
+                          mesh::formatNodeId(report.poleId).c_str());
+        }
     }
     xSemaphoreGive(mutex_);
     return outcome;
@@ -197,9 +227,14 @@ bool PoleRegistryStore::registerPendingPole(uint64_t poleId,
                                             uint32_t epochSec,
                                             std::string& outError) {
     xSemaphoreTake(mutex_, portMAX_DELAY);
-    const bool ok = registry_.registerPendingPole(poleId, name, location, selectedParentId, epochSec, outError);
-    if (ok) {
-        saveToFlashLocked();
+    std::vector<PoleRecord> backup = registry_.all();
+    bool ok = registry_.registerPendingPole(poleId, name, location, selectedParentId, epochSec, outError);
+    if (ok && !saveToFlashLocked()) {
+        registry_.loadRecords(std::move(backup));
+        outError = "Failed to persist Pole registration to LittleFS; registration NOT saved.";
+        ok = false;
+        Serial.printf("[Registry] ERROR: Rollback in-memory registration for %s due to LittleFS write failure.\n",
+                      mesh::formatNodeId(poleId).c_str());
     }
     xSemaphoreGive(mutex_);
     return ok;
@@ -207,9 +242,14 @@ bool PoleRegistryStore::registerPendingPole(uint64_t poleId,
 
 bool PoleRegistryStore::deletePole(uint64_t poleId, uint32_t epochSec, std::string& outError) {
     xSemaphoreTake(mutex_, portMAX_DELAY);
-    const bool ok = registry_.deletePole(poleId, epochSec, outError);
-    if (ok) {
-        saveToFlashLocked();
+    std::vector<PoleRecord> backup = registry_.all();
+    bool ok = registry_.deletePole(poleId, epochSec, outError);
+    if (ok && !saveToFlashLocked()) {
+        registry_.loadRecords(std::move(backup));
+        outError = "Failed to persist Pole deletion to LittleFS; deletion NOT saved.";
+        ok = false;
+        Serial.printf("[Registry] ERROR: Rollback in-memory deletion for %s due to LittleFS write failure.\n",
+                      mesh::formatNodeId(poleId).c_str());
     }
     xSemaphoreGive(mutex_);
     return ok;
@@ -217,9 +257,12 @@ bool PoleRegistryStore::deletePole(uint64_t poleId, uint32_t epochSec, std::stri
 
 bool PoleRegistryStore::restoreDeletedPole(uint64_t poleId, uint32_t epochSec, std::string& outError) {
     xSemaphoreTake(mutex_, portMAX_DELAY);
-    const bool ok = registry_.restoreDeletedPole(poleId, epochSec, outError);
-    if (ok) {
-        saveToFlashLocked();
+    std::vector<PoleRecord> backup = registry_.all();
+    bool ok = registry_.restoreDeletedPole(poleId, epochSec, outError);
+    if (ok && !saveToFlashLocked()) {
+        registry_.loadRecords(std::move(backup));
+        outError = "Failed to persist Pole restore to LittleFS; restore NOT saved.";
+        ok = false;
     }
     xSemaphoreGive(mutex_);
     return ok;
@@ -232,9 +275,12 @@ bool PoleRegistryStore::reregisterDeletedPole(uint64_t poleId,
                                               uint32_t epochSec,
                                               std::string& outError) {
     xSemaphoreTake(mutex_, portMAX_DELAY);
-    const bool ok = registry_.reregisterDeletedPole(poleId, name, location, selectedParentId, epochSec, outError);
-    if (ok) {
-        saveToFlashLocked();
+    std::vector<PoleRecord> backup = registry_.all();
+    bool ok = registry_.reregisterDeletedPole(poleId, name, location, selectedParentId, epochSec, outError);
+    if (ok && !saveToFlashLocked()) {
+        registry_.loadRecords(std::move(backup));
+        outError = "Failed to persist Pole re-registration to LittleFS; change NOT saved.";
+        ok = false;
     }
     xSemaphoreGive(mutex_);
     return ok;
@@ -285,8 +331,9 @@ std::vector<PoleRecord> PoleRegistryStore::snapshotDescendantsOf(uint64_t rootPa
 bool PoleRegistryStore::updateRelayFeedback(uint64_t poleId, uint32_t seq, uint8_t confirmedRelayState) {
     xSemaphoreTake(mutex_, portMAX_DELAY);
     const bool ok = registry_.updateRelayFeedback(poleId, seq, confirmedRelayState);
-    if (ok) {
-        saveToFlashLocked();
+    if (ok && !saveToFlashLocked()) {
+        Serial.printf("[Registry] ERROR: Failed to persist relay feedback for %s to LittleFS.\n",
+                      mesh::formatNodeId(poleId).c_str());
     }
     xSemaphoreGive(mutex_);
     return ok;
@@ -307,8 +354,9 @@ bool PoleRegistryStore::onHeartbeat(const mesh::HeartbeatPayload& hb,
     if (updated) {
         outEmitRecovery = monitor.onPoleCommunication(registry_, hb.poleId, nowMs, nowEpochSec, outRecoveryAlert);
         const PoleRecord* after = registry_.find(hb.poleId);
-        if (outEmitRecovery || (after && after->parentId != prevParent)) {
-            saveToFlashLocked();
+        if ((outEmitRecovery || (after && after->parentId != prevParent)) && !saveToFlashLocked()) {
+            Serial.printf("[Registry] ERROR: Failed to persist heartbeat transition for %s to LittleFS.\n",
+                          mesh::formatNodeId(hb.poleId).c_str());
         }
     }
     xSemaphoreGive(mutex_);
@@ -320,8 +368,8 @@ std::vector<HealthAlertEvent> PoleRegistryStore::evaluateOffline(OfflineMonitor&
                                                                  uint32_t nowEpochSec) {
     xSemaphoreTake(mutex_, portMAX_DELAY);
     auto alerts = monitor.evaluate(registry_, nowMs, nowEpochSec);
-    if (!alerts.empty()) {
-        saveToFlashLocked();
+    if (!alerts.empty() && !saveToFlashLocked()) {
+        Serial.println("[Registry] ERROR: Failed to persist offline transition to LittleFS.");
     }
     xSemaphoreGive(mutex_);
     return alerts;
@@ -344,10 +392,14 @@ bool PoleRegistryStore::setPoleSchedule(uint64_t poleId,
         xSemaphoreGive(mutex_);
         return false;
     }
+    std::vector<PoleRecord> backup = registry_.all();
     outAssignedSchedSeq = rec->schedule.scheduleSeq + 1;
-    const bool ok = registry_.setPoleSchedule(poleId, sched, outAssignedSchedSeq);
-    if (ok) {
-        saveToFlashLocked();
+    bool ok = registry_.setPoleSchedule(poleId, sched, outAssignedSchedSeq);
+    if (ok && !saveToFlashLocked()) {
+        registry_.loadRecords(std::move(backup));
+        ok = false;
+        Serial.printf("[Registry] ERROR: Failed to persist schedule for %s to LittleFS; reverted.\n",
+                      mesh::formatNodeId(poleId).c_str());
     }
     xSemaphoreGive(mutex_);
     return ok;
@@ -375,6 +427,20 @@ size_t PoleRegistryStore::countByState(PoleRegState state) const {
     const size_t n = registry_.listByState(state).size();
     xSemaphoreGive(mutex_);
     return n;
+}
+
+uint32_t PoleRegistryStore::persistFailureCount() const {
+    xSemaphoreTake(mutex_, portMAX_DELAY);
+    const uint32_t n = persistFailCount_;
+    xSemaphoreGive(mutex_);
+    return n;
+}
+
+bool PoleRegistryStore::lastPersistSucceeded() const {
+    xSemaphoreTake(mutex_, portMAX_DELAY);
+    const bool ok = lastPersistOk_;
+    xSemaphoreGive(mutex_);
+    return ok;
 }
 
 } // namespace mscb

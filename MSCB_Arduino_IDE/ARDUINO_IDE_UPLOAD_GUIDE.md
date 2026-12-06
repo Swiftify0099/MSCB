@@ -152,7 +152,7 @@ Wait for `Done compiling.` and the flash/RAM usage summary.
 
 ### Step 9 — How to Upload (ONLY After Hardware Approval)
 1. Confirm Pole hardware blockers (`HW-04`..`HW-10`: relay disconnected or polarity/driver verified, ZMPT mains disconnected or conditioned/calibrated, RA-02 powered by `3.3V` only with 433 MHz antenna attached) are resolved per [GATEWAY_BOARD_CONFIGURATION_REQUIRED.md](./GATEWAY_BOARD_CONFIGURATION_REQUIRED.md).
-2. Click **Upload** (`→` or `Ctrl+U`). Note: `GPIO 2` (`POLE_LORA_DIO0`) is a classic ESP32 boot-strapping pin; if `esptool` fails to connect, hold the **BOOT** button during `Connecting...` or temporarily disconnect `DIO0` from `GPIO 2`.
+2. Click **Upload** (`→` or `Ctrl+U`). Note: `POLE_LORA_DIO0` is `GPIO 33` (matching the EasyEDA schematic); if `esptool` fails to connect during upload, hold the **BOOT** button during `Connecting...`.
 
 ### Step 10 — How to Open Serial Monitor at 115200 Baud
 1. Open **Serial Monitor** (`Ctrl+Shift+M`).

@@ -65,6 +65,25 @@ struct ChildHealthEntry {
     bool     offlineReported = false;
 };
 
+enum class PoleDiagEvent : uint8_t {
+    GATEWAY_BEACON_RX = 0,
+    PARENT_SELECTED,
+    PARENT_CHANGED,
+    PARENT_LOST,
+    DISCOVERY_QUEUED,
+    DISCOVERY_RETRY_QUEUED,
+    DISCOVERY_TX_DEFERRED,
+    ROUTE_ASSIGN_RX
+};
+
+using PoleDiagCallback = void (*)(PoleDiagEvent ev,
+                                  uint64_t primaryParentId,
+                                  uint64_t backupParentId,
+                                  uint8_t hopCount,
+                                  int16_t rssi,
+                                  uint8_t regState,
+                                  void* ctx);
+
 class PoleMeshNode {
 public:
     static constexpr size_t kMaxTrackedChildren = 16;
@@ -148,6 +167,15 @@ public:
     uint32_t otaTxDropCount() const { return otaTxDropCount_; }
     bool hasPendingOtaStatusRetry() const { return hasPendingOtaStatusRetry_; }
 
+    void setDiagCallback(PoleDiagCallback cb, void* ctx) { diagCb_ = cb; diagCtx_ = ctx; }
+    uint32_t gatewayBeaconRxCount() const { return gatewayBeaconRxCount_; }
+    uint32_t discoveryQueuedCount() const { return discoveryQueuedCount_; }
+    uint32_t discoveryRetryCount() const { return discoveryRetryCount_; }
+    uint32_t routeAssignRxCount() const { return routeAssignRxCount_; }
+    uint32_t parentLossCount() const { return parentLossCount_; }
+    uint32_t parentChangeCount() const { return parentChangeCount_; }
+    size_t txQueueSize() const { return txQueue_.size(); }
+
     void setPersistedRegState(mesh::RegStateWire state) { regState_ = state; }
     void setPersistedLastSeq(uint32_t seq) { lastExecutedSeq_ = seq; }
     const mesh::NeighborTable& neighbors() const { return neighbors_; }
@@ -211,6 +239,22 @@ private:
     uint32_t staleSeqRejectCount_ = 0;
     uint32_t txQueueDropCount_    = 0;
     uint32_t otaTxDropCount_      = 0;
+    uint32_t gatewayBeaconRxCount_ = 0;
+    uint32_t discoveryQueuedCount_ = 0;
+    uint32_t discoveryRetryCount_  = 0;
+    uint32_t routeAssignRxCount_   = 0;
+    uint32_t parentLossCount_      = 0;
+    uint32_t parentChangeCount_    = 0;
+    bool     discoveryRetryPending_ = false;
+    PoleDiagCallback diagCb_        = nullptr;
+    void*            diagCtx_       = nullptr;
+
+    void emitDiag(PoleDiagEvent ev,
+                  uint64_t primaryParentId,
+                  uint64_t backupParentId,
+                  uint8_t hopCount,
+                  int16_t rssi,
+                  uint8_t regState);
 
     bool     hasPendingOtaStatusRetry_ = false;
     ota::OtaStatusPlain pendingOtaStatusRetry_{};

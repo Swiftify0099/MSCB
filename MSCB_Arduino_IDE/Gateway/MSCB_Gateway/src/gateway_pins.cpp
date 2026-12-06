@@ -93,6 +93,12 @@ LoraPinValidationReport validateGatewayLoraPins(const LoraPinAssignment& pins, b
             addIssue(report, name, gpio, false,
                      "ESP32-S3 boot strapping pin; external pull-up/down may affect boot");
         }
+
+        // UART0 console pins check (GPIO 43/44)
+        if (gpio == 43 || gpio == 44) {
+            addIssue(report, name, gpio, false,
+                     "Shared with ESP32-S3 UART0 TX/RX console");
+        }
     }
 
     // 2. Duplicate pin assignment check

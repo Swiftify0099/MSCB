@@ -58,6 +58,65 @@ uint32_t gBootEpoch = 1;
 bool gRadioReady = false;
 uint32_t gLastStatusMs = 0;
 uint32_t gLastVoltageSampleMs = 0;
+uint32_t gLastGwBeaconLogMs = 0;
+uint32_t gLastDiscDeferLogMs = 0;
+
+void onPoleDiagEvent(mscb::pole::PoleDiagEvent ev,
+                     uint64_t primaryParentId,
+                     uint64_t backupParentId,
+                     uint8_t hopCount,
+                     int16_t rssi,
+                     uint8_t regState,
+                     void*) {
+    const uint32_t now = millis();
+    switch (ev) {
+        case mscb::pole::PoleDiagEvent::GATEWAY_BEACON_RX:
+            if (gLastGwBeaconLogMs == 0 || (now - gLastGwBeaconLogMs >= 30000UL)) {
+                gLastGwBeaconLogMs = now;
+                Serial.printf("[PoleMesh] GATEWAY_BEACON received (rssi=%d dBm)\n", static_cast<int>(rssi));
+            }
+            break;
+        case mscb::pole::PoleDiagEvent::PARENT_SELECTED:
+            Serial.printf("[PoleMesh] Parent selected: primary=%s backup=%s hops=%u rssi=%d\n",
+                          mscb::mesh::formatNodeId(primaryParentId).c_str(),
+                          backupParentId ? mscb::mesh::formatNodeId(backupParentId).c_str() : "NONE",
+                          static_cast<unsigned>(hopCount),
+                          static_cast<int>(rssi));
+            break;
+        case mscb::pole::PoleDiagEvent::PARENT_CHANGED:
+            Serial.printf("[PoleMesh] Parent changed: primary=%s backup=%s hops=%u rssi=%d\n",
+                          mscb::mesh::formatNodeId(primaryParentId).c_str(),
+                          backupParentId ? mscb::mesh::formatNodeId(backupParentId).c_str() : "NONE",
+                          static_cast<unsigned>(hopCount),
+                          static_cast<int>(rssi));
+            break;
+        case mscb::pole::PoleDiagEvent::PARENT_LOST:
+            Serial.printf("[PoleMesh] Parent lost (previous=%s); waiting for new beacons.\n",
+                          mscb::mesh::formatNodeId(primaryParentId).c_str());
+            break;
+        case mscb::pole::PoleDiagEvent::DISCOVERY_QUEUED:
+            Serial.printf("[PoleMesh] Discovery report queued (next_hop=%s hops=%u)\n",
+                          mscb::mesh::formatNodeId(primaryParentId).c_str(),
+                          static_cast<unsigned>(hopCount));
+            break;
+        case mscb::pole::PoleDiagEvent::DISCOVERY_RETRY_QUEUED:
+            Serial.printf("[PoleMesh] Discovery report retry queued (next_hop=%s hops=%u)\n",
+                          mscb::mesh::formatNodeId(primaryParentId).c_str(),
+                          static_cast<unsigned>(hopCount));
+            break;
+        case mscb::pole::PoleDiagEvent::DISCOVERY_TX_DEFERRED:
+            if (gLastDiscDeferLogMs == 0 || (now - gLastDiscDeferLogMs >= 5000UL)) {
+                gLastDiscDeferLogMs = now;
+                Serial.println("[PoleMesh] Discovery report deferred (TX queue full); will retry.");
+            }
+            break;
+        case mscb::pole::PoleDiagEvent::ROUTE_ASSIGN_RX:
+            Serial.printf("[PoleMesh] Route assignment received: regState=%u assignedParent=%s\n",
+                          static_cast<unsigned>(regState),
+                          mscb::mesh::formatNodeId(primaryParentId).c_str());
+            break;
+    }
+}
 mscb::ota::RadioTxPacer gTxPacer(mscb::ota::RadioTxPacer::kDefaultPoleGuardMs,
                                  mscb::lora::kActiveRadioConfig);
 String gSerialBuf;
@@ -353,12 +412,23 @@ void pollSerialProvisioning() {
 
 bool initPoleLora() {
     const auto& pins = mscb::pole::kConfigurablePoleLoraPins;
-    SPI.begin(pins.sck, pins.miso, pins.mosi, pins.nss);
+    Serial.printf("[PoleLoRa] Resolved RA-02 pin map: NSS=%d RST=%d DIO0=%d SCK=%d MISO=%d MOSI=%d (VCC=3.3V)\n",
+                  pins.nss, pins.rst, pins.dio0, pins.sck, pins.miso, pins.mosi);
+
+    if (!mscb::pole::validatePoleLoraPins(pins)) {
+        Serial.println("[PoleLoRa] ERROR: Invalid Pole RA-02 GPIO configuration; SPI/LoRa init skipped.");
+        return false;
+    }
+
+    if (!SPI.begin(pins.sck, pins.miso, pins.mosi, pins.nss)) {
+        Serial.println("[PoleLoRa] ERROR: SPI.begin() failed for Pole RA-02.");
+        return false;
+    }
     LoRa.setPins(pins.nss, pins.rst, pins.dio0);
 
     const auto& rf = mscb::lora::kActiveRadioConfig;
     if (!LoRa.begin(rf.frequencyHz)) {
-        Serial.println("[PoleLoRa] ERROR: LoRa.begin(433E6) failed. Check configurable pins & 3.3V power.");
+        Serial.println("[PoleLoRa] ERROR: LoRa.begin(433E6) failed. Check RA-02 wiring & 3.3V power.");
         return false;
     }
 
@@ -374,6 +444,16 @@ bool initPoleLora() {
         LoRa.disableCrc();
     }
     LoRa.receive();
+
+    Serial.printf("[PoleLoRa] Ready: freq=%ld Hz SF%u BW=%ld Hz CR=4/%u Preamble=%u CRC=%s TX=%u dBm Sync=0x%02X\n",
+                  rf.frequencyHz,
+                  rf.spreadingFactor,
+                  rf.signalBandwidth,
+                  rf.codingRateDenom,
+                  static_cast<unsigned>(rf.preambleSymbols),
+                  rf.crcEnabled ? "ON" : "OFF",
+                  rf.txPowerDbm,
+                  rf.syncWord);
     return true;
 }
 
@@ -474,6 +554,9 @@ void setup() {
                       static_cast<unsigned long>(gBootCtx.pendingOtaSess));
     }
     gNode->setOtaBootValidator(&gBootValidator);
+    gNode->setDiagCallback(&onPoleDiagEvent, nullptr);
+
+    gRadioReady = initPoleLora();
 
     Serial.println("====================================================");
     Serial.printf("MSCB Smart Street Light Pole (%s)\n", MSCB_FW_VERSION);
@@ -481,6 +564,11 @@ void setup() {
                   mscb::mesh::formatNodeId(poleId).c_str(),
                   mscb::ota::OtaBootValidator::stateToString(bootState),
                   mscb::ota::OtaBootValidator::imageStateToString(gBootValidator.initialImageState()));
+    Serial.printf("LoRa Radio Status: %s | Parent=%s | Backup=%s | Hops=%u\n",
+                  gRadioReady ? "READY" : "FAILED",
+                  gNode->hasParent() ? mscb::mesh::formatNodeId(gNode->primaryParentId()).c_str() : "NONE",
+                  gNode->backupParentId() ? mscb::mesh::formatNodeId(gNode->backupParentId()).c_str() : "NONE",
+                  static_cast<unsigned>(gNode->hopCount()));
     Serial.printf("Relay GPIO: %d (Init=%s) | ZMPT101B ADC GPIO: %d (PinOK=%s, Cal=%s)\n",
                   gNode->relay().pin(),
                   relayOk ? "READY" : "UNCONFIRMED/BLOCKED",
@@ -492,8 +580,6 @@ void setup() {
                   gNode->scheduler().schedule().enabled ? "YES" : "NO",
                   static_cast<unsigned long>(gNode->lastExecutedSeq()));
     Serial.println("====================================================");
-
-    gRadioReady = initPoleLora();
 }
 
 void loop() {
@@ -561,6 +647,11 @@ void loop() {
                     const bool ok = (LoRa.endPacket() == 1);
                     LoRa.receive();
                     gTxPacer.onRadioTxComplete(wireLen, millis());
+                    if (txPkt.msgType == mscb::mesh::MeshMsgType::DISCOVERY_REPORT) {
+                        Serial.printf("[PoleLoRa] Discovery report local TX %s (next_hop=%s; Gateway RX unconfirmed until ROUTE_ASSIGN).\n",
+                                      ok ? "OK" : "FAILED",
+                                      mscb::mesh::formatNodeId(txPkt.nextHopId).c_str());
+                    }
                     if (!ok && txPkt.nextHopId == gNode->primaryParentId()) {
                         gNode->reportParentTxFailure(now);
                     }
@@ -608,10 +699,15 @@ void loop() {
     if (now - gLastStatusMs >= 15000) {
         gLastStatusMs = now;
         const auto& vm = gNode->voltageSensor().latest();
-        Serial.printf("[Pole] id=%s parent=%s hops=%u relay=%u volt_st=%u volt=%.1fV hb=%lu time=%s\n",
+        Serial.printf("[Pole] id=%s parent=%s backup=%s hops=%u gw_rx=%lu disc_q=%lu route_rx=%lu "
+                      "relay=%u volt_st=%u volt=%.1fV hb=%lu time=%s\n",
                       mscb::mesh::formatNodeId(gNode->selfId()).c_str(),
-                      mscb::mesh::formatNodeId(gNode->primaryParentId()).c_str(),
+                      gNode->hasParent() ? mscb::mesh::formatNodeId(gNode->primaryParentId()).c_str() : "NONE",
+                      gNode->backupParentId() ? mscb::mesh::formatNodeId(gNode->backupParentId()).c_str() : "NONE",
                       static_cast<unsigned>(gNode->hopCount()),
+                      static_cast<unsigned long>(gNode->gatewayBeaconRxCount()),
+                      static_cast<unsigned long>(gNode->discoveryQueuedCount()),
+                      static_cast<unsigned long>(gNode->routeAssignRxCount()),
                       static_cast<unsigned>(gNode->relay().currentState()),
                       static_cast<unsigned>(vm.status),
                       vm.valid ? (static_cast<double>(vm.voltageDeciV) / 10.0) : 0.0,

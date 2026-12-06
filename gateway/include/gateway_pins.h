@@ -2,17 +2,20 @@
 
 /**
  * @file gateway_pins.h
- * @brief Supplied Gateway LoRa RA-02 GPIO mapping and ESP32-S3 board-level validation.
+ * @brief Authoritative Gateway LoRa RA-02 GPIO mapping and ESP32-S3 board-level validation.
  *
- * Supplied Pin Mapping (preserved verbatim — NEVER silently remapped):
- *   NSS / CS : GPIO 5
+ * Active ESP32-S3 FSPI-aligned Gateway Pin Mapping (Repair 06):
+ *   NSS / CS : GPIO 10
  *   RST      : GPIO 14
  *   DIO0     : GPIO 2
- *   SCK      : GPIO 18
- *   MISO     : GPIO 19
- *   MOSI     : GPIO 23
+ *   SCK      : GPIO 12
+ *   MISO     : GPIO 13
+ *   MOSI     : GPIO 11
  *   VCC      : 3.3V (NEVER connect 5V to RA-02 VCC)
- *   GND      : GND
+ *   GND      : Common GND
+ *
+ * Previous Legacy Mapping (deprecated — rejected by validator on ESP32-S3):
+ *   NSS=5, RST=14, DIO0=2, SCK=18, MISO=19 (USB D-), MOSI=23 (unbonded silicon pad)
  */
 
 #include <stddef.h>
@@ -35,7 +38,19 @@ struct LoraPinAssignment {
     int8_t mosi;
 };
 
-// Exact supplied Gateway LoRa RA-02 GPIO configuration (preserved as specified).
+// Authoritative ESP32-S3 FSPI-aligned Gateway LoRa RA-02 GPIO configuration (Repair 06).
+// Physical Gateway wiring MUST match this table before enabling LoRa hardware.
+constexpr LoraPinAssignment kGatewayLoraPins = {
+    /* nss  */ 10,
+    /* rst  */ 14,
+    /* dio0 */ 2,
+    /* sck  */ 12,
+    /* miso */ 13,
+    /* mosi */ 11
+};
+
+// Legacy original supplied Gateway LoRa RA-02 mapping (NOT used by LoraRadio::begin();
+// retained solely for regression tests verifying GPIO 19/23 conflict rejection).
 constexpr LoraPinAssignment kSuppliedGatewayLoraPins = {
     /* nss  */ 5,
     /* rst  */ 14,
