@@ -125,18 +125,55 @@ bool PoleRegistry::updateHeartbeatTelemetry(const mesh::HeartbeatPayload& hb,
     rec->poleTimeValid        = (hb.timeValid != 0);
     rec->currentVoltageStatus = hb.voltageStatus;
 
+    auto updateLastKnownEpoch = [nowEpochSec](uint32_t ageSec) -> uint32_t {
+        if (ageSec == 0xFFFFFFFFUL) {
+            return nowEpochSec;
+        }
+        return (nowEpochSec > ageSec) ? (nowEpochSec - ageSec) : nowEpochSec;
+    };
+
     if (hb.voltageStatus == static_cast<uint8_t>(mesh::VoltageSensorStatus::VALID)) {
         rec->currentVoltageValid      = true;
         rec->currentVoltageDeciV      = hb.voltageDeciV;
         rec->currentVoltageEpochSec   = nowEpochSec;
         rec->lastKnownVoltageValid    = true;
         rec->lastKnownVoltageDeciV    = hb.voltageDeciV;
-        rec->lastKnownVoltageEpochSec = (nowEpochSec > hb.lastValidVoltAgeSec)
-            ? (nowEpochSec - hb.lastValidVoltAgeSec)
-            : nowEpochSec;
+        rec->lastKnownVoltageEpochSec = updateLastKnownEpoch(hb.lastValidVoltAgeSec);
     } else {
         rec->currentVoltageValid = false;
         rec->currentVoltageDeciV = 0;
+    }
+
+    auto applySubPhase = [&](PhaseVoltageTelemetry& phase,
+                             uint8_t status,
+                             uint16_t deciV,
+                             uint32_t ageSec) {
+        phase.currentStatus = status;
+        if (status == static_cast<uint8_t>(mesh::VoltageSensorStatus::VALID)) {
+            phase.currentValid      = true;
+            phase.currentDeciV      = deciV;
+            phase.currentEpochSec   = nowEpochSec;
+            phase.lastKnownValid    = true;
+            phase.lastKnownDeciV    = deciV;
+            phase.lastKnownEpochSec = updateLastKnownEpoch(ageSec);
+        } else {
+            phase.currentValid = false;
+            phase.currentDeciV = 0;
+        }
+    };
+
+    if (hb.hasThreePhaseExt) {
+        rec->threePhaseTelemetrySeen = true;
+        applySubPhase(rec->phaseY, hb.yVoltageStatus, hb.yVoltageDeciV, hb.yLastValidVoltAgeSec);
+        applySubPhase(rec->phaseB, hb.bVoltageStatus, hb.bVoltageDeciV, hb.bLastValidVoltAgeSec);
+    } else {
+        // Legacy 34-byte heartbeat: NEVER copy R into Y/B; mark live Y/B unavailable/uncalibrated
+        rec->phaseY.currentValid  = false;
+        rec->phaseY.currentDeciV  = 0;
+        rec->phaseY.currentStatus = static_cast<uint8_t>(mesh::VoltageSensorStatus::UNCALIBRATED);
+        rec->phaseB.currentValid  = false;
+        rec->phaseB.currentDeciV  = 0;
+        rec->phaseB.currentStatus = static_cast<uint8_t>(mesh::VoltageSensorStatus::UNCALIBRATED);
     }
     return true;
 }
@@ -328,8 +365,8 @@ bool PoleRegistry::registerPendingPole(uint64_t poleId,
     rec->registeredEpochSec = epochSec;
     rec->deletedEpochSec    = 0;
     rec->redetectedAfterDelete = false;
-    rec->pendingNotified    = false;
-    rec->redetectNotified   = false;
+    rec->pendingNotified       = false;
+    rec->redetectNotified      = false;
     return true;
 }
 
@@ -341,6 +378,15 @@ bool PoleRegistry::deletePole(uint64_t poleId, uint32_t epochSec, std::string& o
     }
     if (rec->state == PoleRegState::DELETED) {
         outError = "Pole is already Deleted.";
+        return false;
+    }
+
+    // Protect downstream Active route tree: never allow deleting a parent with active
+    // descendants (would orphan routes or risk unintended cascade deletes).
+    const auto activeDescendants = getDescendantsOf(poleId, true);
+    if (!activeDescendants.empty()) {
+        outError = "Cannot delete Pole while " + std::to_string(activeDescendants.size()) +
+                   " active downstream child/descendant Pole(s) depend on it. Re-parent or delete child Poles first.";
         return false;
     }
 
@@ -386,7 +432,9 @@ bool PoleRegistry::restoreDeletedPole(uint64_t poleId, uint32_t epochSec, std::s
     rec->parentId              = targetParent;
     rec->state                 = PoleRegState::ACTIVE;
     rec->registeredEpochSec    = epochSec;
+    rec->deletedEpochSec       = 0;
     rec->redetectedAfterDelete = false;
+    rec->pendingNotified       = false;
     rec->redetectNotified      = false;
     return true;
 }

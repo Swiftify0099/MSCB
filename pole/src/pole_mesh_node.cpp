@@ -212,6 +212,18 @@ void PoleMeshNode::evaluateParents(uint32_t nowMs) {
     selection_ = nextSel;
     if (!prevHasParent && selection_.hasParent) {
         discoveryPending_ = true;
+        if (cfg_.txStaggerMs > 0) {
+            hasDiscoveryWindowGate_ = true;
+            discoveryNotBeforeMs_   = nowMs + cfg_.txStaggerMs;
+            if (lastBeaconMs_ == 0) {
+                hasBeaconWindowGate_ = true;
+                beaconNotBeforeMs_   = nowMs + (cfg_.txStaggerMs / 2) + 50UL;
+            }
+            if (lastHeartbeatMs_ == 0) {
+                hasHeartbeatWindowGate_ = true;
+                heartbeatNotBeforeMs_   = nowMs + (cfg_.txStaggerMs / 3) + 100UL;
+            }
+        }
         emitDiag(PoleDiagEvent::PARENT_SELECTED,
                  selection_.primaryParentId,
                  selection_.backupParentId,
@@ -229,6 +241,10 @@ void PoleMeshNode::evaluateParents(uint32_t nowMs) {
     } else if (prevHasParent && selection_.hasParent && selection_.primaryParentId != prevParent) {
         ++parentChangeCount_;
         discoveryPending_ = true;
+        if (cfg_.txStaggerMs > 0) {
+            hasDiscoveryWindowGate_ = true;
+            discoveryNotBeforeMs_   = nowMs + cfg_.txStaggerMs;
+        }
         emitDiag(PoleDiagEvent::PARENT_CHANGED,
                  selection_.primaryParentId,
                  selection_.backupParentId,
@@ -237,6 +253,10 @@ void PoleMeshNode::evaluateParents(uint32_t nowMs) {
                  static_cast<uint8_t>(regState_));
     } else if (parentChanged && selection_.hasParent) {
         discoveryPending_ = true;
+        if (cfg_.txStaggerMs > 0) {
+            hasDiscoveryWindowGate_ = true;
+            discoveryNotBeforeMs_   = nowMs + cfg_.txStaggerMs;
+        }
     }
 }
 
@@ -345,7 +365,12 @@ void PoleMeshNode::enqueueHeartbeat(uint32_t nowMs) {
     if (!selection_.hasParent || selection_.primaryParentId == 0) {
         return;
     }
-    const auto& vm = voltSensor_.latest();
+    const auto& rChan = zmptSampler_.phaseR();
+    const auto& yChan = zmptSampler_.phaseY();
+    const auto& bChan = zmptSampler_.phaseB();
+    const auto& rMeas = rChan.latest();
+    const auto& yMeas = yChan.latest();
+    const auto& bMeas = bChan.latest();
 
     mesh::HeartbeatPayload hb;
     hb.poleId              = selfId_;
@@ -355,12 +380,23 @@ void PoleMeshNode::enqueueHeartbeat(uint32_t nowMs) {
     hb.parentSnrX4         = selection_.primarySnrX4;
     hb.linkScore           = selection_.primaryLinkScore;
     hb.relayState          = static_cast<uint8_t>(relay_.currentState());
-    hb.voltageStatus       = static_cast<uint8_t>(vm.status);
-    hb.voltageDeciV        = vm.valid ? vm.voltageDeciV : 0;
-    hb.lastValidVoltAgeSec = voltSensor_.lastValidAgeSec(nowMs);
+    // Legacy R Phase slots (wire bytes 22..28)
+    hb.voltageStatus       = static_cast<uint8_t>(rMeas.status);
+    hb.voltageDeciV        = rMeas.valid ? rMeas.voltageDeciV : 0;
+    hb.lastValidVoltAgeSec = rChan.lastValidAgeSec(nowMs);
     hb.lastExecutedSeq     = lastExecutedSeq_;
     hb.timeValid           = timeValid_ ? 1 : 0;
     hb.schedEnabled        = scheduler_.schedule().enabled ? 1 : 0;
+
+    // Version-1 Three-Phase Extension (wire bytes 34..48)
+    hb.hasThreePhaseExt     = true;
+    hb.extVersion           = mesh::kHeartbeatExtV1Version;
+    hb.yVoltageStatus       = static_cast<uint8_t>(yMeas.status);
+    hb.yVoltageDeciV        = yMeas.valid ? yMeas.voltageDeciV : 0;
+    hb.yLastValidVoltAgeSec = yChan.lastValidAgeSec(nowMs);
+    hb.bVoltageStatus       = static_cast<uint8_t>(bMeas.status);
+    hb.bVoltageDeciV        = bMeas.valid ? bMeas.voltageDeciV : 0;
+    hb.bLastValidVoltAgeSec = bChan.lastValidAgeSec(nowMs);
 
     mesh::MeshPacket pkt;
     pkt.msgType     = mesh::MeshMsgType::HEARTBEAT;
@@ -508,15 +544,24 @@ void PoleMeshNode::tick(uint32_t nowMs) {
     flushPendingRelayAcks(nowMs);
 
     if (selection_.hasParent) {
-        if (discoveryPending_ || (nowMs - lastDiscoveryMs_ >= cfg_.discoveryIntervalMs)) {
+        const bool discStaggerOk = (cfg_.txStaggerMs == 0) || !hasDiscoveryWindowGate_ ||
+                                   (static_cast<int32_t>(nowMs - discoveryNotBeforeMs_) >= 0);
+        if (discStaggerOk && (discoveryPending_ || (nowMs - lastDiscoveryMs_ >= cfg_.discoveryIntervalMs))) {
+            hasDiscoveryWindowGate_ = false;
             enqueueDiscoveryReport(nowMs);
         }
-        if (lastBeaconMs_ == 0 || (nowMs - lastBeaconMs_ >= cfg_.beaconIntervalMs)) {
+        const bool beaconStaggerOk = (cfg_.txStaggerMs == 0) || !hasBeaconWindowGate_ ||
+                                     (static_cast<int32_t>(nowMs - beaconNotBeforeMs_) >= 0);
+        if (beaconStaggerOk && (lastBeaconMs_ == 0 || (nowMs - lastBeaconMs_ >= cfg_.beaconIntervalMs))) {
+            hasBeaconWindowGate_ = false;
             lastBeaconMs_ = nowMs;
             enqueueBeacon();
         }
-        if (regState_ == mesh::RegStateWire::ACTIVE &&
+        const bool hbStaggerOk = (cfg_.txStaggerMs == 0) || !hasHeartbeatWindowGate_ ||
+                                 (static_cast<int32_t>(nowMs - heartbeatNotBeforeMs_) >= 0);
+        if (hbStaggerOk && regState_ == mesh::RegStateWire::ACTIVE &&
             (lastHeartbeatMs_ == 0 || (nowMs - lastHeartbeatMs_ >= cfg_.heartbeatIntervalMs))) {
+            hasHeartbeatWindowGate_ = false;
             enqueueHeartbeat(nowMs);
         }
         const uint32_t syncPeriod = timeValid_ ? cfg_.timeSyncIntervalMs : cfg_.timeSyncRetryMs;
@@ -647,6 +692,12 @@ void PoleMeshNode::reportTxPacketCompleted(const mesh::MeshPacket& pkt, bool ok,
                          static_cast<uint8_t>(regState_));
             }
         }
+    }
+    if (pkt.msgType == mesh::MeshMsgType::DISCOVERY_REPORT &&
+        pkt.originId == selfId_ &&
+        !ok) {
+        discoveryPending_      = true;
+        discoveryRetryPending_ = true;
     }
     if (!ok && selection_.hasParent && pkt.nextHopId == selection_.primaryParentId) {
         reportParentTxFailure(nowMs);

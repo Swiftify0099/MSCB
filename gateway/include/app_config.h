@@ -8,7 +8,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#if defined(__has_include)
+#if !defined(MSCB_NATIVE_TEST) && defined(__has_include)
 #if __has_include("secrets.h")
 #include "secrets.h"
 #endif

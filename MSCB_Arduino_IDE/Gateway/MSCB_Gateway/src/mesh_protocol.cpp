@@ -360,9 +360,13 @@ bool decodeMeshPong(const uint8_t* in, size_t len, MeshPongPayload& out) {
 }
 
 bool encodeHeartbeat(const HeartbeatPayload& p, uint8_t* out, size_t maxOut, uint8_t& outLen) {
-    if (!out || maxOut < 34) {
+    if (!out || maxOut < kHeartbeatLegacyLen) {
         return false;
     }
+    const uint16_t rDeciV =
+        (p.voltageStatus == static_cast<uint8_t>(VoltageSensorStatus::VALID))
+            ? p.voltageDeciV
+            : 0;
     writeU64(out + 0, p.poleId);
     writeU64(out + 8, p.parentId);
     out[16] = p.hopCount;
@@ -371,16 +375,40 @@ bool encodeHeartbeat(const HeartbeatPayload& p, uint8_t* out, size_t maxOut, uin
     out[20] = p.linkScore;
     out[21] = p.relayState;
     out[22] = p.voltageStatus;
-    writeU16(out + 23, p.voltageDeciV);
+    writeU16(out + 23, rDeciV);
     writeU32(out + 25, p.lastValidVoltAgeSec);
     writeU32(out + 29, p.lastExecutedSeq);
     out[33] = static_cast<uint8_t>((p.timeValid ? 1 : 0) | (p.schedEnabled ? 2 : 0));
-    outLen = 34;
+
+    if (p.hasThreePhaseExt && p.extVersion == kHeartbeatExtV1Version) {
+        if (maxOut < kHeartbeatExtV1Len) {
+            return false;
+        }
+        const uint16_t yDeciV =
+            (p.yVoltageStatus == static_cast<uint8_t>(VoltageSensorStatus::VALID))
+                ? p.yVoltageDeciV
+                : 0;
+        const uint16_t bDeciV =
+            (p.bVoltageStatus == static_cast<uint8_t>(VoltageSensorStatus::VALID))
+                ? p.bVoltageDeciV
+                : 0;
+        out[34] = kHeartbeatExtV1Version;
+        out[35] = p.yVoltageStatus;
+        writeU16(out + 36, yDeciV);
+        writeU32(out + 38, p.yLastValidVoltAgeSec);
+        out[42] = p.bVoltageStatus;
+        writeU16(out + 43, bDeciV);
+        writeU32(out + 45, p.bLastValidVoltAgeSec);
+        outLen = kHeartbeatExtV1Len;
+        return true;
+    }
+
+    outLen = kHeartbeatLegacyLen;
     return true;
 }
 
 bool decodeHeartbeat(const uint8_t* in, size_t len, HeartbeatPayload& out) {
-    if (!in || len < 34) {
+    if (!in || len < kHeartbeatLegacyLen) {
         return false;
     }
     out = HeartbeatPayload{};
@@ -392,11 +420,59 @@ bool decodeHeartbeat(const uint8_t* in, size_t len, HeartbeatPayload& out) {
     out.linkScore           = in[20];
     out.relayState          = in[21];
     out.voltageStatus       = in[22];
-    out.voltageDeciV        = readU16(in + 23);
+    out.voltageDeciV        = (out.voltageStatus == static_cast<uint8_t>(VoltageSensorStatus::VALID))
+                                  ? readU16(in + 23)
+                                  : 0;
     out.lastValidVoltAgeSec = readU32(in + 25);
     out.lastExecutedSeq     = readU32(in + 29);
     out.timeValid           = (in[33] & 1) != 0 ? 1 : 0;
     out.schedEnabled        = (in[33] & 2) != 0 ? 1 : 0;
+
+    // Default Y/B phases to UNCALIBRATED / unavailable unless valid v1 extension is present
+    out.hasThreePhaseExt     = false;
+    out.extMalformed         = false;
+    out.extVersion           = 0;
+    out.yVoltageStatus       = static_cast<uint8_t>(VoltageSensorStatus::UNCALIBRATED);
+    out.yVoltageDeciV        = 0;
+    out.yLastValidVoltAgeSec = 0xFFFFFFFFUL;
+    out.bVoltageStatus       = static_cast<uint8_t>(VoltageSensorStatus::UNCALIBRATED);
+    out.bVoltageDeciV        = 0;
+    out.bLastValidVoltAgeSec = 0xFFFFFFFFUL;
+
+    if (len == kHeartbeatLegacyLen) {
+        return true;
+    }
+
+    const uint8_t extVer = in[34];
+    if (extVer == kHeartbeatExtV1Version) {
+        if (len != kHeartbeatExtV1Len) {
+            out.extMalformed = true;
+            return true; // Reject malformed extension safely while keeping 34-byte R prefix
+        }
+        const uint8_t yStatus = in[35];
+        const uint8_t bStatus = in[42];
+        const uint8_t maxKnownStatus = static_cast<uint8_t>(VoltageSensorStatus::INVALID_PIN);
+        if (yStatus > maxKnownStatus || bStatus > maxKnownStatus) {
+            out.extMalformed = true;
+            return true; // Reject malformed extension status values safely
+        }
+        out.hasThreePhaseExt     = true;
+        out.extVersion           = kHeartbeatExtV1Version;
+        out.yVoltageStatus       = yStatus;
+        out.yVoltageDeciV        = (yStatus == static_cast<uint8_t>(VoltageSensorStatus::VALID))
+                                       ? readU16(in + 36)
+                                       : 0;
+        out.yLastValidVoltAgeSec = readU32(in + 38);
+        out.bVoltageStatus       = bStatus;
+        out.bVoltageDeciV        = (bStatus == static_cast<uint8_t>(VoltageSensorStatus::VALID))
+                                       ? readU16(in + 43)
+                                       : 0;
+        out.bLastValidVoltAgeSec = readU32(in + 45);
+        return true;
+    }
+
+    // Unknown future extension version: preserve 34B compatibility, mark Y/B unavailable
+    out.extMalformed = true;
     return true;
 }
 

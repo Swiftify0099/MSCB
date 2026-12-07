@@ -12,6 +12,7 @@
 
 #include <vector>
 
+#include "gateway_reliability.h"
 #include "offline_monitor.h"
 #include "pole_registry.h"
 
@@ -70,6 +71,7 @@ public:
     size_t countByState(PoleRegState state) const;
     uint32_t persistFailureCount() const;
     bool lastPersistSucceeded() const;
+    AtomicLoadStatus lastLoadStatus() const;
 
 private:
     mutable SemaphoreHandle_t mutex_ = nullptr;
@@ -77,6 +79,7 @@ private:
     bool fsMounted_ = false;
     bool lastPersistOk_ = true;
     uint32_t persistFailCount_ = 0;
+    AtomicLoadStatus lastLoadStatus_ = AtomicLoadStatus::FRESH_EMPTY;
 
     bool loadFromFlash();
     bool saveToFlashLocked();

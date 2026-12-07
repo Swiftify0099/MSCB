@@ -26,6 +26,20 @@ struct RelayApplyResult {
     uint8_t gpioReadback                     = 0xFF;
 };
 
+struct RelayPolarityResolution {
+    RelayPolarity savedNvsPolarity    = RelayPolarity::UNCONFIRMED;
+    RelayPolarity effectivePolarity   = RelayPolarity::ACTIVE_HIGH;
+    bool          nvsKeyPresent       = false;
+    bool          conflictDetected    = false;
+    bool          nvsWriteRequired    = false;
+    const char*   diagnosticMessage   = "";
+};
+
+RelayPolarityResolution resolveOwnerLockedRelayPolarity(
+    bool nvsKeyPresent,
+    uint8_t nvsPolRaw,
+    bool ownerLockedActiveHigh = (POLE_RELAY_OWNER_LOCKED_ACTIVE_HIGH != 0));
+
 class RelayDriver {
 public:
     RelayDriver(int8_t pin = POLE_RELAY_PIN,

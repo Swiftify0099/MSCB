@@ -171,5 +171,56 @@ uint8_t RelayDriver::readbackLevel() const {
     return readHardwareLevel();
 }
 
+RelayPolarityResolution resolveOwnerLockedRelayPolarity(bool nvsKeyPresent,
+                                                        uint8_t nvsPolRaw,
+                                                        bool ownerLockedActiveHigh) {
+    RelayPolarityResolution res{};
+    res.nvsKeyPresent = nvsKeyPresent;
+    if (nvsPolRaw == MSCB_RELAY_POLARITY_ACTIVE_HIGH) {
+        res.savedNvsPolarity = RelayPolarity::ACTIVE_HIGH;
+    } else if (nvsPolRaw == MSCB_RELAY_POLARITY_ACTIVE_LOW) {
+        res.savedNvsPolarity = RelayPolarity::ACTIVE_LOW;
+    } else {
+        res.savedNvsPolarity = RelayPolarity::UNCONFIRMED;
+    }
+
+    if (!ownerLockedActiveHigh) {
+        res.effectivePolarity = res.savedNvsPolarity;
+        res.conflictDetected  = false;
+        res.nvsWriteRequired  = false;
+        res.diagnosticMessage = "Non-locked relay polarity mode from NVS";
+        return res;
+    }
+
+    res.effectivePolarity = RelayPolarity::ACTIVE_HIGH;
+    if (!nvsKeyPresent) {
+        res.conflictDetected  = false;
+        res.nvsWriteRequired  = true;
+        res.diagnosticMessage = "NVS rel_pol absent; applying & persisting owner-locked ACTIVE_HIGH";
+        return res;
+    }
+
+    if (res.savedNvsPolarity == RelayPolarity::ACTIVE_LOW) {
+        res.conflictDetected  = true;
+        res.nvsWriteRequired  = true;
+        res.diagnosticMessage =
+            "CONFLICT: saved NVS rel_pol=ACTIVE_LOW violates owner-locked ACTIVE_HIGH; refusing ACTIVE_LOW and enforcing ACTIVE_HIGH";
+        return res;
+    }
+
+    if (res.savedNvsPolarity != RelayPolarity::ACTIVE_HIGH) {
+        res.conflictDetected  = (nvsPolRaw != MSCB_RELAY_POLARITY_UNCONFIRMED);
+        res.nvsWriteRequired  = true;
+        res.diagnosticMessage =
+            "NVS rel_pol UNCONFIRMED/invalid; applying & persisting owner-locked ACTIVE_HIGH";
+        return res;
+    }
+
+    res.conflictDetected  = false;
+    res.nvsWriteRequired  = false;
+    res.diagnosticMessage = "OK: saved NVS rel_pol=ACTIVE_HIGH verified";
+    return res;
+}
+
 } // namespace pole
 } // namespace mscb

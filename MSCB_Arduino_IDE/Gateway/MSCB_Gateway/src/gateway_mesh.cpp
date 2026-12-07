@@ -226,7 +226,7 @@ void GatewayMesh::sendGatewayBeacon() {
     }
 }
 
-bool GatewayMesh::sendRouteAssign(uint64_t poleId) {
+bool GatewayMesh::buildRouteAssignPacket(uint64_t poleId, mesh::MeshPacket& outPkt) {
     PoleRecord rec;
     if (!registry_.findCopy(poleId, rec)) {
         return false;
@@ -254,21 +254,72 @@ bool GatewayMesh::sendRouteAssign(uint64_t poleId) {
         return false;
     }
 
-    mesh::MeshPacket pkt;
-    pkt.msgType     = mesh::MeshMsgType::ROUTE_ASSIGN;
-    pkt.originId    = mesh::kGatewayNodeId;
-    pkt.finalDestId = poleId;
-    pkt.prevHopId   = mesh::kGatewayNodeId;
-    pkt.nextHopId   = route[0];
-    pkt.packetId    = nextPacketId_++;
-    pkt.hopCount    = 0;
-    pkt.maxHops     = mesh::kMaxMeshHops;
+    outPkt = mesh::MeshPacket{};
+    outPkt.msgType     = mesh::MeshMsgType::ROUTE_ASSIGN;
+    outPkt.originId    = mesh::kGatewayNodeId;
+    outPkt.finalDestId = poleId;
+    outPkt.prevHopId   = mesh::kGatewayNodeId;
+    outPkt.nextHopId   = route[0];
+    outPkt.packetId    = nextPacketId_++;
+    outPkt.hopCount    = 0;
+    outPkt.maxHops     = mesh::kMaxMeshHops;
 
-    if (!mesh::wrapRouteEnvelope(route, inner, innerLen, pkt.payload, sizeof(pkt.payload), pkt.payloadLen)) {
+    return mesh::wrapRouteEnvelope(route, inner, innerLen, outPkt.payload, sizeof(outPkt.payload), outPkt.payloadLen);
+}
+
+bool GatewayMesh::sendRouteAssign(uint64_t poleId) {
+    mesh::MeshPacket pkt;
+    if (!buildRouteAssignPacket(poleId, pkt)) {
         return false;
     }
 
-    return transmitPacket(pkt);
+    const uint32_t now = millis();
+    if (!radio_.isReady() || !txPacer_.canTransmitRadio(now)) {
+        if (cmdMutex_) {
+            xSemaphoreTake(cmdMutex_, portMAX_DELAY);
+            pendingRouteAssigns_.enqueue(poleId, now);
+            xSemaphoreGive(cmdMutex_);
+        }
+        return false;
+    }
+
+    const bool txOk = transmitPacket(pkt);
+    if (cmdMutex_) {
+        xSemaphoreTake(cmdMutex_, portMAX_DELAY);
+        if (txOk) {
+            pendingRouteAssigns_.remove(poleId);
+        } else {
+            pendingRouteAssigns_.enqueue(poleId, now);
+        }
+        xSemaphoreGive(cmdMutex_);
+    }
+    return txOk;
+}
+
+void GatewayMesh::dispatchPendingRouteAssigns() {
+    if (!radio_.isReady() || !cmdMutex_) {
+        return;
+    }
+    const uint32_t now = millis();
+    if (!txPacer_.canTransmitRadio(now)) {
+        return;
+    }
+    DeferredRouteAssignEntry entry{};
+    xSemaphoreTake(cmdMutex_, portMAX_DELAY);
+    const bool hasReady = pendingRouteAssigns_.popNextReady(now, entry);
+    xSemaphoreGive(cmdMutex_);
+    if (!hasReady) {
+        return;
+    }
+
+    mesh::MeshPacket pkt;
+    if (!buildRouteAssignPacket(entry.poleId, pkt)) {
+        return;
+    }
+    const bool ok = transmitPacket(pkt);
+    xSemaphoreTake(cmdMutex_, portMAX_DELAY);
+    pendingRouteAssigns_.reportOutcome(entry, ok, millis());
+    xSemaphoreGive(cmdMutex_);
 }
 
 bool GatewayMesh::sendMeshPing(uint64_t targetPoleId, std::string& outError) {
@@ -957,8 +1008,12 @@ void GatewayMesh::handleIncomingPacket(const mesh::MeshPacket& pkt, int rxRssi, 
         const DiscoveryOutcome outcome = registry_.onDiscoveryReport(rpt, millis());
         PoleRecord rec;
         if (registry_.findCopy(rpt.poleId, rec)) {
-            if (outcome == DiscoveryOutcome::NEW_PENDING && !rec.pendingNotified) {
-                ++registryNewPendingCount_;
+            if ((outcome == DiscoveryOutcome::NEW_PENDING ||
+                 outcome == DiscoveryOutcome::UPDATED_PENDING) &&
+                !rec.pendingNotified) {
+                if (outcome == DiscoveryOutcome::NEW_PENDING) {
+                    ++registryNewPendingCount_;
+                }
                 MeshAdminNotice n;
                 n.type      = MeshNoticeType::NEW_PENDING_POLE;
                 n.poleId    = rpt.poleId;
@@ -971,7 +1026,8 @@ void GatewayMesh::handleIncomingPacket(const mesh::MeshPacket& pkt, int rxRssi, 
                 if (queued) {
                     registry_.markPendingNotified(rpt.poleId);
                 }
-                Serial.printf("[Mesh] NEW_PENDING Pole=%s parent=%s hops=%u rssi=%d persist=%s tg_notice=%s\n",
+                Serial.printf("[Mesh] %s Pole=%s parent=%s hops=%u rssi=%d persist=%s tg_notice=%s\n",
+                              (outcome == DiscoveryOutcome::NEW_PENDING) ? "NEW_PENDING" : "PENDING_RETRY_NOTICE",
                               mesh::formatNodeId(rpt.poleId).c_str(),
                               mesh::formatNodeId(rec.recommendedParentId).c_str(),
                               static_cast<unsigned>(rec.hopCount),
@@ -1438,9 +1494,10 @@ void GatewayMesh::poll() {
         return;
     }
 
-    // Drain incoming RX frames first so ACKs/MISSING_CHUNK_REQ update state before TX
+    // Drain incoming RX frames first (bounded per poll so glitched SPI IRQs cannot starve beacons/CLI)
+    constexpr size_t kMaxRxFramesPerPoll = 8;
     LoraRxFrame frame;
-    while (radio_.receiveFrame(frame)) {
+    for (size_t rxIter = 0; rxIter < kMaxRxFramesPerPoll && radio_.receiveFrame(frame); ++rxIter) {
         mesh::MeshPacket pkt;
         if (mesh::decodePacket(frame.data, frame.len, pkt)) {
             ++rxCount_;
@@ -1465,6 +1522,10 @@ void GatewayMesh::poll() {
                                               txPacer_.canTransmitRadio(beaconCheckMs),
                                               beaconCheckMs)) {
         sendGatewayBeacon();
+    }
+
+    if (txPacer_.canTransmitRadio(millis())) {
+        dispatchPendingRouteAssigns();
     }
 
     if (txPacer_.canTransmitRadio(millis())) {

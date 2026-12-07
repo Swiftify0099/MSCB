@@ -594,10 +594,11 @@ void test_pole_identity_stability_and_independent_two_pole_diagnostics() {
     TEST_ASSERT_EQUAL_STRING("84C394F57630", poleA.selfIdHex().c_str());
     TEST_ASSERT_EQUAL_STRING("50D3F8F57630", poleB.selfIdHex().c_str());
 
-    // Confirm Pole A (ACTIVE_HIGH) vs Pole B (UNCONFIRMED) execute independently
+    // Confirm Pole A (ACTIVE_HIGH) vs Pole B (explicit UNCONFIRMED) execute independently
     poleA.relay().setConfig(26, pole::RelayPolarity::ACTIVE_HIGH);
+    poleB.relay().setConfig(26, pole::RelayPolarity::UNCONFIRMED);
     TEST_ASSERT_TRUE(poleA.relay().begin());
-    TEST_ASSERT_FALSE(poleB.relay().begin()); // Default UNCONFIRMED keeps GPIO26 disabled
+    TEST_ASSERT_FALSE(poleB.relay().begin()); // Explicit UNCONFIRMED keeps GPIO26 disabled
 
     PoleRegistry reg;
     mesh::DiscoveryReportPayload rptA{};

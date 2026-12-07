@@ -27,8 +27,8 @@ TelegramService::TelegramService(ConfigStore& configStore,
       otaMgr_(otaMgr) {}
 
 bool TelegramService::begin() {
-    actionQueue_ = xQueueCreate(8, sizeof(PendingGatewayAction));
-    outboundNoticeQueue_ = xQueueCreate(8, sizeof(OutboundNotice));
+    actionQueue_ = xQueueCreate(24, sizeof(PendingGatewayAction));
+    outboundNoticeQueue_ = xQueueCreate(24, sizeof(OutboundNotice));
     if (!actionQueue_ || !outboundNoticeQueue_) {
         Serial.println("[Telegram] ERROR: Failed to create FreeRTOS queues.");
         return false;
@@ -90,7 +90,12 @@ void TelegramService::sendActionNotice(const char* chatId, const std::string& te
     snprintf(notice.chatId, sizeof(notice.chatId), "%s", chatId);
     snprintf(notice.text, sizeof(notice.text), "%s", text.c_str());
     notice.withMainMenu = withMainMenu;
-    xQueueSend(outboundNoticeQueue_, &notice, 0);
+    if (xQueueSend(outboundNoticeQueue_, &notice, pdMS_TO_TICKS(50)) != pdTRUE) {
+        ++outboundNoticeDropCount_;
+        Serial.printf("[Telegram] ERROR: outboundNoticeQueue full; dropped notice (drops=%lu): %s\n",
+                      static_cast<unsigned long>(outboundNoticeDropCount_),
+                      notice.text);
+    }
 }
 
 RouterInputContext TelegramService::buildContext(const WifiSnapshot& wifiSnap) const {
@@ -159,141 +164,172 @@ bool TelegramService::sendChunkedMessage(const std::string& chatId,
     return allOk;
 }
 
+bool TelegramService::deliverMeshNotice(const std::string& adminChatId,
+                                        const RouterInputContext& ctx,
+                                        const MeshAdminNotice& notice) {
+    char buf[384];
+    if (notice.type == MeshNoticeType::NEW_PENDING_POLE) {
+        snprintf(buf, sizeof(buf),
+                 "New Pole Detected (Pending Registration)\n"
+                 "Hardware ID: %s\n"
+                 "Reachability: %s (%u hop%s)\n"
+                 "Recommended Parent: %s\n"
+                 "Link Score: %u/100 (RSSI %d dBm, SNR %.2f dB)",
+                 mesh::formatNodeId(notice.poleId).c_str(),
+                 notice.hopCount <= 1 ? "Direct" : "Indirect",
+                 static_cast<unsigned>(notice.hopCount),
+                 notice.hopCount == 1 ? "" : "s",
+                 mesh::formatNodeId(notice.parentId).c_str(),
+                 static_cast<unsigned>(notice.linkScore),
+                 static_cast<int>(notice.rssi),
+                 static_cast<double>(notice.snrX4) / 4.0);
+        const std::string kb = "[{\"text\":\"Review & Register\",\"callback_data\":\"pv:" +
+                               mesh::formatNodeId(notice.poleId) + "\"}]";
+        const bool sentOk = sendChunkedMessage(adminChatId, buf, "[" + kb + "]");
+        Serial.printf("[Telegram] New Pending Pole notice for %s -> %s\n",
+                      mesh::formatNodeId(notice.poleId).c_str(),
+                      sentOk ? "SENT" : "SEND_FAILED");
+        return sentOk;
+    } else if (notice.type == MeshNoticeType::REDETECTED_DELETED_POLE) {
+        snprintf(buf, sizeof(buf),
+                 "Deleted Pole Re-detected\n"
+                 "Hardware ID: %s\n"
+                 "Status remains DELETED (auto-activation blocked).\n"
+                 "Use Deleted Poles menu to Restore or Re-register.",
+                 mesh::formatNodeId(notice.poleId).c_str());
+        const std::string kb = "[{\"text\":\"View Deleted Pole\",\"callback_data\":\"dv:" +
+                               mesh::formatNodeId(notice.poleId) + "\"}]";
+        return sendChunkedMessage(adminChatId, buf, "[" + kb + "]");
+    } else if (notice.type == MeshNoticeType::MESH_PING_REPLY) {
+        snprintf(buf, sizeof(buf),
+                 "Mesh Ping Reply (Confirmed Destination)\n"
+                 "Pole ID: %s\n"
+                 "Round-Trip: %lu ms | Hops: %u\n"
+                 "Parent: %s | Link Score: %u/100 (RSSI %d dBm)",
+                 mesh::formatNodeId(notice.poleId).c_str(),
+                 static_cast<unsigned long>(notice.rttMs),
+                 static_cast<unsigned>(notice.hopCount),
+                 mesh::formatNodeId(notice.parentId).c_str(),
+                 static_cast<unsigned>(notice.linkScore),
+                 static_cast<int>(notice.rssi));
+        return sendChunkedMessage(adminChatId, buf, router_.buildMainMenuKeyboardJson(ctx));
+    } else if (notice.type == MeshNoticeType::CMD_ACK_RESULT ||
+               notice.type == MeshNoticeType::CMD_TIMEOUT_RESULT) {
+        PoleRecord rec;
+        const std::string label = poleRegistry_.findCopy(notice.poleId, rec) && !rec.name.empty()
+            ? (rec.name + " [" + mesh::formatNodeId(notice.poleId) + "]")
+            : mesh::formatNodeId(notice.poleId);
+        const char* relayStr = (notice.actualRelayState == 1) ? "ON"
+            : ((notice.actualRelayState == 0) ? "OFF" : "Unconfirmed");
+        snprintf(buf, sizeof(buf),
+                 "Pole Command Result\n"
+                 "Pole: %s\n"
+                 "Command ID: #%lu | SEQ: %lu\n"
+                 "Status: %s\n"
+                 "Actual Relay: %s (GPIO readback: %s)\n"
+                 "Detail: %s",
+                 label.c_str(),
+                 static_cast<unsigned long>(notice.commandId),
+                 static_cast<unsigned long>(notice.seq),
+                 CommandManager::statusToString(notice.cmdStatus),
+                 relayStr,
+                 notice.gpioReadback == 0xFF ? "N/A" : (notice.gpioReadback ? "HIGH" : "LOW"),
+                 notice.detail);
+        return sendChunkedMessage(adminChatId, buf, "");
+    } else if (notice.type == MeshNoticeType::POLE_OFFLINE_ALERT) {
+        PoleRecord rec;
+        const std::string pName = (poleRegistry_.findCopy(notice.poleId, rec) && !rec.name.empty())
+            ? rec.name : "<unnamed>";
+        char lkvBuf[48];
+        if (notice.hasLastKnownVoltage) {
+            snprintf(lkvBuf, sizeof(lkvBuf), "%.1f V (Last Known)",
+                     static_cast<double>(notice.lastKnownVoltageDeciV) / 10.0);
+        } else {
+            snprintf(lkvBuf, sizeof(lkvBuf), "None recorded");
+        }
+        snprintf(buf, sizeof(buf),
+                 "ALERT: Pole Confirmed OFFLINE\n"
+                 "Pole Name: %s\n"
+                 "Pole ID: %s\n"
+                 "Last Known Parent: %s\n"
+                 "Last Comm Epoch: %lu\n"
+                 "Offline Duration: %lu s\n"
+                 "Last Known Voltage: %s",
+                 pName.c_str(),
+                 mesh::formatNodeId(notice.poleId).c_str(),
+                 mesh::formatNodeId(notice.parentId).c_str(),
+                 static_cast<unsigned long>(notice.lastCommEpochSec),
+                 static_cast<unsigned long>(notice.offlineDurationSec),
+                 lkvBuf);
+        return sendChunkedMessage(adminChatId, buf, "");
+    } else if (notice.type == MeshNoticeType::POLE_RECOVERY_ALERT) {
+        PoleRecord rec;
+        const std::string pName = (poleRegistry_.findCopy(notice.poleId, rec) && !rec.name.empty())
+            ? rec.name : "<unnamed>";
+        snprintf(buf, sizeof(buf),
+                 "Pole RECOVERED Online\n"
+                 "Pole Name: %s\n"
+                 "Pole ID: %s\n"
+                 "Current Parent: %s (%s)\n"
+                 "Link Quality: %u/100\n"
+                 "Outage Duration: %lu s",
+                 pName.c_str(),
+                 mesh::formatNodeId(notice.poleId).c_str(),
+                 mesh::formatNodeId(notice.parentId).c_str(),
+                 notice.hopCount <= 1 ? "Direct" : "Indirect",
+                 static_cast<unsigned>(notice.linkScore),
+                 static_cast<unsigned long>(notice.offlineDurationSec));
+        return sendChunkedMessage(adminChatId, buf, "");
+    } else if (notice.type == MeshNoticeType::SCHEDULE_ACK_RESULT) {
+        PoleRecord rec;
+        const std::string pName = (poleRegistry_.findCopy(notice.poleId, rec) && !rec.name.empty())
+            ? rec.name : mesh::formatNodeId(notice.poleId);
+        snprintf(buf, sizeof(buf),
+                 "Schedule Update %s\n"
+                 "Pole: %s (SEQ %lu)\n"
+                 "Schedule: %s (%02u:%02u ON -> %02u:%02u OFF)",
+                 notice.schedAckStatus == 0 ? "CONFIRMED" : "REJECTED",
+                 pName.c_str(),
+                 static_cast<unsigned long>(notice.seq),
+                 notice.schedEnabled ? "Enabled" : "Disabled",
+                 static_cast<unsigned>(notice.schedOnHour),
+                 static_cast<unsigned>(notice.schedOnMinute),
+                 static_cast<unsigned>(notice.schedOffHour),
+                 static_cast<unsigned>(notice.schedOffMinute));
+        return sendChunkedMessage(adminChatId, buf, "");
+    } else if (notice.type == MeshNoticeType::POLE_OTA_EVENT) {
+        snprintf(buf, sizeof(buf), "Pole OTA Status\n%s", notice.detail);
+        return sendChunkedMessage(adminChatId, buf, "");
+    }
+    return true;
+}
+
 void TelegramService::dispatchMeshNotices(const std::string& adminChatId, const RouterInputContext& ctx) {
+    const uint32_t now = millis();
+    for (size_t i = 0; i < noticeRetries_.size();) {
+        if (static_cast<int32_t>(now - noticeRetries_[i].nextAttemptMs) >= 0) {
+            const bool ok = deliverMeshNotice(adminChatId, ctx, noticeRetries_[i].notice);
+            if (ok || noticeRetries_[i].attempts + 1 >= 3) {
+                noticeRetries_.erase(noticeRetries_.begin() + static_cast<ptrdiff_t>(i));
+                continue;
+            }
+            ++noticeRetries_[i].attempts;
+            noticeRetries_[i].nextAttemptMs = now + 10000UL;
+        }
+        ++i;
+    }
+
     MeshAdminNotice notice;
     while (gatewayMesh_.dequeueAdminNotice(notice)) {
-        char buf[384];
-        if (notice.type == MeshNoticeType::NEW_PENDING_POLE) {
-            snprintf(buf, sizeof(buf),
-                     "New Pole Detected (Pending Registration)\n"
-                     "Hardware ID: %s\n"
-                     "Reachability: %s (%u hop%s)\n"
-                     "Recommended Parent: %s\n"
-                     "Link Score: %u/100 (RSSI %d dBm, SNR %.2f dB)",
-                     mesh::formatNodeId(notice.poleId).c_str(),
-                     notice.hopCount <= 1 ? "Direct" : "Indirect",
-                     static_cast<unsigned>(notice.hopCount),
-                     notice.hopCount == 1 ? "" : "s",
-                     mesh::formatNodeId(notice.parentId).c_str(),
-                     static_cast<unsigned>(notice.linkScore),
-                     static_cast<int>(notice.rssi),
-                     static_cast<double>(notice.snrX4) / 4.0);
-            const std::string kb = "[{\"text\":\"Review & Register\",\"callback_data\":\"pv:" +
-                                   mesh::formatNodeId(notice.poleId) + "\"}]";
-            const bool sentOk = sendChunkedMessage(adminChatId, buf, "[" + kb + "]");
-            Serial.printf("[Telegram] New Pending Pole notice for %s -> %s\n",
-                          mesh::formatNodeId(notice.poleId).c_str(),
-                          sentOk ? "SENT" : "SEND_FAILED");
-        } else if (notice.type == MeshNoticeType::REDETECTED_DELETED_POLE) {
-            snprintf(buf, sizeof(buf),
-                     "Deleted Pole Re-detected\n"
-                     "Hardware ID: %s\n"
-                     "Status remains DELETED (auto-activation blocked).\n"
-                     "Use Deleted Poles menu to Restore or Re-register.",
-                     mesh::formatNodeId(notice.poleId).c_str());
-            const std::string kb = "[{\"text\":\"View Deleted Pole\",\"callback_data\":\"dv:" +
-                                   mesh::formatNodeId(notice.poleId) + "\"}]";
-            sendChunkedMessage(adminChatId, buf, "[" + kb + "]");
-        } else if (notice.type == MeshNoticeType::MESH_PING_REPLY) {
-            snprintf(buf, sizeof(buf),
-                     "Mesh Ping Reply (Confirmed Destination)\n"
-                     "Pole ID: %s\n"
-                     "Round-Trip: %lu ms | Hops: %u\n"
-                     "Parent: %s | Link Score: %u/100 (RSSI %d dBm)",
-                     mesh::formatNodeId(notice.poleId).c_str(),
-                     static_cast<unsigned long>(notice.rttMs),
-                     static_cast<unsigned>(notice.hopCount),
-                     mesh::formatNodeId(notice.parentId).c_str(),
-                     static_cast<unsigned>(notice.linkScore),
-                     static_cast<int>(notice.rssi));
-            sendChunkedMessage(adminChatId, buf, router_.buildMainMenuKeyboardJson(ctx));
-        } else if (notice.type == MeshNoticeType::CMD_ACK_RESULT ||
-                   notice.type == MeshNoticeType::CMD_TIMEOUT_RESULT) {
-            PoleRecord rec;
-            const std::string label = poleRegistry_.findCopy(notice.poleId, rec) && !rec.name.empty()
-                ? (rec.name + " [" + mesh::formatNodeId(notice.poleId) + "]")
-                : mesh::formatNodeId(notice.poleId);
-            const char* relayStr = (notice.actualRelayState == 1) ? "ON"
-                : ((notice.actualRelayState == 0) ? "OFF" : "Unconfirmed");
-            snprintf(buf, sizeof(buf),
-                     "Pole Command Result\n"
-                     "Pole: %s\n"
-                     "Command ID: #%lu | SEQ: %lu\n"
-                     "Status: %s\n"
-                     "Actual Relay: %s (GPIO readback: %s)\n"
-                     "Detail: %s",
-                     label.c_str(),
-                     static_cast<unsigned long>(notice.commandId),
-                     static_cast<unsigned long>(notice.seq),
-                     CommandManager::statusToString(notice.cmdStatus),
-                     relayStr,
-                     notice.gpioReadback == 0xFF ? "N/A" : (notice.gpioReadback ? "HIGH" : "LOW"),
-                     notice.detail);
-            sendChunkedMessage(adminChatId, buf, "");
-        } else if (notice.type == MeshNoticeType::POLE_OFFLINE_ALERT) {
-            PoleRecord rec;
-            const std::string pName = (poleRegistry_.findCopy(notice.poleId, rec) && !rec.name.empty())
-                ? rec.name : "<unnamed>";
-            char lkvBuf[48];
-            if (notice.hasLastKnownVoltage) {
-                snprintf(lkvBuf, sizeof(lkvBuf), "%.1f V (Last Known)",
-                         static_cast<double>(notice.lastKnownVoltageDeciV) / 10.0);
-            } else {
-                snprintf(lkvBuf, sizeof(lkvBuf), "None recorded");
-            }
-            snprintf(buf, sizeof(buf),
-                     "ALERT: Pole Confirmed OFFLINE\n"
-                     "Pole Name: %s\n"
-                     "Pole ID: %s\n"
-                     "Last Known Parent: %s\n"
-                     "Last Comm Epoch: %lu\n"
-                     "Offline Duration: %lu s\n"
-                     "Last Known Voltage: %s",
-                     pName.c_str(),
-                     mesh::formatNodeId(notice.poleId).c_str(),
-                     mesh::formatNodeId(notice.parentId).c_str(),
-                     static_cast<unsigned long>(notice.lastCommEpochSec),
-                     static_cast<unsigned long>(notice.offlineDurationSec),
-                     lkvBuf);
-            sendChunkedMessage(adminChatId, buf, "");
-        } else if (notice.type == MeshNoticeType::POLE_RECOVERY_ALERT) {
-            PoleRecord rec;
-            const std::string pName = (poleRegistry_.findCopy(notice.poleId, rec) && !rec.name.empty())
-                ? rec.name : "<unnamed>";
-            snprintf(buf, sizeof(buf),
-                     "Pole RECOVERED Online\n"
-                     "Pole Name: %s\n"
-                     "Pole ID: %s\n"
-                     "Current Parent: %s (%s)\n"
-                     "Link Quality: %u/100\n"
-                     "Outage Duration: %lu s",
-                     pName.c_str(),
-                     mesh::formatNodeId(notice.poleId).c_str(),
-                     mesh::formatNodeId(notice.parentId).c_str(),
-                     notice.hopCount <= 1 ? "Direct" : "Indirect",
-                     static_cast<unsigned>(notice.linkScore),
-                     static_cast<unsigned long>(notice.offlineDurationSec));
-            sendChunkedMessage(adminChatId, buf, "");
-        } else if (notice.type == MeshNoticeType::SCHEDULE_ACK_RESULT) {
-            PoleRecord rec;
-            const std::string pName = (poleRegistry_.findCopy(notice.poleId, rec) && !rec.name.empty())
-                ? rec.name : mesh::formatNodeId(notice.poleId);
-            snprintf(buf, sizeof(buf),
-                     "Schedule Update %s\n"
-                     "Pole: %s (SEQ %lu)\n"
-                     "Schedule: %s (%02u:%02u ON -> %02u:%02u OFF)",
-                     notice.schedAckStatus == 0 ? "CONFIRMED" : "REJECTED",
-                     pName.c_str(),
-                     static_cast<unsigned long>(notice.seq),
-                     notice.schedEnabled ? "Enabled" : "Disabled",
-                     static_cast<unsigned>(notice.schedOnHour),
-                     static_cast<unsigned>(notice.schedOnMinute),
-                     static_cast<unsigned>(notice.schedOffHour),
-                     static_cast<unsigned>(notice.schedOffMinute));
-            sendChunkedMessage(adminChatId, buf, "");
-        } else if (notice.type == MeshNoticeType::POLE_OTA_EVENT) {
-            snprintf(buf, sizeof(buf), "Pole OTA Status\n%s", notice.detail);
-            sendChunkedMessage(adminChatId, buf, "");
+        if (!deliverMeshNotice(adminChatId, ctx, notice) &&
+            (notice.type == MeshNoticeType::NEW_PENDING_POLE ||
+             notice.type == MeshNoticeType::REDETECTED_DELETED_POLE) &&
+            noticeRetries_.size() < 8) {
+            RetryableMeshNotice retry{};
+            retry.notice = notice;
+            retry.nextAttemptMs = now + 10000UL;
+            retry.attempts = 0;
+            noticeRetries_.push_back(retry);
         }
     }
 }
@@ -410,6 +446,12 @@ void TelegramService::step() {
             const std::string chatId = msg.chat_id.c_str();
             const std::string text = msg.text.c_str();
 
+            if (isCallback && msg.query_id.length() > 0 &&
+                callbackDedup_.seenOrRecord(msg.query_id.c_str())) {
+                bot_->answerCallbackQuery(msg.query_id);
+                continue;
+            }
+
             // Handle Telegram document (.bin) upload for Gateway OTA or Pole Firmware Staging
             if (!isCallback && msg.hasDocument &&
                 router_.isAuthorized(chatId, liveCtx.authorizedAdminChatId) &&
@@ -447,11 +489,10 @@ void TelegramService::step() {
                 bot_->answerCallbackQuery(msg.query_id);
             }
 
-            if (out.shouldReply && !out.replyText.empty()) {
-                sendChunkedMessage(chatId, out.replyText, out.inlineKeyboardJson);
-            }
-
             if (out.action == RouterActionType::START_GW_OTA_URL) {
+                if (out.shouldReply && !out.replyText.empty()) {
+                    sendChunkedMessage(chatId, out.replyText, out.inlineKeyboardJson);
+                }
                 const GatewayOtaResult otaRes = otaMgr_.performGatewayOta(
                     out.otaUrl, out.otaExpectedSha256, false);
                 if (otaRes.ok) {
@@ -468,6 +509,9 @@ void TelegramService::step() {
             }
 
             if (out.action == RouterActionType::STAGE_POLE_OTA_URL) {
+                if (out.shouldReply && !out.replyText.empty()) {
+                    sendChunkedMessage(chatId, out.replyText, out.inlineKeyboardJson);
+                }
                 const GatewayOtaResult otaRes = otaMgr_.stagePoleFirmware(
                     out.otaUrl, out.otaExpectedSha256, false);
                 if (otaRes.ok) {
@@ -479,6 +523,7 @@ void TelegramService::step() {
                 continue;
             }
 
+            bool enqueueFailed = false;
             if (out.action != RouterActionType::NONE) {
                 PendingGatewayAction action{};
                 action.type = out.action;
@@ -491,7 +536,23 @@ void TelegramService::step() {
                 snprintf(action.poleName, sizeof(action.poleName), "%s", out.poleName.c_str());
                 snprintf(action.poleLocation, sizeof(action.poleLocation), "%s", out.poleLocation.c_str());
                 action.schedule         = out.schedule;
-                xQueueSend(actionQueue_, &action, 0);
+                if (xQueueSend(actionQueue_, &action, pdMS_TO_TICKS(50)) != pdTRUE) {
+                    enqueueFailed = true;
+                    ++actionQueueDropCount_;
+                    Serial.printf("[Telegram] ERROR: actionQueue full; dropped action=%u pole=%s (drops=%lu)\n",
+                                  static_cast<unsigned>(action.type),
+                                  mesh::formatNodeId(action.targetPoleId).c_str(),
+                                  static_cast<unsigned long>(actionQueueDropCount_));
+                }
+            }
+
+            if (enqueueFailed) {
+                sendChunkedMessage(
+                    chatId,
+                    "Gateway busy: action queue is full; request was NOT accepted. Please wait a moment and retry.",
+                    router_.buildMainMenuKeyboardJson(liveCtx));
+            } else if (out.shouldReply && !out.replyText.empty()) {
+                sendChunkedMessage(chatId, out.replyText, out.inlineKeyboardJson);
             }
         }
         numNewMessages = bot_->getUpdates(bot_->last_message_received + 1);

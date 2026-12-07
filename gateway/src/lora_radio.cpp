@@ -97,12 +97,22 @@ bool LoraRadio::receiveFrame(LoraRxFrame& outFrame) {
     if (packetSize <= 0) {
         return false;
     }
+    const int boundedSize = (packetSize > static_cast<int>(sizeof(outFrame.data)))
+        ? static_cast<int>(sizeof(outFrame.data))
+        : packetSize;
     outFrame.len = 0;
-    while (LoRa.available() && outFrame.len < sizeof(outFrame.data)) {
-        outFrame.data[outFrame.len++] = static_cast<uint8_t>(LoRa.read());
+    // Check available() > 0 and bound by packetSize so SPI glitches never spin on negative counts.
+    while (static_cast<int>(outFrame.len) < boundedSize && LoRa.available() > 0) {
+        const int b = LoRa.read();
+        if (b < 0) {
+            break;
+        }
+        outFrame.data[outFrame.len++] = static_cast<uint8_t>(b);
     }
-    while (LoRa.available()) {
-        (void)LoRa.read();
+    for (int drain = 0; drain < 255 && LoRa.available() > 0; ++drain) {
+        if (LoRa.read() < 0) {
+            break;
+        }
     }
     outFrame.rssi = LoRa.packetRssi();
     outFrame.snr  = LoRa.packetSnr();

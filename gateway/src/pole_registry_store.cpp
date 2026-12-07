@@ -6,8 +6,71 @@
 namespace mscb {
 
 namespace {
-constexpr char kRegistryFilePath[] = "/mscb_poles.json";
-constexpr char kRegistryTempPath[] = "/mscb_poles.tmp";
+constexpr char kRegistryFilePath[]   = "/mscb_poles.json";
+constexpr char kRegistryTempPath[]   = "/mscb_poles.tmp";
+constexpr char kRegistryBackupPath[] = "/mscb_poles.bak";
+
+class LittleFsAtomicBackend : public IAtomicFsBackend {
+public:
+    bool exists(const char* path) const override {
+        return path && LittleFS.exists(path);
+    }
+
+    bool readAll(const char* path, std::string& outData) const override {
+        outData.clear();
+        if (!path || !LittleFS.exists(path)) {
+            return false;
+        }
+        File f = LittleFS.open(path, "r");
+        if (!f) {
+            return false;
+        }
+        const size_t sz = f.size();
+        outData.resize(sz);
+        if (sz > 0) {
+            const size_t n = f.readBytes(&outData[0], sz);
+            if (n != sz) {
+                f.close();
+                outData.clear();
+                return false;
+            }
+        }
+        f.close();
+        return true;
+    }
+
+    bool writeAll(const char* path, const std::string& data) override {
+        if (!path) return false;
+        File f = LittleFS.open(path, "w");
+        if (!f) {
+            return false;
+        }
+        const size_t n = f.write(reinterpret_cast<const uint8_t*>(data.data()), data.size());
+        f.flush();
+        f.close();
+        return n == data.size();
+    }
+
+    bool renameFile(const char* fromPath, const char* toPath) override {
+        return fromPath && toPath && LittleFS.rename(fromPath, toPath);
+    }
+
+    bool removeFile(const char* path) override {
+        return path && LittleFS.remove(path);
+    }
+};
+
+bool validateRegistryJsonPayload(const std::string& jsonStr) {
+    if (jsonStr.empty()) {
+        return false;
+    }
+    DynamicJsonDocument doc(jsonStr.size() * 2 + 2048);
+    const DeserializationError err = deserializeJson(doc, jsonStr);
+    if (err || doc.overflowed()) {
+        return false;
+    }
+    return !doc["poles"].isNull() && doc["poles"].is<JsonArray>();
+}
 } // namespace
 
 PoleRegistryStore::PoleRegistryStore() {
@@ -15,46 +78,56 @@ PoleRegistryStore::PoleRegistryStore() {
 }
 
 bool PoleRegistryStore::begin() {
-    if (!LittleFS.begin(true)) {
-        Serial.println("[Registry] ERROR: Failed to mount LittleFS; registry persistence unavailable.");
+    // NEVER pass formatOnFail=true — auto-formatting on transient mount errors wipes saved Poles!
+    if (!LittleFS.begin(false)) {
+        Serial.println("[Registry] ERROR: Failed to mount LittleFS (auto-format disabled to protect saved Poles); persistence unavailable.");
         fsMounted_ = false;
         lastPersistOk_ = false;
+        lastLoadStatus_ = AtomicLoadStatus::FAILED_CORRUPT;
         ++persistFailCount_;
         return false;
     }
     fsMounted_ = true;
     const bool loaded = loadFromFlash();
     lastPersistOk_ = loaded;
-    Serial.printf("[Registry] Loaded %u pole records from LittleFS (active=%u, pending=%u, deleted=%u, load_ok=%s).\n",
+    Serial.printf("[Registry] Loaded %u pole records from LittleFS (active=%u, pending=%u, deleted=%u, load_ok=%s, src=%u).\n",
                   static_cast<unsigned>(registry_.count()),
                   static_cast<unsigned>(countByState(PoleRegState::ACTIVE)),
                   static_cast<unsigned>(countByState(PoleRegState::PENDING)),
                   static_cast<unsigned>(countByState(PoleRegState::DELETED)),
-                  loaded ? "YES" : "NO");
+                  loaded ? "YES" : "NO",
+                  static_cast<unsigned>(lastLoadStatus_));
     return loaded;
 }
 
 bool PoleRegistryStore::loadFromFlash() {
-    if (!fsMounted_ || !LittleFS.exists(kRegistryFilePath)) {
-        return true;
-    }
-    File f = LittleFS.open(kRegistryFilePath, "r");
-    if (!f) {
+    if (!fsMounted_) {
+        lastLoadStatus_ = AtomicLoadStatus::FAILED_CORRUPT;
         return false;
     }
-
-    const size_t fileSize = f.size();
-    if (fileSize == 0) {
-        f.close();
+    LittleFsAtomicBackend backend;
+    std::string rawJson;
+    lastLoadStatus_ = loadWithBackupFallback(backend,
+                                             kRegistryFilePath,
+                                             kRegistryBackupPath,
+                                             validateRegistryJsonPayload,
+                                             rawJson);
+    if (lastLoadStatus_ == AtomicLoadStatus::FRESH_EMPTY) {
         return true;
     }
+    if (lastLoadStatus_ == AtomicLoadStatus::FAILED_CORRUPT) {
+        Serial.println("[Registry] ERROR: Both primary (/mscb_poles.json) and backup (/mscb_poles.bak) registry files are corrupt/unreadable; preserving flash files without overwriting.");
+        return false;
+    }
+    if (lastLoadStatus_ == AtomicLoadStatus::BACKUP_RECOVERED) {
+        Serial.println("[Registry] WARNING: Primary /mscb_poles.json corrupt or missing; recovered registry from /mscb_poles.bak.");
+    }
 
-    // Dynamic capacity scaled to persisted JSON size
-    DynamicJsonDocument doc(fileSize * 2 + 2048);
-    const DeserializationError err = deserializeJson(doc, f);
-    f.close();
+    DynamicJsonDocument doc(rawJson.size() * 2 + 2048);
+    const DeserializationError err = deserializeJson(doc, rawJson);
     if (err) {
-        Serial.printf("[Registry] ERROR: Corrupt registry JSON (%s); starting empty.\n", err.c_str());
+        Serial.printf("[Registry] ERROR: Corrupt registry JSON (%s); preserving flash file.\n", err.c_str());
+        lastLoadStatus_ = AtomicLoadStatus::FAILED_CORRUPT;
         return false;
     }
 
@@ -65,14 +138,21 @@ bool PoleRegistryStore::loadFromFlash() {
 
     std::vector<PoleRecord> loaded;
     for (JsonObject obj : arr) {
+        if (obj.isNull()) {
+            continue;
+        }
         PoleRecord rec;
         const char* idHex = obj["id"] | "";
-        if (!mesh::parseNodeId(idHex, rec.poleId)) {
+        if (!mesh::parseNodeId(idHex, rec.poleId) || rec.poleId <= mesh::kGatewayNodeId) {
+            continue;
+        }
+        const uint8_t stVal = obj["st"] | 0xFF;
+        if (stVal > static_cast<uint8_t>(PoleRegState::DELETED)) {
             continue;
         }
         rec.name     = obj["name"] | "";
         rec.location = obj["loc"]  | "";
-        rec.state    = static_cast<PoleRegState>(obj["st"] | 0);
+        rec.state    = static_cast<PoleRegState>(stVal);
 
         const char* parentHex = obj["parent"] | "GATEWAY";
         if (!mesh::parseNodeId(parentHex, rec.parentId)) {
@@ -99,6 +179,20 @@ bool PoleRegistryStore::loadFromFlash() {
         rec.lastKnownVoltageValid = obj["lkv_ok"] | false;
         rec.lastKnownVoltageDeciV = obj["lkv_dv"] | 0;
         rec.lastKnownVoltageEpochSec = obj["lkv_ts"] | 0;
+
+        // Schema v3 optional 3-phase Y/B telemetry — v2 records default safely to UNCALIBRATED
+        // and NEVER copy R Phase readings into Y or B.
+        rec.threePhaseTelemetrySeen  = obj["tp_seen"] | false;
+        rec.phaseY.lastKnownValid    = obj["y_lkv_ok"] | false;
+        rec.phaseY.lastKnownDeciV    = rec.phaseY.lastKnownValid ? static_cast<uint16_t>(obj["y_lkv_dv"] | 0) : 0;
+        rec.phaseY.lastKnownEpochSec = obj["y_lkv_ts"] | 0;
+        rec.phaseY.currentStatus     = static_cast<uint8_t>(mesh::VoltageSensorStatus::UNCALIBRATED);
+
+        rec.phaseB.lastKnownValid    = obj["b_lkv_ok"] | false;
+        rec.phaseB.lastKnownDeciV    = rec.phaseB.lastKnownValid ? static_cast<uint16_t>(obj["b_lkv_dv"] | 0) : 0;
+        rec.phaseB.lastKnownEpochSec = obj["b_lkv_ts"] | 0;
+        rec.phaseB.currentStatus     = static_cast<uint8_t>(mesh::VoltageSensorStatus::UNCALIBRATED);
+
         rec.lastSuccessfulCommEpochSec = obj["last_ok"] | 0;
         rec.schedule.enabled      = obj["sch_en"] | false;
         rec.schedule.onHour       = obj["sch_oh"] | 18;
@@ -123,8 +217,8 @@ bool PoleRegistryStore::saveToFlashLocked() {
         return false;
     }
     const auto& all = registry_.all();
-    DynamicJsonDocument doc(all.size() * 384 + 1024);
-    doc["version"] = 2;
+    DynamicJsonDocument doc(all.size() * 576 + 1536);
+    doc["version"] = 3;
     JsonArray arr = doc.createNestedArray("poles");
     for (const auto& r : all) {
         JsonObject obj = arr.createNestedObject();
@@ -149,6 +243,13 @@ bool PoleRegistryStore::saveToFlashLocked() {
         obj["lkv_ok"] = r.lastKnownVoltageValid;
         obj["lkv_dv"] = r.lastKnownVoltageDeciV;
         obj["lkv_ts"] = r.lastKnownVoltageEpochSec;
+        obj["tp_seen"]  = r.threePhaseTelemetrySeen;
+        obj["y_lkv_ok"] = r.phaseY.lastKnownValid;
+        obj["y_lkv_dv"] = r.phaseY.lastKnownDeciV;
+        obj["y_lkv_ts"] = r.phaseY.lastKnownEpochSec;
+        obj["b_lkv_ok"] = r.phaseB.lastKnownValid;
+        obj["b_lkv_dv"] = r.phaseB.lastKnownDeciV;
+        obj["b_lkv_ts"] = r.phaseB.lastKnownEpochSec;
         obj["last_ok"] = r.lastSuccessfulCommEpochSec;
         obj["sch_en"] = r.schedule.enabled;
         obj["sch_oh"] = r.schedule.onHour;
@@ -166,29 +267,27 @@ bool PoleRegistryStore::saveToFlashLocked() {
         return false;
     }
 
-    File tmp = LittleFS.open(kRegistryTempPath, "w");
-    if (!tmp) {
+    std::string serialized;
+    serialized.reserve(measureJson(doc) + 4);
+    if (serializeJson(doc, serialized) == 0 || serialized.empty()) {
         ++persistFailCount_;
         lastPersistOk_ = false;
+        Serial.println("[Registry] ERROR: JSON serialization produced 0 bytes.");
         return false;
     }
-    const size_t written = serializeJson(doc, tmp);
-    tmp.flush();
-    tmp.close();
-    if (written == 0) {
-        LittleFS.remove(kRegistryTempPath);
+
+    LittleFsAtomicBackend backend;
+    const AtomicSaveStatus saveSt = saveAtomicWithBackup(backend,
+                                                         kRegistryFilePath,
+                                                         kRegistryTempPath,
+                                                         kRegistryBackupPath,
+                                                         serialized,
+                                                         validateRegistryJsonPayload);
+    if (saveSt != AtomicSaveStatus::OK) {
         ++persistFailCount_;
         lastPersistOk_ = false;
-        return false;
-    }
-    if (LittleFS.exists(kRegistryFilePath) && !LittleFS.remove(kRegistryFilePath)) {
-        ++persistFailCount_;
-        lastPersistOk_ = false;
-        return false;
-    }
-    if (!LittleFS.rename(kRegistryTempPath, kRegistryFilePath)) {
-        ++persistFailCount_;
-        lastPersistOk_ = false;
+        Serial.printf("[Registry] ERROR: Crash-safe LittleFS commit failed (status=%u).\n",
+                      static_cast<unsigned>(saveSt));
         return false;
     }
     lastPersistOk_ = true;
@@ -360,13 +459,20 @@ bool PoleRegistryStore::onHeartbeat(const mesh::HeartbeatPayload& hb,
     xSemaphoreTake(mutex_, portMAX_DELAY);
     const PoleRecord* before = registry_.find(hb.poleId);
     const uint64_t prevParent = before ? before->parentId : 0;
+    const bool prevRLkv = before ? before->lastKnownVoltageValid : false;
+    const bool prevYLkv = before ? before->phaseY.lastKnownValid : false;
+    const bool prevBLkv = before ? before->phaseB.lastKnownValid : false;
 
     const bool updated = registry_.updateHeartbeatTelemetry(hb, nowMs, nowEpochSec);
     outEmitRecovery = false;
     if (updated) {
         outEmitRecovery = monitor.onPoleCommunication(registry_, hb.poleId, nowMs, nowEpochSec, outRecoveryAlert);
         const PoleRecord* after = registry_.find(hb.poleId);
-        if ((outEmitRecovery || (after && after->parentId != prevParent)) && !saveToFlashLocked()) {
+        const bool newlyLearnedLkv = after &&
+            ((!prevRLkv && after->lastKnownVoltageValid) ||
+             (!prevYLkv && after->phaseY.lastKnownValid) ||
+             (!prevBLkv && after->phaseB.lastKnownValid));
+        if ((outEmitRecovery || newlyLearnedLkv || (after && after->parentId != prevParent)) && !saveToFlashLocked()) {
             Serial.printf("[Registry] ERROR: Failed to persist heartbeat transition for %s to LittleFS.\n",
                           mesh::formatNodeId(hb.poleId).c_str());
         }
@@ -453,6 +559,13 @@ bool PoleRegistryStore::lastPersistSucceeded() const {
     const bool ok = lastPersistOk_;
     xSemaphoreGive(mutex_);
     return ok;
+}
+
+AtomicLoadStatus PoleRegistryStore::lastLoadStatus() const {
+    xSemaphoreTake(mutex_, portMAX_DELAY);
+    const AtomicLoadStatus st = lastLoadStatus_;
+    xSemaphoreGive(mutex_);
+    return st;
 }
 
 } // namespace mscb

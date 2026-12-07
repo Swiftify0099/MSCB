@@ -17,6 +17,7 @@
 #include "command_manager.h"
 #include "config_store.h"
 #include "gateway_ota.h"
+#include "gateway_reliability.h"
 #include "lora_radio.h"
 #include "lora_radio_config.h"
 #include "mesh_protocol.h"
@@ -222,12 +223,15 @@ private:
     uint32_t lastUnmatchedAckLogMs_ = 0;
     uint32_t lastBeaconFailLogMs_ = 0;
     uint32_t lastRxDecodeFailLogMs_ = 0;
+    PendingRouteAssignQueue pendingRouteAssigns_;
     std::vector<GatewayPoleCmdDiag> poleCmdDiags_;
 
     GatewayPoleCmdDiag& findOrAddPoleDiagLocked(uint64_t poleId);
     void syncSecurityKey();
     void sendGatewayBeacon();
     void dispatchNextQueuedCommand();
+    void dispatchPendingRouteAssigns();
+    bool buildRouteAssignPacket(uint64_t poleId, mesh::MeshPacket& outPkt);
     void drivePoleOtaCampaign();
     bool sendOtaVerifyAck(uint64_t poleId, uint32_t sessionId);
     void handleIncomingPacket(const mesh::MeshPacket& pkt, int rxRssi, float rxSnr);

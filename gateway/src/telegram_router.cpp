@@ -312,8 +312,8 @@ RouterOutput TelegramRouter::buildLoraReply(const RouterInputContext& ctx) const
                   "Frequency: 433 MHz (433E6)\n"
                   "SF: SF7 | BW: 125 kHz | CR: 4/5\n"
                   "TX Power: 20 dBm | Sync Word: 0x12\n"
-                  "Supplied Pins (ESP32-S3):\n"
-                  "NSS=5 RST=14 DIO0=2 SCK=18 MISO=19 MOSI=23 (3.3V)",
+                  "Active Pins (ESP32-S3):\n"
+                  "NSS=10 RST=14 DIO0=2 SCK=12 MISO=13 MOSI=11 (3.3V)",
                   ctx.loraSummary.c_str(),
                   ctx.meshSecurityReady ? "AES-128-GCM Active" : "Key Unprovisioned");
     out.replyText = buf;
@@ -475,27 +475,39 @@ RouterOutput TelegramRouter::buildActiveDetail(uint64_t poleId,
         ? "Online"
         : ((rec->onlineState == PoleOnlineState::CONFIRMED_OFFLINE) ? "OFFLINE" : "Unknown (Awaiting Heartbeat)");
 
-    char curVoltStr[64];
-    if (rec->onlineState == PoleOnlineState::CONFIRMED_OFFLINE) {
-        std::snprintf(curVoltStr, sizeof(curVoltStr), "Unavailable (Pole Offline)");
-    } else if (rec->currentVoltageValid) {
-        std::snprintf(curVoltStr, sizeof(curVoltStr), "%.1f V (Live)",
-                      static_cast<double>(rec->currentVoltageDeciV) / 10.0);
-    } else if (rec->currentVoltageStatus == static_cast<uint8_t>(mesh::VoltageSensorStatus::DISCONNECTED)) {
-        std::snprintf(curVoltStr, sizeof(curVoltStr), "Unavailable (Sensor Disconnected)");
-    } else if (rec->currentVoltageStatus == static_cast<uint8_t>(mesh::VoltageSensorStatus::INVALID_PIN)) {
-        std::snprintf(curVoltStr, sizeof(curVoltStr), "Unavailable (Invalid ADC Pin)");
-    } else {
-        std::snprintf(curVoltStr, sizeof(curVoltStr), "Unavailable (Uncalibrated / No Sample)");
-    }
+    const bool isOffline = (rec->onlineState == PoleOnlineState::CONFIRMED_OFFLINE);
+    auto formatPhaseLine = [&](const char* phaseLabel,
+                               const PhaseVoltageTelemetry& ph,
+                               char* outBuf,
+                               size_t outCap) {
+        char liveStr[64];
+        if (isOffline) {
+            std::snprintf(liveStr, sizeof(liveStr), "Unavailable (Pole Offline)");
+        } else if (ph.currentValid) {
+            std::snprintf(liveStr, sizeof(liveStr), "%.1f V (Live)",
+                          static_cast<double>(ph.currentDeciV) / 10.0);
+        } else if (ph.currentStatus == static_cast<uint8_t>(mesh::VoltageSensorStatus::DISCONNECTED)) {
+            std::snprintf(liveStr, sizeof(liveStr), "Unavailable (Sensor Disconnected)");
+        } else if (ph.currentStatus == static_cast<uint8_t>(mesh::VoltageSensorStatus::INVALID_PIN)) {
+            std::snprintf(liveStr, sizeof(liveStr), "Unavailable (Invalid ADC Pin)");
+        } else {
+            std::snprintf(liveStr, sizeof(liveStr), "Unavailable (Uncalibrated / No Sample)");
+        }
 
-    char lastKnownVoltStr[64];
-    if (rec->lastKnownVoltageValid) {
-        std::snprintf(lastKnownVoltStr, sizeof(lastKnownVoltStr), "%.1f V (Last Known)",
-                      static_cast<double>(rec->lastKnownVoltageDeciV) / 10.0);
-    } else {
-        std::snprintf(lastKnownVoltStr, sizeof(lastKnownVoltStr), "None recorded");
-    }
+        char lkvStr[48];
+        if (ph.lastKnownValid) {
+            std::snprintf(lkvStr, sizeof(lkvStr), "%.1f V (Last Known)",
+                          static_cast<double>(ph.lastKnownDeciV) / 10.0);
+        } else {
+            std::snprintf(lkvStr, sizeof(lkvStr), "None recorded");
+        }
+        std::snprintf(outBuf, outCap, "%s: %s | Last: %s", phaseLabel, liveStr, lkvStr);
+    };
+
+    char phaseRLine[144], phaseYLine[144], phaseBLine[144];
+    formatPhaseLine("Phase R (GPIO34)", rec->phaseRTelemetry(), phaseRLine, sizeof(phaseRLine));
+    formatPhaseLine("Phase Y (GPIO35)", rec->phaseY, phaseYLine, sizeof(phaseYLine));
+    formatPhaseLine("Phase B (GPIO32)", rec->phaseB, phaseBLine, sizeof(phaseBLine));
 
     char lastHbStr[48];
     if (rec->lastHeartbeatMs == 0) {
@@ -515,7 +527,7 @@ RouterOutput TelegramRouter::buildActiveDetail(uint64_t poleId,
                   static_cast<unsigned>(rec->schedule.offHour),
                   static_cast<unsigned>(rec->schedule.offMinute));
 
-    char buf[1200];
+    char buf[2048];
     std::snprintf(buf, sizeof(buf),
                   "Pole Monitoring & Control: %s\n"
                   "Pole ID: %s\n"
@@ -524,8 +536,10 @@ RouterOutput TelegramRouter::buildActiveDetail(uint64_t poleId,
                   "Connection: %s (%u hop%s)\n"
                   "Parent Pole: %s\n"
                   "Relay Output: %s (Last SEQ: %lu)\n"
-                  "Measured AC Voltage: %s\n"
-                  "Last Known Voltage: %s\n"
+                  "Three-Phase Voltage (ZMPT101B):\n"
+                  "  %s\n"
+                  "  %s\n"
+                  "  %s\n"
                   "RSSI: %d dBm | SNR: %.2f dB | Link Quality: %u/100\n"
                   "Last Heartbeat: %s | Last Comm Epoch: %lu\n"
                   "Schedule: %s | Pole Time: %s\n"
@@ -540,8 +554,9 @@ RouterOutput TelegramRouter::buildActiveDetail(uint64_t poleId,
                   describePoleLabel(ctx, rec->parentId).c_str(),
                   relayStateTag(rec->confirmedRelayState),
                   static_cast<unsigned long>(rec->lastCmdSeq),
-                  curVoltStr,
-                  lastKnownVoltStr,
+                  phaseRLine,
+                  phaseYLine,
+                  phaseBLine,
                   static_cast<int>(rec->rssi),
                   static_cast<double>(rec->snrX4) / 4.0,
                   static_cast<unsigned>(rec->linkScore),
@@ -714,6 +729,23 @@ RouterOutput TelegramRouter::buildDeleteConfirm(uint64_t poleId, const RouterInp
     if (!rec || rec->state != PoleRegState::ACTIVE) {
         out.replyText = "Pole is not Active.";
         out.inlineKeyboardJson = buildMainMenuKeyboardJson(ctx);
+        return out;
+    }
+    const auto descendants = collectDescendants(ctx, poleId);
+    if (!descendants.empty()) {
+        out.replyText = "Cannot delete Pole '" + rec->name + "' (" + mesh::formatNodeId(poleId) +
+                        "): " + std::to_string(descendants.size()) +
+                        " active downstream child/descendant Pole(s) depend on it.\n"
+                        "Re-parent or delete downstream Poles first.";
+        const std::vector<telegram::MenuButtonItem> items = {
+            {"< Back to Pole", "av:" + mesh::formatNodeId(poleId)}
+        };
+        telegram::PaginationOptions opts;
+        opts.pageCallbackPrefix = "pg:dc1:";
+        opts.pageSize = 2;
+        opts.columnsPerRow = 1;
+        const auto pg = telegram::TelegramPaginator::buildPage(items, 0, opts);
+        out.inlineKeyboardJson = pg.ok ? pg.toInlineKeyboardJson() : "[]";
         return out;
     }
     out.replyText = "Confirm deleting Pole '" + rec->name + "' (" + mesh::formatNodeId(poleId) +
@@ -1634,10 +1666,26 @@ RouterOutput TelegramRouter::handleIncoming(const std::string& chatId,
         }
         if (text.rfind("adc:", 0) == 0 && mesh::parseNodeId(text.substr(4), poleId)) {
             resetInputState();
+            const PoleRecord* rec = findPole(ctx, poleId);
+            if (!rec || rec->state != PoleRegState::ACTIVE) {
+                out.shouldReply = true;
+                out.replyText = "Delete aborted: Pole is no longer Active.";
+                out.inlineKeyboardJson = buildMainMenuKeyboardJson(ctx);
+                return out;
+            }
+            const auto descendants = collectDescendants(ctx, poleId);
+            if (!descendants.empty()) {
+                out.shouldReply = true;
+                out.replyText = "Delete blocked: " + std::to_string(descendants.size()) +
+                                " active downstream child/descendant Pole(s) still depend on " +
+                                mesh::formatNodeId(poleId) + ".";
+                out.inlineKeyboardJson = buildMainMenuKeyboardJson(ctx);
+                return out;
+            }
             out.shouldReply = true;
             out.action = RouterActionType::DELETE_POLE;
             out.targetPoleId = poleId;
-            out.replyText = "Deleting Pole " + mesh::formatNodeId(poleId) + "...";
+            out.replyText = "Queueing deletion for Pole " + mesh::formatNodeId(poleId) + "...";
             return out;
         }
         if (text.rfind("dv:", 0) == 0 && mesh::parseNodeId(text.substr(3), poleId)) {

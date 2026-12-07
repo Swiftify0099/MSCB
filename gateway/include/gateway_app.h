@@ -85,6 +85,7 @@ private:
     TelegramService telegramService_;
 
     uint32_t lastHeartbeatMs_ = 0;
+    uint32_t lastLoraRetryMs_ = 0;
     uint32_t maxLoopDurationUs_ = 0;
     bool     configStoreOk_ = false;
     bool     poleRegistryOk_ = false;

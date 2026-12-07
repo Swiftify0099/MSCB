@@ -82,9 +82,13 @@ def main() -> int:
             if src.name == "main.cpp":
                 dst = ARDUINO_GW_DIR / "MSCB_Gateway.ino"
                 tag = "gateway/src/main.cpp <-> Gateway/MSCB_Gateway/MSCB_Gateway.ino"
-            elif src.name == "secrets.h.example":
-                dst = ARDUINO_GW_DIR / "secrets.h.example"
-                tag = "gateway/include/secrets.h.example <-> Gateway/MSCB_Gateway/secrets.h.example"
+            elif src.name in ("secrets.h.example", "secrets.h"):
+                if src.name == "secrets.h" and not (ARDUINO_GW_DIR / "secrets.h").is_file() and (ARDUINO_GW_DIR / "src" / "secrets.h").is_file():
+                    dst = ARDUINO_GW_DIR / "src" / "secrets.h"
+                    tag = "gateway/include/secrets.h <-> Gateway/MSCB_Gateway/src/secrets.h"
+                else:
+                    dst = ARDUINO_GW_DIR / src.name
+                    tag = f"gateway/include/{src.name} <-> Gateway/MSCB_Gateway/{src.name}"
             else:
                 dst = ARDUINO_GW_DIR / "src" / src.name
                 tag = f"gateway/{sub}/{src.name} <-> Gateway/MSCB_Gateway/src/{src.name}"
@@ -97,9 +101,13 @@ def main() -> int:
             if src.name == "main.cpp":
                 dst = ARDUINO_POLE_DIR / "MSCB_Pole.ino"
                 tag = "pole/src/main.cpp <-> Pole/MSCB_Pole/MSCB_Pole.ino"
-            elif src.name == "pole_secrets.h.example":
-                dst = ARDUINO_POLE_DIR / "pole_secrets.h.example"
-                tag = "pole/include/pole_secrets.h.example <-> Pole/MSCB_Pole/pole_secrets.h.example"
+            elif src.name in ("pole_secrets.h.example", "pole_secrets.h"):
+                if src.name == "pole_secrets.h" and not (ARDUINO_POLE_DIR / "pole_secrets.h").is_file() and (ARDUINO_POLE_DIR / "src" / "pole_secrets.h").is_file():
+                    dst = ARDUINO_POLE_DIR / "src" / "pole_secrets.h"
+                    tag = "pole/include/pole_secrets.h <-> Pole/MSCB_Pole/src/pole_secrets.h"
+                else:
+                    dst = ARDUINO_POLE_DIR / src.name
+                    tag = f"pole/include/{src.name} <-> Pole/MSCB_Pole/{src.name}"
             else:
                 dst = ARDUINO_POLE_DIR / "src" / src.name
                 tag = f"pole/{sub}/{src.name} <-> Pole/MSCB_Pole/src/{src.name}"
@@ -130,6 +138,10 @@ def main() -> int:
                 and not ln.startswith("+++") and not ln.startswith("---")
             )
             known_found.append((tag, diff_lines, KNOWN_INTENTIONAL[tag]))
+        elif src.name in ("secrets.h", "pole_secrets.h"):
+            unexpected_diffs.append(
+                f"UNEXPECTED DIFF: {tag}\n  (content redacted: keep secret header copies identical)"
+            )
         else:
             diff = "\n".join(difflib.unified_diff(
                 a, b,

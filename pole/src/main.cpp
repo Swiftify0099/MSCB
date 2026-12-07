@@ -11,7 +11,7 @@
 #include "pole_mesh_node.h"
 #include "pole_pins.h"
 
-#if defined(__has_include)
+#if !defined(MSCB_NATIVE_TEST) && defined(__has_include)
 #if __has_include("pole_secrets.h")
 #include "pole_secrets.h"
 #endif
@@ -42,14 +42,16 @@ constexpr char kKeyOtaRollbackSess[] = "ota_rbsess";
 constexpr char kKeyRelayPolarity[]  = "rel_pol";
 
 struct PoleBootContext {
-    bool     nvsOpened            = false;
-    bool     configValid          = false;
-    bool     meshKeyPresentInNvs  = false;
-    bool     relayPinValid        = false;
-    bool     zmptPinValid         = false;
-    uint32_t pendingOtaSess       = 0;
-    uint32_t pendingOtaTargetPart = 0;
-    uint32_t rolledBackOtaSess    = 0;
+    bool        nvsOpened            = false;
+    bool        configValid          = false;
+    bool        meshKeyPresentInNvs  = false;
+    bool        relayPinValid        = false;
+    bool        relayNvsConflict     = false;
+    bool        zmptPinValid         = false;
+    const char* relayPolarityDiag    = "";
+    uint32_t    pendingOtaSess       = 0;
+    uint32_t    pendingOtaTargetPart = 0;
+    uint32_t    rolledBackOtaSess    = 0;
 };
 
 mscb::pole::PoleMeshNode* gNode = nullptr;
@@ -60,8 +62,8 @@ int8_t gLastSavedDesiredRelay = -1;
 mscb::PoleSchedule gLastSavedSched{};
 uint32_t gBootEpoch = 1;
 bool gRadioReady = false;
+uint32_t gLastLoraRetryMs = 0;
 uint32_t gLastStatusMs = 0;
-uint32_t gLastVoltageSampleMs = 0;
 uint32_t gLastGwBeaconLogMs = 0;
 uint32_t gLastDiscDeferLogMs = 0;
 uint32_t gLastSecRejectLogMs = 0;
@@ -454,16 +456,32 @@ void loadSavedConfig(mscb::pole::PoleMeshNode& node, PoleBootContext& outCtx) {
     const uint8_t st     = prefs.getUChar(kKeyRegState, 0);
     const uint32_t seq   = prefs.getUInt(kKeyLastSeq, 0);
     const uint32_t hiSeq = prefs.getUInt(kKeyHighSeq, seq);
-    const int8_t desR    = prefs.getChar(kKeyDesiredRelay, -1);
-    const uint8_t savedPolRaw = prefs.getUChar(kKeyRelayPolarity, POLE_RELAY_POLARITY);
-    const auto effectivePol =
-        (savedPolRaw == MSCB_RELAY_POLARITY_ACTIVE_HIGH)
-            ? mscb::pole::RelayPolarity::ACTIVE_HIGH
-            : ((savedPolRaw == MSCB_RELAY_POLARITY_ACTIVE_LOW)
-                   ? mscb::pole::RelayPolarity::ACTIVE_LOW
-                   : mscb::pole::RelayPolarity::UNCONFIRMED);
+    const int8_t desR       = prefs.getChar(kKeyDesiredRelay, -1);
+    const uint8_t savedPolRaw = prefs.getUChar(kKeyRelayPolarity, 0xFF);
+    const auto polRes = mscb::pole::resolveOwnerLockedRelayPolarity((savedPolRaw != 0xFF), savedPolRaw);
+    outCtx.relayNvsConflict  = polRes.conflictDetected;
+    outCtx.relayPolarityDiag = polRes.diagnosticMessage;
+    if (polRes.conflictDetected) {
+        Serial.printf("Pole %s | [PoleRelay] CONFLICT DETECTED: %s (savedNvsRaw=%u).\n",
+                      selfIdStr(),
+                      polRes.diagnosticMessage,
+                      static_cast<unsigned>(savedPolRaw));
+    }
+    if (polRes.nvsWriteRequired) {
+        const uint8_t targetPol = static_cast<uint8_t>(polRes.effectivePolarity);
+        const size_t pw = prefs.putUChar(kKeyRelayPolarity, targetPol);
+        const uint8_t rb = prefs.getUChar(kKeyRelayPolarity, 0xFF);
+        if (pw != sizeof(uint8_t) || rb != targetPol) {
+            Serial.printf("Pole %s | [PoleRelay] ERROR: Failed to repair/verify NVS rel_pol=ACTIVE_HIGH.\n",
+                          selfIdStr());
+        } else {
+            Serial.printf("Pole %s | [PoleRelay] Persisted and verified NVS rel_pol=%s.\n",
+                          selfIdStr(),
+                          mscb::pole::RelayDriver::polarityToString(polRes.effectivePolarity));
+        }
+    }
 
-    node.relay().setConfig(POLE_RELAY_PIN, effectivePol);
+    node.relay().setConfig(POLE_RELAY_PIN, polRes.effectivePolarity);
     gRelayReadyAtBoot = node.relay().begin();
 
     mscb::PoleSchedule sched;
@@ -697,8 +715,16 @@ void pollSerialProvisioning() {
                 uint8_t polCode = MSCB_RELAY_POLARITY_UNCONFIRMED;
                 auto polEnum = mscb::pole::RelayPolarity::UNCONFIRMED;
                 if (polStr == "ACTIVE_LOW") {
+#if POLE_RELAY_OWNER_LOCKED_ACTIVE_HIGH
+                    Serial.printf("[PoleRelay] id=%s REJECTED: GPIO %d is owner-locked ACTIVE_HIGH (HIGH=ON, LOW=OFF). ACTIVE_LOW forbidden.\n",
+                                  selfIdStr(),
+                                  POLE_RELAY_PIN);
+                    gSerialBuf.clear();
+                    continue;
+#else
                     polCode = MSCB_RELAY_POLARITY_ACTIVE_LOW;
                     polEnum = mscb::pole::RelayPolarity::ACTIVE_LOW;
+#endif
                 } else if (polStr == "ACTIVE_HIGH") {
                     polCode = MSCB_RELAY_POLARITY_ACTIVE_HIGH;
                     polEnum = mscb::pole::RelayPolarity::ACTIVE_HIGH;
@@ -731,7 +757,9 @@ void pollSerialProvisioning() {
                     Serial.printf("[PoleRelay] id=%s ERROR: Failed to persist relay polarity to NVS.\n", selfIdStr());
                 }
             } else if ((gSerialBuf == "SHOW_CONFIG" || gSerialBuf == "SHOW_RELAY_DIAG") && gNode) {
-                const auto& vm = gNode->voltageSensor().latest();
+                const auto& rMeas = gNode->voltageSensors().phaseR().latest();
+                const auto& yMeas = gNode->voltageSensors().phaseY().latest();
+                const auto& bMeas = gNode->voltageSensors().phaseB().latest();
                 const uint8_t rb = gNode->relay().readbackLevel();
                 const char* rbStr = (rb == 0xFF) ? "N/A" : (rb ? "HIGH" : "LOW");
                 const char* initStr = gNode->relay().isInitialized()
@@ -758,7 +786,11 @@ void pollSerialProvisioning() {
                     "[PoleStats] id=%s last_exec_seq=%lu last_cmd_id=%lu tx_q=%u/%u pending_ack_q=%u/%u "
                     "cmd_rx=%lu auth_fail=%lu exec_ok=%lu exec_fail=%lu ack_seal_fail=%lu "
                     "ack_q_full=%lu ack_q_ok=%lu ack_tx_done=%lu ack_tx_fail=%lu ack_retry=%lu ack_fwd_q_full=%lu no_parent=%lu "
-                    "sec_reject=%lu last_sec_reason=%s stale_seq=%lu zmpt_pin=%d zmpt_cal=%s volt_st=%u time_valid=%s\n",
+                    "sec_reject=%lu last_sec_reason=%s stale_seq=%lu zmpt_pins=%d/%d/%d "
+                    "zmpt_cal=R:%s/Y:%s/B:%s volt_st=R:%u/Y:%u/B:%u nvs_pol_conflict=%s time_valid=%s\n"
+                    "[Pole3Phase] id=%s R(gpio%d):st=%u(%s) dV=%u mean=%.1f min=%u max=%u n=%u win=%lums | "
+                    "Y(gpio%d):st=%u(%s) dV=%u mean=%.1f min=%u max=%u n=%u win=%lums | "
+                    "B(gpio%d):st=%u(%s) dV=%u mean=%.1f min=%u max=%u n=%u win=%lums | wins_ok=%lu wins_rej=%lu def=%lu\n",
                     mscb::mesh::formatNodeId(gNode->selfId()).c_str(),
                     static_cast<int>(mscb::pole::kConfigurablePoleLoraPins.dio0),
                     gNode->relay().pin(),
@@ -795,10 +827,48 @@ void pollSerialProvisioning() {
                     static_cast<unsigned long>(gNode->securityRejectCount()),
                     gNode->lastSecurityRejectReason(),
                     static_cast<unsigned long>(gNode->staleSeqRejectCount()),
-                    gNode->voltageSensor().adcPin(),
-                    gNode->voltageSensor().isCalibrationVerified() ? "YES" : "NO",
-                    static_cast<unsigned>(vm.status),
-                    gNode->isTimeValid() ? "YES" : "NO");
+                    gNode->voltageSensors().phaseR().adcPin(),
+                    gNode->voltageSensors().phaseY().adcPin(),
+                    gNode->voltageSensors().phaseB().adcPin(),
+                    gNode->voltageSensors().phaseR().isCalibrationVerified() ? "YES" : "NO",
+                    gNode->voltageSensors().phaseY().isCalibrationVerified() ? "YES" : "NO",
+                    gNode->voltageSensors().phaseB().isCalibrationVerified() ? "YES" : "NO",
+                    static_cast<unsigned>(rMeas.status),
+                    static_cast<unsigned>(yMeas.status),
+                    static_cast<unsigned>(bMeas.status),
+                    gBootCtx.relayNvsConflict ? "YES" : "NO",
+                    gNode->isTimeValid() ? "YES" : "NO",
+                    mscb::mesh::formatNodeId(gNode->selfId()).c_str(),
+                    gNode->voltageSensors().phaseR().adcPin(),
+                    static_cast<unsigned>(rMeas.status),
+                    mscb::pole::ZmptVoltageSensor::faultDetailToString(rMeas.faultDetail),
+                    static_cast<unsigned>(rMeas.voltageDeciV),
+                    static_cast<double>(rMeas.meanAdcRaw),
+                    static_cast<unsigned>(rMeas.minAdcRaw),
+                    static_cast<unsigned>(rMeas.maxAdcRaw),
+                    static_cast<unsigned>(rMeas.sampleCount),
+                    static_cast<unsigned long>(rMeas.windowDurationMs),
+                    gNode->voltageSensors().phaseY().adcPin(),
+                    static_cast<unsigned>(yMeas.status),
+                    mscb::pole::ZmptVoltageSensor::faultDetailToString(yMeas.faultDetail),
+                    static_cast<unsigned>(yMeas.voltageDeciV),
+                    static_cast<double>(yMeas.meanAdcRaw),
+                    static_cast<unsigned>(yMeas.minAdcRaw),
+                    static_cast<unsigned>(yMeas.maxAdcRaw),
+                    static_cast<unsigned>(yMeas.sampleCount),
+                    static_cast<unsigned long>(yMeas.windowDurationMs),
+                    gNode->voltageSensors().phaseB().adcPin(),
+                    static_cast<unsigned>(bMeas.status),
+                    mscb::pole::ZmptVoltageSensor::faultDetailToString(bMeas.faultDetail),
+                    static_cast<unsigned>(bMeas.voltageDeciV),
+                    static_cast<double>(bMeas.meanAdcRaw),
+                    static_cast<unsigned>(bMeas.minAdcRaw),
+                    static_cast<unsigned>(bMeas.maxAdcRaw),
+                    static_cast<unsigned>(bMeas.sampleCount),
+                    static_cast<unsigned long>(bMeas.windowDurationMs),
+                    static_cast<unsigned long>(gNode->voltageSensors().stats().completedWindows),
+                    static_cast<unsigned long>(gNode->voltageSensors().stats().rejectedWindows),
+                    static_cast<unsigned long>(gNode->voltageSensors().stats().deferredPolls));
 
                 Serial.println(mscb::pole::formatPoleLoraDiagLine(*gNode, buildPoleLoraDiagContext(millis())).c_str());
 
@@ -971,17 +1041,23 @@ void setup() {
 
     const uint64_t poleId = mscb::mesh::normalizePoleIdFromMac(ESP.getEfuseMac());
     gSelfPoleIdHex = mscb::mesh::formatNodeId(poleId);
-    gNode = new mscb::pole::PoleMeshNode(poleId);
+    mscb::pole::PoleMeshConfig poleCfg;
+    const uint64_t idMix = poleId ^ (poleId >> 8) ^ (poleId >> 16);
+    poleCfg.txStaggerMs = static_cast<uint32_t>(80ULL + ((idMix % 13ULL) * 110ULL));
+    gNode = new mscb::pole::PoleMeshNode(poleId, poleCfg);
     gNode->setNonceStore(&gPoleNonceStore);
     gNode->setOtaSessionStore(&gOtaSessionStore);
 
     Serial.printf("Pole %s | ====================================================\n", selfIdStr());
     Serial.printf("Pole %s | MSCB Smart Street Light Pole (%s)\n", selfIdStr(), MSCB_FW_VERSION);
 
-    const bool zmptOk = gNode->voltageSensor().begin();
+    const bool zmptPinsValid =
+        mscb::pole::validatePoleZmptPins(mscb::pole::kConfigurablePoleZmptPins) &&
+        mscb::pole::matchesOwnerLockedPoleZmptPins(mscb::pole::kConfigurablePoleZmptPins);
+    const bool zmptOk = gNode->voltageSensors().beginAll() && zmptPinsValid;
     loadSavedConfig(*gNode, gBootCtx);
     const bool relayOk = gRelayReadyAtBoot;
-    gBootCtx.relayPinValid = gNode->relay().isPinValid();
+    gBootCtx.relayPinValid = gNode->relay().isPinValid() && gRelayReadyAtBoot;
     gBootCtx.zmptPinValid  = zmptOk;
 
     const esp_partition_t* nextOtaPart = esp_ota_get_next_update_partition(nullptr);
@@ -1027,14 +1103,25 @@ void setup() {
                   gNode->hasParent() ? mscb::mesh::formatNodeId(gNode->primaryParentId()).c_str() : "NONE",
                   gNode->backupParentId() ? mscb::mesh::formatNodeId(gNode->backupParentId()).c_str() : "NONE",
                   static_cast<unsigned>(gNode->hopCount()));
-    Serial.printf("Pole %s | Relay GPIO: %d (Polarity=%s, Init=%s) | ZMPT101B ADC GPIO: %d (PinOK=%s, Cal=%s)\n",
+    Serial.printf("Pole %s | Relay GPIO: %d (Polarity=%s, Init=%s, Readback=%s, NVSConflict=%s)\n",
                   selfIdStr(),
                   gNode->relay().pin(),
                   mscb::pole::RelayDriver::polarityToString(gNode->relay().polarity()),
-                  relayOk ? "READY" : "UNCONFIRMED/BLOCKED",
-                  gNode->voltageSensor().adcPin(),
+                  relayOk ? "READY" : "FAILED",
+                  (gNode->relay().readbackLevel() == 0xFF)
+                      ? "N/A"
+                      : (gNode->relay().readbackLevel() ? "HIGH" : "LOW"),
+                  gBootCtx.relayNvsConflict ? "YES" : "NO");
+    Serial.printf("Pole %s | ZMPT101B 3-Phase ADC1 PinsOK=%s | R=GPIO%d(Cal=%s) Y=GPIO%d(Cal=%s) B=GPIO%d(Cal=%s) | %s\n",
+                  selfIdStr(),
                   zmptOk ? "YES" : "INVALID",
-                  gNode->voltageSensor().isCalibrationVerified() ? "YES" : "UNCALIBRATED");
+                  gNode->voltageSensors().phaseR().adcPin(),
+                  gNode->voltageSensors().phaseR().isCalibrationVerified() ? "YES" : "UNCALIBRATED",
+                  gNode->voltageSensors().phaseY().adcPin(),
+                  gNode->voltageSensors().phaseY().isCalibrationVerified() ? "YES" : "UNCALIBRATED",
+                  gNode->voltageSensors().phaseB().adcPin(),
+                  gNode->voltageSensors().phaseB().isCalibrationVerified() ? "YES" : "UNCALIBRATED",
+                  mscb::pole::ZmptVoltageSensor::adcCalibrationApproach());
     if (!gNode->relay().isPolarityConfirmed()) {
         Serial.printf("Pole %s | [PoleRelay] Relay polarity UNCONFIRMED — GPIO 26 kept disabled. After inspecting hardware, set via Serial: SET_RELAY_POLARITY ACTIVE_LOW | ACTIVE_HIGH\n",
                       selfIdStr());
@@ -1066,22 +1153,44 @@ void loop() {
         return;
     }
 
-    if (!gNode || !gRadioReady) {
+    if (!gNode) {
         delay(50);
         return;
     }
 
     const uint32_t now = millis();
-
-    int packetSize = LoRa.parsePacket();
-    while (packetSize > 0) {
-        uint8_t buf[255];
-        size_t len = 0;
-        while (LoRa.available() && len < sizeof(buf)) {
-            buf[len++] = static_cast<uint8_t>(LoRa.read());
+    if (!gRadioReady) {
+        if (gLastLoraRetryMs == 0 || (now - gLastLoraRetryMs >= 5000UL)) {
+            gLastLoraRetryMs = now;
+            Serial.printf("Pole %s | [PoleLoRa] Retrying RA-02 initialization...\n", selfIdStr());
+            gRadioReady = initPoleLora();
         }
-        while (LoRa.available()) {
-            (void)LoRa.read();
+        delay(20);
+        return;
+    }
+
+    constexpr size_t kMaxRxFramesPerLoop = 8;
+    size_t rxFrames = 0;
+    int packetSize = LoRa.parsePacket();
+    while (packetSize > 0 && rxFrames < kMaxRxFramesPerLoop) {
+        ++rxFrames;
+        uint8_t buf[255];
+        const int boundedSize = (packetSize > static_cast<int>(sizeof(buf)))
+            ? static_cast<int>(sizeof(buf))
+            : packetSize;
+        size_t len = 0;
+        // Check LoRa.available() > 0 and bound by packetSize so SPI glitches never hang on negative counts.
+        while (static_cast<int>(len) < boundedSize && LoRa.available() > 0) {
+            const int b = LoRa.read();
+            if (b < 0) {
+                break;
+            }
+            buf[len++] = static_cast<uint8_t>(b);
+        }
+        for (int drain = 0; drain < 255 && LoRa.available() > 0; ++drain) {
+            if (LoRa.read() < 0) {
+                break;
+            }
         }
         const int16_t rssi = static_cast<int16_t>(LoRa.packetRssi());
         const float snr    = LoRa.packetSnr();
@@ -1111,14 +1220,12 @@ void loop() {
                           static_cast<unsigned long>(gNode->gatewayBeaconRejectNextHopCount()),
                           static_cast<unsigned long>(gNode->gatewayBeaconPayloadDecodeFailCount()));
         }
-        packetSize = LoRa.parsePacket();
+        packetSize = (rxFrames < kMaxRxFramesPerLoop) ? LoRa.parsePacket() : 0;
     }
 
-    // Sample ZMPT101B AC voltage periodically (every 5s) after draining pending LoRa RX frames
-    if (gLastVoltageSampleMs == 0 || (now - gLastVoltageSampleMs >= 5000)) {
-        gLastVoltageSampleMs = now;
-        gNode->voltageSensor().sampleHardware(now);
-    }
+    // Non-blocking interleaved 3-phase ZMPT101B ADC1 sampler (~500 us per step)
+    // ALWAYS runs only after draining all pending LoRa RX frames and yields when TX is queued.
+    gNode->voltageSensors().poll(now, micros(), gNode->hasPendingTx());
 
     gNode->tick(now);
     persistRuntimeState(*gNode);
@@ -1190,9 +1297,11 @@ void loop() {
 
     if (now - gLastStatusMs >= 15000) {
         gLastStatusMs = now;
-        const auto& vm = gNode->voltageSensor().latest();
+        const auto& rVm = gNode->voltageSensors().phaseR().latest();
+        const auto& yVm = gNode->voltageSensors().phaseY().latest();
+        const auto& bVm = gNode->voltageSensors().phaseB().latest();
         Serial.printf("[Pole] id=%s parent=%s backup=%s hops=%u raw_rx=%lu dec_ok=%lu dec_fail=%lu gw_rx=%lu disc_q=%lu route_rx=%lu "
-                      "relay=%u volt_st=%u volt=%.1fV hb=%lu time=%s\n",
+                      "relay=%u volt_st=R:%u/Y:%u/B:%u R=%.1fV Y=%.1fV B=%.1fV hb=%lu time=%s\n",
                       mscb::mesh::formatNodeId(gNode->selfId()).c_str(),
                       gNode->hasParent() ? mscb::mesh::formatNodeId(gNode->primaryParentId()).c_str() : "NONE",
                       gNode->backupParentId() ? mscb::mesh::formatNodeId(gNode->backupParentId()).c_str() : "NONE",
@@ -1204,8 +1313,12 @@ void loop() {
                       static_cast<unsigned long>(gNode->discoveryQueuedCount()),
                       static_cast<unsigned long>(gNode->routeAssignRxCount()),
                       static_cast<unsigned>(gNode->relay().currentState()),
-                      static_cast<unsigned>(vm.status),
-                      vm.valid ? (static_cast<double>(vm.voltageDeciV) / 10.0) : 0.0,
+                      static_cast<unsigned>(rVm.status),
+                      static_cast<unsigned>(yVm.status),
+                      static_cast<unsigned>(bVm.status),
+                      rVm.valid ? (static_cast<double>(rVm.voltageDeciV) / 10.0) : 0.0,
+                      yVm.valid ? (static_cast<double>(yVm.voltageDeciV) / 10.0) : 0.0,
+                      bVm.valid ? (static_cast<double>(bVm.voltageDeciV) / 10.0) : 0.0,
                       static_cast<unsigned long>(gNode->heartbeatSentCount()),
                       gNode->isTimeValid() ? "SYNCED" : "UNSYNCED");
     }

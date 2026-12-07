@@ -102,7 +102,7 @@ bool popFirstMsgType(pole::PoleMeshNode& node, mesh::MeshMsgType type, mesh::Mes
 void test_authenticated_on_off_and_fingerprint_match() {
     TEST_ASSERT_EQUAL_INT8(2, POLE_LORA_DIO0);
     TEST_ASSERT_EQUAL_INT8(26, POLE_RELAY_PIN);
-    TEST_ASSERT_EQUAL_UINT8(MSCB_RELAY_POLARITY_UNCONFIRMED, POLE_RELAY_POLARITY);
+    TEST_ASSERT_EQUAL_UINT8(MSCB_RELAY_POLARITY_ACTIVE_HIGH, POLE_RELAY_POLARITY);
 
     security::MemoryNonceStore gwNonce, p1Nonce;
     security::SecureMeshCodec gwCodec;
@@ -277,10 +277,11 @@ void test_relay_polarity_gpio26_safety_and_readback_mismatch() {
     gwCodec.setNonceStore(&gwNonce);
     TEST_ASSERT_TRUE(gwCodec.provisionNewKeyHex(kSharedKeyHex, mesh::kGatewayNodeId));
 
-    // 10 & 11 & 30: Default UNCONFIRMED polarity never drives GPIO26, sends authenticated RELAY_UNCONFIGURED ACK
+    // 10 & 11 & 30: Explicit UNCONFIRMED polarity never drives GPIO26, sends authenticated RELAY_UNCONFIGURED ACK
     pole::PoleMeshNode p1(kPole1Id);
     p1.setNonceStore(&p1Nonce);
     TEST_ASSERT_TRUE(p1.provisionNewMeshKeyHex(kSharedKeyHex, 1));
+    p1.relay().setConfig(26, pole::RelayPolarity::UNCONFIRMED);
     TEST_ASSERT_FALSE(p1.relay().begin());
     TEST_ASSERT_FALSE(p1.relay().isInitialized());
     TEST_ASSERT_EQUAL_UINT8(0xFF, p1.relay().readbackLevel());

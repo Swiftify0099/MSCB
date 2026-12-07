@@ -44,6 +44,17 @@ struct CandidateParentInfo {
     int8_t   snrX4     = 0;
 };
 
+struct PhaseVoltageTelemetry {
+    bool     currentValid       = false;
+    uint8_t  currentStatus      = static_cast<uint8_t>(mesh::VoltageSensorStatus::UNCALIBRATED);
+    uint16_t currentDeciV       = 0;
+    uint32_t currentEpochSec    = 0;
+
+    bool     lastKnownValid     = false;
+    uint16_t lastKnownDeciV     = 0;
+    uint32_t lastKnownEpochSec  = 0;
+};
+
 struct PoleRecord {
     uint64_t poleId = 0;
     std::string name;
@@ -78,6 +89,7 @@ struct PoleRecord {
     uint32_t recoveryGraceUntilMs     = 0;
     bool     offlineAlertSent         = false;
 
+    // R Phase (compatible with legacy single-phase fields)
     bool     currentVoltageValid      = false;
     uint8_t  currentVoltageStatus     = static_cast<uint8_t>(mesh::VoltageSensorStatus::UNCALIBRATED);
     uint16_t currentVoltageDeciV      = 0;
@@ -86,6 +98,23 @@ struct PoleRecord {
     bool     lastKnownVoltageValid    = false;
     uint16_t lastKnownVoltageDeciV    = 0;
     uint32_t lastKnownVoltageEpochSec = 0;
+
+    // Independent Y and B Phases
+    bool                   threePhaseTelemetrySeen = false;
+    PhaseVoltageTelemetry  phaseY{};
+    PhaseVoltageTelemetry  phaseB{};
+
+    PhaseVoltageTelemetry phaseRTelemetry() const {
+        PhaseVoltageTelemetry p;
+        p.currentValid      = currentVoltageValid;
+        p.currentStatus     = currentVoltageStatus;
+        p.currentDeciV      = currentVoltageDeciV;
+        p.currentEpochSec   = currentVoltageEpochSec;
+        p.lastKnownValid    = lastKnownVoltageValid;
+        p.lastKnownDeciV    = lastKnownVoltageDeciV;
+        p.lastKnownEpochSec = lastKnownVoltageEpochSec;
+        return p;
+    }
 
     bool     poleTimeValid            = false;
     PoleSchedule schedule{};

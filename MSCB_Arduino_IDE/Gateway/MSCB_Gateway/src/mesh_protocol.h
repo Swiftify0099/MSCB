@@ -138,6 +138,10 @@ enum class ChildEventCode : uint8_t {
     RECOVERED      = 2
 };
 
+constexpr uint8_t kHeartbeatLegacyLen     = 34;
+constexpr uint8_t kHeartbeatExtV1Version  = 1;
+constexpr uint8_t kHeartbeatExtV1Len      = 49;
+
 struct HeartbeatPayload {
     uint64_t poleId               = 0;
     uint64_t parentId             = 0;
@@ -146,12 +150,24 @@ struct HeartbeatPayload {
     int8_t   parentSnrX4          = 0;
     uint8_t  linkScore            = 0;
     uint8_t  relayState           = 2; // 0=OFF, 1=ON, 2=UNKNOWN
+    // Legacy R Phase compatibility representation (wire bytes 22..28)
     uint8_t  voltageStatus        = static_cast<uint8_t>(VoltageSensorStatus::UNCALIBRATED);
     uint16_t voltageDeciV         = 0; // Tenths of a Volt (valid ONLY when voltageStatus == VALID)
     uint32_t lastValidVoltAgeSec  = 0xFFFFFFFFUL;
     uint32_t lastExecutedSeq      = 0;
     uint8_t  timeValid            = 0;
     uint8_t  schedEnabled         = 0;
+
+    // Version-1 Three-Phase Extension (wire bytes 34..48; backward-compatible with 34B receivers)
+    bool     hasThreePhaseExt     = false;
+    bool     extMalformed         = false;
+    uint8_t  extVersion           = 0;
+    uint8_t  yVoltageStatus       = static_cast<uint8_t>(VoltageSensorStatus::UNCALIBRATED);
+    uint16_t yVoltageDeciV        = 0;
+    uint32_t yLastValidVoltAgeSec = 0xFFFFFFFFUL;
+    uint8_t  bVoltageStatus       = static_cast<uint8_t>(VoltageSensorStatus::UNCALIBRATED);
+    uint16_t bVoltageDeciV        = 0;
+    uint32_t bLastValidVoltAgeSec = 0xFFFFFFFFUL;
 };
 
 struct ChildStatusPayload {

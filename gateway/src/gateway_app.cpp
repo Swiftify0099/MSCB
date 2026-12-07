@@ -460,7 +460,10 @@ void GatewayApp::processPendingTelegramActions() {
                         action.chatId,
                         "Pole '" + std::string(action.poleName) + "' (" +
                         mesh::formatNodeId(action.targetPoleId) + ") is now ACTIVE." +
-                        (pushed ? " Route assignment sent via LoRa." : " (Saved; LoRa offline/conflict)."),
+                        (pushed ? " Route assignment sent via LoRa."
+                                : (gatewayMesh_.isOperational()
+                                       ? " (Saved; Route assignment queued for LoRa TX)."
+                                       : " (Saved; LoRa radio offline).")),
                         true);
                 } else {
                     telegramService_.sendActionNotice(action.chatId,
@@ -471,11 +474,15 @@ void GatewayApp::processPendingTelegramActions() {
 
             case RouterActionType::DELETE_POLE:
                 if (poleRegistry_.deletePole(action.targetPoleId, epoch, err)) {
-                    gatewayMesh_.sendRouteAssign(action.targetPoleId);
+                    const bool pushed = gatewayMesh_.sendRouteAssign(action.targetPoleId);
                     telegramService_.sendActionNotice(
                         action.chatId,
                         "Pole " + mesh::formatNodeId(action.targetPoleId) +
-                        " deleted from Active Directory. Re-detection will NOT auto-activate it.",
+                        " deleted from Active Directory (persisted to flash). Re-detection will NOT auto-activate it." +
+                        (pushed ? " Route update sent."
+                                : (gatewayMesh_.isOperational()
+                                       ? " Route update queued for LoRa TX."
+                                       : " (LoRa radio offline).")),
                         true);
                 } else {
                     telegramService_.sendActionNotice(action.chatId,
@@ -490,7 +497,8 @@ void GatewayApp::processPendingTelegramActions() {
                     telegramService_.sendActionNotice(
                         action.chatId,
                         "Pole " + mesh::formatNodeId(action.targetPoleId) + " restored to ACTIVE." +
-                        (pushed ? " Route assignment sent." : ""),
+                        (pushed ? " Route assignment sent."
+                                : (gatewayMesh_.isOperational() ? " Route assignment queued." : " (LoRa radio offline).")),
                         true);
                 } else {
                     telegramService_.sendActionNotice(action.chatId,
@@ -511,7 +519,8 @@ void GatewayApp::processPendingTelegramActions() {
                         action.chatId,
                         "Deleted Pole '" + std::string(action.poleName) + "' (" +
                         mesh::formatNodeId(action.targetPoleId) + ") re-registered as ACTIVE." +
-                        (pushed ? " Route assignment sent." : ""),
+                        (pushed ? " Route assignment sent."
+                                : (gatewayMesh_.isOperational() ? " Route assignment queued." : " (LoRa radio offline).")),
                         true);
                 } else {
                     telegramService_.sendActionNotice(action.chatId,
@@ -700,6 +709,16 @@ void GatewayApp::loop() {
 
 void GatewayApp::runNormalLoopServices(uint32_t startUs) {
     normalLoopActive_ = true;
+    const uint32_t retryNowMs = millis();
+    if (!loraRadio_.isReady() && loraRadio_.status() == LoraInitStatus::RADIO_INIT_FAILED) {
+        if (lastLoraRetryMs_ == 0 || (retryNowMs - lastLoraRetryMs_ >= 5000UL)) {
+            lastLoraRetryMs_ = retryNowMs;
+            Serial.println("[LoRa] Retrying Gateway SX1278 initialization...");
+            if (loraRadio_.begin()) {
+                gatewayMesh_.syncSecurityKeyNow();
+            }
+        }
+    }
     wifiManager_.poll();
     processPendingTelegramActions();
     gatewayMesh_.poll();

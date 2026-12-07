@@ -599,6 +599,89 @@ void test_invalid_packets_rejected_and_gateway_radio_health_required() {
     TEST_ASSERT_EQUAL_UINT32(1, plat.rollbackCalls);
 }
 
+void test_pole_discovery_tx_stagger_prevents_multi_pole_collision() {
+    DiscoveryGatewayHarness gw;
+    const mesh::MeshPacket beacon = gw.buildBeacon();
+
+    const uint64_t poleZeroId = mesh::normalizePoleIdFromMac(0x246F28AA0001ULL);
+    const uint64_t poleAId    = mesh::normalizePoleIdFromMac(0x246F28AA0002ULL);
+    const uint64_t poleBId    = mesh::normalizePoleIdFromMac(0x246F28AA0003ULL);
+
+    pole::PoleMeshConfig cfgZero; // Default txStaggerMs == 0 preserves immediate transmission
+    pole::PoleMeshConfig cfgA;
+    cfgA.txStaggerMs = 150;
+    pole::PoleMeshConfig cfgB;
+    cfgB.txStaggerMs = 450;
+
+    pole::PoleMeshNode poleZero(poleZeroId, cfgZero);
+    pole::PoleMeshNode poleA(poleAId, cfgA);
+    pole::PoleMeshNode poleB(poleBId, cfgB);
+
+    // All Poles hear the same Gateway beacon at t=1000
+    poleZero.onReceivePacket(beacon, -64, 9.0f, 1000);
+    poleA.onReceivePacket(beacon, -65, 8.5f, 1000);
+    poleB.onReceivePacket(beacon, -66, 8.0f, 1000);
+
+    // At t=1000: zero-stagger Pole queues immediately; staggered Poles hold off
+    poleZero.tick(1000);
+    poleA.tick(1000);
+    poleB.tick(1000);
+    TEST_ASSERT_EQUAL_UINT32(1, poleZero.discoveryQueuedCount());
+    TEST_ASSERT_EQUAL_UINT32(0, poleA.discoveryQueuedCount());
+    TEST_ASSERT_EQUAL_UINT32(0, poleB.discoveryQueuedCount());
+
+    // Just before poleA window opens (t=1149): still deferred
+    poleA.tick(1149);
+    poleB.tick(1149);
+    TEST_ASSERT_EQUAL_UINT32(0, poleA.discoveryQueuedCount());
+    TEST_ASSERT_EQUAL_UINT32(0, poleB.discoveryQueuedCount());
+
+    // At t=1150: poleA transmits while poleB continues waiting until t=1450
+    poleA.tick(1150);
+    poleB.tick(1150);
+    TEST_ASSERT_EQUAL_UINT32(1, poleA.discoveryQueuedCount());
+    TEST_ASSERT_EQUAL_UINT32(0, poleB.discoveryQueuedCount());
+
+    poleB.tick(1449);
+    TEST_ASSERT_EQUAL_UINT32(0, poleB.discoveryQueuedCount());
+    poleB.tick(1450);
+    TEST_ASSERT_EQUAL_UINT32(1, poleB.discoveryQueuedCount());
+
+    // Both staggered Poles' discovery packets register as distinct PENDING entries at Gateway
+    auto forwardDiscovery = [&gw](pole::PoleMeshNode& node, uint32_t rxMs) {
+        mesh::MeshPacket txPkt;
+        uint8_t wire[mesh::kMaxPacketBytes];
+        size_t wireLen = 0;
+        bool queued = false;
+        while (node.popTxPacket(txPkt)) {
+            if (txPkt.msgType == mesh::MeshMsgType::DISCOVERY_REPORT) {
+                TEST_ASSERT_TRUE(mesh::encodePacket(txPkt, wire, sizeof(wire), wireLen));
+                TEST_ASSERT_TRUE(gw.ingestRawWire(wire, wireLen, -65, 8.5f, rxMs));
+                queued = true;
+            }
+        }
+        return queued;
+    };
+    TEST_ASSERT_TRUE(forwardDiscovery(poleA, 1160));
+    TEST_ASSERT_TRUE(forwardDiscovery(poleB, 1460));
+    TEST_ASSERT_EQUAL_UINT32(2, static_cast<uint32_t>(gw.registry.listByState(PoleRegState::PENDING).size()));
+    TEST_ASSERT_EQUAL_UINT32(2, static_cast<uint32_t>(gw.notices.size()));
+}
+
+void test_telegram_lora_reply_reports_active_esp32s3_pins() {
+    TelegramRouter router;
+    RouterInputContext ctx;
+    ctx.authorizedAdminChatId = "10001";
+    ctx.loraSummary = "READY";
+    ctx.meshSecurityReady = true;
+
+    const auto out = router.handleIncoming("10001", "/lora", false, ctx);
+    TEST_ASSERT_TRUE(out.shouldReply);
+    TEST_ASSERT_TRUE(out.replyText.find("NSS=10 RST=14 DIO0=2 SCK=12 MISO=13 MOSI=11 (3.3V)") != std::string::npos);
+    TEST_ASSERT_TRUE(out.replyText.find("NSS=5") == std::string::npos);
+    TEST_ASSERT_TRUE(out.replyText.find("AES-128-GCM Active") != std::string::npos);
+}
+
 int main(int argc, char** argv) {
     UNITY_BEGIN();
     RUN_TEST(test_gateway_candidate_pins_valid_and_legacy_rejected);
@@ -607,5 +690,7 @@ int main(int argc, char** argv) {
     RUN_TEST(test_indirect_2hop_and_3hop_discovery_preserving_origin_and_dest);
     RUN_TEST(test_parent_loss_and_queue_saturation_retry_discovery);
     RUN_TEST(test_invalid_packets_rejected_and_gateway_radio_health_required);
+    RUN_TEST(test_pole_discovery_tx_stagger_prevents_multi_pole_collision);
+    RUN_TEST(test_telegram_lora_reply_reports_active_esp32s3_pins);
     return UNITY_END();
 }

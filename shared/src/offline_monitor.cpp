@@ -89,8 +89,10 @@ std::vector<HealthAlertEvent> OfflineMonitor::evaluate(PoleRegistry& registry,
 
         rec->onlineState        = PoleOnlineState::CONFIRMED_OFFLINE;
         rec->offlineSinceMs     = nowMs;
-        // Clear current live voltage — stale readings must NOT be presented as live
-        rec->currentVoltageValid = false;
+        // Clear current live voltages across all 3 phases — stale readings must NOT be presented as live
+        rec->currentVoltageValid  = false;
+        rec->phaseY.currentValid  = false;
+        rec->phaseB.currentValid  = false;
 
         if (!rec->offlineAlertSent) {
             rec->offlineAlertSent = true;

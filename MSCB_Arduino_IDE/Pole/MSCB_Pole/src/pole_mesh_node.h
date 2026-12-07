@@ -34,6 +34,7 @@ struct PoleMeshConfig {
     uint32_t timeSyncRetryMs        = 15000;      // Retry every 15s when unsynced
     uint32_t otaVerifyRetryIntervalMs = 5000;     // Controlled retry for post-OTA INSTALLED_VERIFIED
     uint32_t otaMissingReqCooldownMs  = 400;      // Throttle duplicate MISSING_CHUNK_REQ only after successful enqueue
+    uint32_t txStaggerMs              = 0;        // Optional startup/reattach TX phase stagger (ms) for multi-Pole collision avoidance
 };
 
 class IPoleOtaSessionStore {
@@ -171,8 +172,13 @@ public:
 
     RelayDriver& relay() { return relay_; }
     const RelayDriver& relay() const { return relay_; }
-    ZmptVoltageSensor& voltageSensor() { return voltSensor_; }
-    const ZmptVoltageSensor& voltageSensor() const { return voltSensor_; }
+    // Backward-compatible single-channel alias -> R Phase (GPIO34)
+    ZmptVoltageSensor& voltageSensor() { return zmptSampler_.phaseR(); }
+    const ZmptVoltageSensor& voltageSensor() const { return zmptSampler_.phaseR(); }
+    ThreePhaseZmptSampler& voltageSensors() { return zmptSampler_; }
+    const ThreePhaseZmptSampler& voltageSensors() const { return zmptSampler_; }
+    ZmptVoltageSensor& phaseSensor(ZmptPhaseId phaseId) { return zmptSampler_.phase(phaseId); }
+    const ZmptVoltageSensor& phaseSensor(ZmptPhaseId phaseId) const { return zmptSampler_.phase(phaseId); }
     PoleScheduler& scheduler() { return scheduler_; }
     const PoleScheduler& scheduler() const { return scheduler_; }
     PoleOtaReceiver& otaReceiver() { return otaReceiver_; }
@@ -292,7 +298,7 @@ private:
 
     security::SecureMeshCodec codec_;
     RelayDriver relay_;
-    ZmptVoltageSensor voltSensor_;
+    ThreePhaseZmptSampler zmptSampler_;
     PoleScheduler scheduler_;
     PoleOtaReceiver otaReceiver_;
     ChildHealthEntry children_[kMaxTrackedChildren]{};
@@ -336,6 +342,12 @@ private:
     uint32_t lastTimeSyncReqMs_  = 0;
     uint32_t nextTimeNonce_      = 1;
     bool discoveryPending_       = true;
+    bool     hasDiscoveryWindowGate_ = false;
+    uint32_t discoveryNotBeforeMs_   = 0;
+    bool     hasBeaconWindowGate_    = false;
+    uint32_t beaconNotBeforeMs_      = 0;
+    bool     hasHeartbeatWindowGate_ = false;
+    uint32_t heartbeatNotBeforeMs_   = 0;
 
     // Time synchronization state (invalid until Gateway replies with valid NTP time)
     bool     timeValid_          = false;
