@@ -187,6 +187,60 @@ PaginatedKeyboardResult TelegramPaginator::buildPage(
     return res;
 }
 
+bool TelegramPaginator::isValidUtf8(const std::string& input) {
+    size_t i = 0;
+    const size_t n = input.size();
+    while (i < n) {
+        const uint8_t b0 = static_cast<uint8_t>(input[i]);
+        size_t expected = 0;
+        if (b0 <= 0x7FU) {
+            ++i;
+            continue;
+        } else if ((b0 & 0xE0U) == 0xC0U) {
+            if (b0 < 0xC2U) return false; // Overlong 2-byte sequence
+            expected = 2;
+        } else if ((b0 & 0xF0U) == 0xE0U) {
+            expected = 3;
+        } else if ((b0 & 0xF8U) == 0xF0U) {
+            if (b0 > 0xF4U) return false; // Above U+10FFFF
+            expected = 4;
+        } else {
+            return false;
+        }
+        if (i + expected > n) {
+            return false;
+        }
+        for (size_t k = 1; k < expected; ++k) {
+            if ((static_cast<uint8_t>(input[i + k]) & 0xC0U) != 0x80U) {
+                return false;
+            }
+        }
+        i += expected;
+    }
+    return true;
+}
+
+size_t TelegramPaginator::utf8CharCount(const std::string& input) {
+    size_t count = 0;
+    for (unsigned char b : input) {
+        if ((b & 0xC0U) != 0x80U) {
+            ++count;
+        }
+    }
+    return count;
+}
+
+std::string TelegramPaginator::truncateUtf8Bytes(const std::string& input, size_t maxBytes) {
+    if (input.size() <= maxBytes) {
+        return input;
+    }
+    size_t cut = maxBytes;
+    while (cut > 0 && (static_cast<uint8_t>(input[cut]) & 0xC0U) == 0x80U) {
+        --cut;
+    }
+    return input.substr(0, cut);
+}
+
 std::vector<std::string> TelegramPaginator::splitMessageText(
     const std::string& text,
     size_t maxChars) {
@@ -200,15 +254,44 @@ std::vector<std::string> TelegramPaginator::splitMessageText(
 
     size_t pos = 0;
     while (pos < text.size()) {
-        if (text.size() - pos <= limit) {
+        // Walk forward up to `limit` UTF-8 characters (and bounded so even 1B chunks make progress)
+        size_t charCount = 0;
+        size_t endPos = pos;
+        size_t lastNewlineAfterPos = std::string::npos;
+        while (endPos < text.size() && charCount < limit) {
+            if (text[endPos] == '\n') {
+                lastNewlineAfterPos = endPos + 1;
+            }
+            const uint8_t b0 = static_cast<uint8_t>(text[endPos]);
+            size_t seqLen = 1;
+            if ((b0 & 0xE0U) == 0xC0U) {
+                seqLen = 2;
+            } else if ((b0 & 0xF0U) == 0xE0U) {
+                seqLen = 3;
+            } else if ((b0 & 0xF8U) == 0xF0U) {
+                seqLen = 4;
+            }
+            if (endPos + seqLen > text.size()) {
+                seqLen = text.size() - endPos;
+            }
+            endPos += seqLen;
+            ++charCount;
+        }
+        if (endPos >= text.size()) {
             chunks.push_back(text.substr(pos));
             break;
         }
-        size_t splitAt = text.rfind('\n', pos + limit);
-        if (splitAt == std::string::npos || splitAt <= pos) {
-            splitAt = pos + limit;
+        size_t splitAt = endPos;
+        if (lastNewlineAfterPos != std::string::npos && lastNewlineAfterPos > pos) {
+            splitAt = lastNewlineAfterPos;
         } else {
-            ++splitAt; // include newline in current chunk
+            while (splitAt > pos && splitAt < text.size() &&
+                   (static_cast<uint8_t>(text[splitAt]) & 0xC0U) == 0x80U) {
+                --splitAt;
+            }
+            if (splitAt == pos) {
+                splitAt = endPos;
+            }
         }
         chunks.push_back(text.substr(pos, splitAt - pos));
         pos = splitAt;

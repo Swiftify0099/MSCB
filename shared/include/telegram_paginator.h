@@ -60,6 +60,9 @@ class TelegramPaginator {
 public:
     static bool isValidCallbackData(const std::string& callbackData);
     static std::string escapeJsonString(const std::string& input);
+    static bool isValidUtf8(const std::string& input);
+    static size_t utf8CharCount(const std::string& input);
+    static std::string truncateUtf8Bytes(const std::string& input, size_t maxBytes);
 
     static PaginatedKeyboardResult buildPage(
         const std::vector<MenuButtonItem>& items,

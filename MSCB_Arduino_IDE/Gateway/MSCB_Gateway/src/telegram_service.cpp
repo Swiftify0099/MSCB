@@ -8,7 +8,7 @@ namespace mscb {
 namespace {
 struct OutboundNotice {
     char chatId[32];
-    char text[256];
+    char text[768];
     bool withMainMenu;
 };
 } // namespace
@@ -88,7 +88,9 @@ void TelegramService::sendActionNotice(const char* chatId, const std::string& te
     }
     OutboundNotice notice{};
     snprintf(notice.chatId, sizeof(notice.chatId), "%s", chatId);
-    snprintf(notice.text, sizeof(notice.text), "%s", text.c_str());
+    const std::string truncatedText =
+        telegram::TelegramPaginator::truncateUtf8Bytes(text, sizeof(notice.text) - 1);
+    snprintf(notice.text, sizeof(notice.text), "%s", truncatedText.c_str());
     notice.withMainMenu = withMainMenu;
     if (xQueueSend(outboundNoticeQueue_, &notice, pdMS_TO_TICKS(50)) != pdTRUE) {
         ++outboundNoticeDropCount_;
@@ -186,6 +188,8 @@ bool TelegramService::deliverMeshNotice(const std::string& adminChatId,
         const std::string kb = "[{\"text\":\"Review & Register\",\"callback_data\":\"pv:" +
                                mesh::formatNodeId(notice.poleId) + "\"}]";
         const bool sentOk = sendChunkedMessage(adminChatId, buf, "[" + kb + "]");
+        poleRegistry_.recordPendingNoticeResult(
+            notice.poleId, sentOk, sentOk ? "" : "TELEGRAM_SEND_FAILED");
         Serial.printf("[Telegram] New Pending Pole notice for %s -> %s\n",
                       mesh::formatNodeId(notice.poleId).c_str(),
                       sentOk ? "SENT" : "SEND_FAILED");
@@ -199,7 +203,10 @@ bool TelegramService::deliverMeshNotice(const std::string& adminChatId,
                  mesh::formatNodeId(notice.poleId).c_str());
         const std::string kb = "[{\"text\":\"View Deleted Pole\",\"callback_data\":\"dv:" +
                                mesh::formatNodeId(notice.poleId) + "\"}]";
-        return sendChunkedMessage(adminChatId, buf, "[" + kb + "]");
+        const bool sentOk = sendChunkedMessage(adminChatId, buf, "[" + kb + "]");
+        poleRegistry_.recordRedetectNoticeResult(
+            notice.poleId, sentOk, sentOk ? "" : "TELEGRAM_SEND_FAILED");
+        return sentOk;
     } else if (notice.type == MeshNoticeType::MESH_PING_REPLY) {
         snprintf(buf, sizeof(buf),
                  "Mesh Ping Reply (Confirmed Destination)\n"
@@ -300,36 +307,138 @@ bool TelegramService::deliverMeshNotice(const std::string& adminChatId,
     } else if (notice.type == MeshNoticeType::POLE_OTA_EVENT) {
         snprintf(buf, sizeof(buf), "Pole OTA Status\n%s", notice.detail);
         return sendChunkedMessage(adminChatId, buf, "");
+    } else if (notice.type == MeshNoticeType::ROUTE_ASSIGN_RESULT) {
+        PoleRecord rec;
+        const std::string pName = (poleRegistry_.findCopy(notice.poleId, rec) && !rec.name.empty())
+            ? rec.name : "<unnamed>";
+        const char* stateStr = (notice.appliedRegState == static_cast<uint8_t>(mesh::RegStateWire::ACTIVE))
+            ? "ACTIVE"
+            : ((notice.appliedRegState == static_cast<uint8_t>(mesh::RegStateWire::DELETED))
+                   ? "DELETED"
+                   : "PENDING");
+        snprintf(buf, sizeof(buf),
+                 "Route Assignment %s\n"
+                 "Pole: %s [%s]\n"
+                 "State: %s | Parent: %s (Hops: %u)\n"
+                 "Epoch: %lu | Detail: %s",
+                 PoleRegistry::routeAssignStatusToString(notice.routeAssignStatus),
+                 pName.c_str(),
+                 mesh::formatNodeId(notice.poleId).c_str(),
+                 stateStr,
+                 mesh::formatNodeId(notice.parentId).c_str(),
+                 static_cast<unsigned>(notice.hopCount),
+                 static_cast<unsigned long>(notice.seq),
+                 notice.detail);
+        return sendChunkedMessage(adminChatId, buf, "");
     }
     return true;
 }
 
+void TelegramService::upsertRetryNotice(const MeshAdminNotice& notice,
+                                        uint32_t nextAttemptMs,
+                                        uint8_t attempts) {
+    for (auto& existing : noticeRetries_) {
+        if (existing.notice.type == notice.type && existing.notice.poleId == notice.poleId) {
+            existing.notice        = notice;
+            existing.nextAttemptMs = nextAttemptMs;
+            return;
+        }
+    }
+    if (noticeRetries_.size() >= 24) {
+        // Never evict an undelivered NEW_PENDING_POLE or REDETECTED_DELETED_POLE when capping queue
+        for (size_t i = 0; i < noticeRetries_.size(); ++i) {
+            if (noticeRetries_[i].notice.type != MeshNoticeType::NEW_PENDING_POLE &&
+                noticeRetries_[i].notice.type != MeshNoticeType::REDETECTED_DELETED_POLE) {
+                noticeRetries_.erase(noticeRetries_.begin() + static_cast<ptrdiff_t>(i));
+                break;
+            }
+        }
+    }
+    if (noticeRetries_.size() < 24) {
+        RetryableMeshNotice r{};
+        r.notice        = notice;
+        r.nextAttemptMs = nextAttemptMs;
+        r.attempts      = attempts;
+        noticeRetries_.push_back(r);
+    }
+}
+
+void TelegramService::drainNoticesWhileOffline(const std::string& reason) {
+    const uint32_t now = millis();
+    MeshAdminNotice notice;
+    while (gatewayMesh_.dequeueAdminNotice(notice)) {
+        if (notice.type == MeshNoticeType::NEW_PENDING_POLE) {
+            poleRegistry_.recordPendingNoticeResult(notice.poleId, false, reason);
+            upsertRetryNotice(notice, now + 5000UL, 0);
+        } else if (notice.type == MeshNoticeType::REDETECTED_DELETED_POLE) {
+            poleRegistry_.recordRedetectNoticeResult(notice.poleId, false, reason);
+            upsertRetryNotice(notice, now + 5000UL, 0);
+        } else {
+            upsertRetryNotice(notice, now + 5000UL, 0);
+        }
+    }
+}
+
 void TelegramService::dispatchMeshNotices(const std::string& adminChatId, const RouterInputContext& ctx) {
     const uint32_t now = millis();
+    auto backoffMs = [](uint8_t attempts) -> uint32_t {
+        const uint8_t shift = (attempts > 2) ? 2 : attempts;
+        const uint32_t ms = 10000UL << shift;
+        return (ms > 60000UL) ? 60000UL : ms;
+    };
+
     for (size_t i = 0; i < noticeRetries_.size();) {
-        if (static_cast<int32_t>(now - noticeRetries_[i].nextAttemptMs) >= 0) {
-            const bool ok = deliverMeshNotice(adminChatId, ctx, noticeRetries_[i].notice);
-            if (ok || noticeRetries_[i].attempts + 1 >= 3) {
+        auto& item = noticeRetries_[i];
+        if (static_cast<int32_t>(now - item.nextAttemptMs) >= 0) {
+            PoleRecord rec;
+            if (item.notice.type == MeshNoticeType::NEW_PENDING_POLE) {
+                if (!poleRegistry_.findCopy(item.notice.poleId, rec) ||
+                    rec.state != PoleRegState::PENDING ||
+                    rec.pendingNoticeDelivered) {
+                    noticeRetries_.erase(noticeRetries_.begin() + static_cast<ptrdiff_t>(i));
+                    continue;
+                }
+            } else if (item.notice.type == MeshNoticeType::REDETECTED_DELETED_POLE) {
+                if (!poleRegistry_.findCopy(item.notice.poleId, rec) ||
+                    rec.state != PoleRegState::DELETED ||
+                    !rec.redetectedAfterDelete ||
+                    rec.redetectNoticeDelivered) {
+                    noticeRetries_.erase(noticeRetries_.begin() + static_cast<ptrdiff_t>(i));
+                    continue;
+                }
+            }
+
+            const bool ok = deliverMeshNotice(adminChatId, ctx, item.notice);
+            const bool keepIndefinitely =
+                (item.notice.type == MeshNoticeType::NEW_PENDING_POLE ||
+                 item.notice.type == MeshNoticeType::REDETECTED_DELETED_POLE);
+            if (ok || (!keepIndefinitely && item.attempts + 1 >= 5)) {
                 noticeRetries_.erase(noticeRetries_.begin() + static_cast<ptrdiff_t>(i));
                 continue;
             }
-            ++noticeRetries_[i].attempts;
-            noticeRetries_[i].nextAttemptMs = now + 10000UL;
+            if (item.attempts < 250) {
+                ++item.attempts;
+            }
+            item.nextAttemptMs = now + backoffMs(item.attempts);
         }
         ++i;
     }
 
     MeshAdminNotice notice;
     while (gatewayMesh_.dequeueAdminNotice(notice)) {
-        if (!deliverMeshNotice(adminChatId, ctx, notice) &&
-            (notice.type == MeshNoticeType::NEW_PENDING_POLE ||
-             notice.type == MeshNoticeType::REDETECTED_DELETED_POLE) &&
-            noticeRetries_.size() < 8) {
-            RetryableMeshNotice retry{};
-            retry.notice = notice;
-            retry.nextAttemptMs = now + 10000UL;
-            retry.attempts = 0;
-            noticeRetries_.push_back(retry);
+        PoleRecord rec;
+        if (notice.type == MeshNoticeType::NEW_PENDING_POLE &&
+            poleRegistry_.findCopy(notice.poleId, rec) &&
+            (rec.state != PoleRegState::PENDING || rec.pendingNoticeDelivered)) {
+            continue;
+        }
+        if (notice.type == MeshNoticeType::REDETECTED_DELETED_POLE &&
+            poleRegistry_.findCopy(notice.poleId, rec) &&
+            (rec.state != PoleRegState::DELETED || !rec.redetectedAfterDelete || rec.redetectNoticeDelivered)) {
+            continue;
+        }
+        if (!deliverMeshNotice(adminChatId, ctx, notice)) {
+            upsertRetryNotice(notice, now + backoffMs(0), 0);
         }
     }
 }
@@ -353,6 +462,7 @@ void TelegramService::step() {
     const WifiSnapshot wifiSnap = wifiManager_.getSnapshot();
     if (!wifiSnap.connected || !cfg.hasTelegramCredentials()) {
         apiVerified_ = false;
+        drainNoticesWhileOffline(!wifiSnap.connected ? "WIFI_DOWN" : "TELEGRAM_CREDENTIALS_MISSING");
         return;
     }
 
@@ -366,6 +476,7 @@ void TelegramService::step() {
 
     // 1. Verify Telegram Bot API reachability before declaring Online
     if (!apiVerified_) {
+        drainNoticesWhileOffline("TELEGRAM_API_UNVERIFIED");
         if (lastVerifyAttemptMs_ == 0 || (now - lastVerifyAttemptMs_ >= config::kTelegramVerifyRetryMs)) {
             lastVerifyAttemptMs_ = now;
             if (bot_->getMe()) {

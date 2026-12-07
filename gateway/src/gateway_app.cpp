@@ -1,6 +1,7 @@
 #include "gateway_app.h"
 
 #include <Arduino.h>
+#include <esp_ota_ops.h>
 #include "app_config.h"
 
 namespace mscb {
@@ -30,8 +31,17 @@ void GatewayApp::begin() {
     const int cdcOnBootVal = 0;
 #endif
 
+    const esp_partition_t* runPart = esp_ota_get_running_partition();
+    const char* partLabel = (runPart && runPart->label[0] != '\0') ? runPart->label : "unknown";
+    const unsigned long partAddr = runPart ? static_cast<unsigned long>(runPart->address) : 0UL;
+
     Serial.println("====================================================");
     Serial.printf("MSCB Smart Street Light Gateway (%s)\n", MSCB_FW_VERSION);
+    Serial.printf("Build: %s %s | Slot: %s (0x%06lX)\n",
+                  __DATE__,
+                  __TIME__,
+                  partLabel,
+                  partAddr);
     Serial.printf("Board: %s | Chip: %s | Target: ESP32-S3-WROOM + LoRa RA-02 433 MHz\n",
 #if defined(ARDUINO_BOARD)
                   ARDUINO_BOARD,
@@ -363,10 +373,13 @@ GatewayRuntimeDiagSnapshot GatewayApp::buildDiagSnapshot() const {
     snap.beaconSchedulerState    = gatewayMesh_.beaconSchedulerStateStr();
     snap.beaconLastTxResult      = gatewayMesh_.beaconLastTxResultStr();
     snap.beaconLastTxMs          = gatewayMesh_.beaconLastTxMs();
-    snap.meshTxCount             = gatewayMesh_.txPacketCount();
-    snap.meshRxCount             = gatewayMesh_.rxPacketCount();
-    snap.packetDecodeOkCount     = gatewayMesh_.packetDecodeOkCount();
-    snap.packetDecodeFailCount   = gatewayMesh_.packetDecodeFailCount();
+    snap.meshTxCount               = gatewayMesh_.txPacketCount();
+    snap.meshRxCount               = gatewayMesh_.rxPacketCount();
+    snap.packetDecodeOkCount       = gatewayMesh_.packetDecodeOkCount();
+    snap.packetDecodeFailCount     = gatewayMesh_.packetDecodeFailCount();
+    snap.wrongProtocolVersionCount = gatewayMesh_.wrongProtocolVersionCount();
+    snap.protocolVersion           = mesh::kProtocolVersion;
+    snap.sx1278                    = loraRadio_.rxDiagState();
     snap.lastFailureReason       = gatewayMesh_.lastFailureReason();
     snap.lastRadioTxDetail       = loraRadio_.isReady()
         ? gatewayMesh_.lastRadioTxDetail()
@@ -455,15 +468,16 @@ void GatewayApp::processPendingTelegramActions() {
                                                       action.selectedParentId,
                                                       epoch,
                                                       err)) {
-                    const bool pushed = gatewayMesh_.sendRouteAssign(action.targetPoleId);
+                    std::string raDetail;
+                    const bool pushed = gatewayMesh_.sendRouteAssign(action.targetPoleId, &raDetail);
                     telegramService_.sendActionNotice(
                         action.chatId,
                         "Pole '" + std::string(action.poleName) + "' (" +
-                        mesh::formatNodeId(action.targetPoleId) + ") is now ACTIVE." +
-                        (pushed ? " Route assignment sent via LoRa."
+                        mesh::formatNodeId(action.targetPoleId) + ") registered as ACTIVE in Gateway Registry.\n" +
+                        (pushed ? "ROUTE_ASSIGN local TX OK; awaiting destination Pole ROUTE_ASSIGN_ACK."
                                 : (gatewayMesh_.isOperational()
-                                       ? " (Saved; Route assignment queued for LoRa TX)."
-                                       : " (Saved; LoRa radio offline).")),
+                                       ? (std::string("Route assignment status: ") + raDetail)
+                                       : " (Saved in Registry; LoRa radio offline).")),
                         true);
                 } else {
                     telegramService_.sendActionNotice(action.chatId,
@@ -474,14 +488,15 @@ void GatewayApp::processPendingTelegramActions() {
 
             case RouterActionType::DELETE_POLE:
                 if (poleRegistry_.deletePole(action.targetPoleId, epoch, err)) {
-                    const bool pushed = gatewayMesh_.sendRouteAssign(action.targetPoleId);
+                    std::string raDetail;
+                    const bool pushed = gatewayMesh_.sendRouteAssign(action.targetPoleId, &raDetail);
                     telegramService_.sendActionNotice(
                         action.chatId,
                         "Pole " + mesh::formatNodeId(action.targetPoleId) +
-                        " deleted from Active Directory (persisted to flash). Re-detection will NOT auto-activate it." +
-                        (pushed ? " Route update sent."
+                        " deleted from Active Directory (persisted to flash). Re-detection will NOT auto-activate it.\n" +
+                        (pushed ? "ROUTE_ASSIGN local TX OK; awaiting destination Pole ROUTE_ASSIGN_ACK."
                                 : (gatewayMesh_.isOperational()
-                                       ? " Route update queued for LoRa TX."
+                                       ? (std::string("Route update status: ") + raDetail)
                                        : " (LoRa radio offline).")),
                         true);
                 } else {
@@ -493,12 +508,15 @@ void GatewayApp::processPendingTelegramActions() {
 
             case RouterActionType::RESTORE_POLE:
                 if (poleRegistry_.restoreDeletedPole(action.targetPoleId, epoch, err)) {
-                    const bool pushed = gatewayMesh_.sendRouteAssign(action.targetPoleId);
+                    std::string raDetail;
+                    const bool pushed = gatewayMesh_.sendRouteAssign(action.targetPoleId, &raDetail);
                     telegramService_.sendActionNotice(
                         action.chatId,
-                        "Pole " + mesh::formatNodeId(action.targetPoleId) + " restored to ACTIVE." +
-                        (pushed ? " Route assignment sent."
-                                : (gatewayMesh_.isOperational() ? " Route assignment queued." : " (LoRa radio offline).")),
+                        "Pole " + mesh::formatNodeId(action.targetPoleId) + " restored to ACTIVE in Gateway Registry.\n" +
+                        (pushed ? "ROUTE_ASSIGN local TX OK; awaiting destination Pole ROUTE_ASSIGN_ACK."
+                                : (gatewayMesh_.isOperational()
+                                       ? (std::string("Route assignment status: ") + raDetail)
+                                       : " (LoRa radio offline).")),
                         true);
                 } else {
                     telegramService_.sendActionNotice(action.chatId,
@@ -514,13 +532,16 @@ void GatewayApp::processPendingTelegramActions() {
                                                         action.selectedParentId,
                                                         epoch,
                                                         err)) {
-                    const bool pushed = gatewayMesh_.sendRouteAssign(action.targetPoleId);
+                    std::string raDetail;
+                    const bool pushed = gatewayMesh_.sendRouteAssign(action.targetPoleId, &raDetail);
                     telegramService_.sendActionNotice(
                         action.chatId,
                         "Deleted Pole '" + std::string(action.poleName) + "' (" +
-                        mesh::formatNodeId(action.targetPoleId) + ") re-registered as ACTIVE." +
-                        (pushed ? " Route assignment sent."
-                                : (gatewayMesh_.isOperational() ? " Route assignment queued." : " (LoRa radio offline).")),
+                        mesh::formatNodeId(action.targetPoleId) + ") re-registered as ACTIVE in Gateway Registry.\n" +
+                        (pushed ? "ROUTE_ASSIGN local TX OK; awaiting destination Pole ROUTE_ASSIGN_ACK."
+                                : (gatewayMesh_.isOperational()
+                                       ? (std::string("Route assignment status: ") + raDetail)
+                                       : " (LoRa radio offline).")),
                         true);
                 } else {
                     telegramService_.sendActionNotice(action.chatId,
@@ -581,13 +602,14 @@ void GatewayApp::processPendingTelegramActions() {
                                       t.name.c_str(),
                                       static_cast<unsigned>(scope));
                     }
-                    char msg[224];
+                    char msg[256];
                     snprintf(msg, sizeof(msg),
-                             "Command Queued (%s)\nTargets queued: %u (Superseded older pending: %u)\n"
+                             "Command Queued (%s)\nTargets queued: %u (Superseded older pending: %u, Rejected queue-full: %u)\n"
                              "Awaiting destination Pole ACK (physical relay unconfirmed until authenticated ACK arrives)...",
                              act ? "ON" : "OFF",
                              static_cast<unsigned>(batchRes.queuedCount),
-                             static_cast<unsigned>(batchRes.supersededCount));
+                             static_cast<unsigned>(batchRes.supersededCount),
+                             static_cast<unsigned>(batchRes.rejectedQueueFullCount));
                     telegramService_.sendActionNotice(action.chatId, msg, false);
                 } else {
                     telegramService_.sendActionNotice(action.chatId,

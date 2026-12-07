@@ -201,6 +201,25 @@ bool PoleRegistryStore::loadFromFlash() {
         rec.schedule.offMinute    = obj["sch_fm"] | 0;
         rec.schedule.scheduleSeq  = obj["sch_sq"] | 0;
         rec.redetectedAfterDelete = obj["redet"] | false;
+
+        rec.pendingNoticeQueued            = false; // In-RAM FreeRTOS queue state resets on boot
+        rec.pendingNoticeDeliveryAttempted = obj["pn_att"] | false;
+        rec.pendingNoticeDelivered         = obj["pn_del"] | false;
+        rec.pendingNotified                = rec.pendingNoticeDelivered;
+        rec.pendingNoticeLastFailure       = obj["pn_err"] | "NONE";
+        rec.pendingNoticeRetryCount        = obj["pn_ret"] | 0;
+
+        rec.redetectNoticeQueued            = false;
+        rec.redetectNoticeDeliveryAttempted = obj["rn_att"] | false;
+        rec.redetectNoticeDelivered         = obj["rn_del"] | false;
+        rec.redetectNotified                = rec.redetectNoticeDelivered;
+        rec.redetectNoticeLastFailure       = obj["rn_err"] | "NONE";
+        rec.redetectNoticeRetryCount        = obj["rn_ret"] | 0;
+
+        rec.routeAssignStatus            = static_cast<RouteAssignStatus>(obj["ra_st"] | 0);
+        rec.routeEpoch                   = obj["ra_ep"] | 0;
+        rec.routeAssignLastFailure       = obj["ra_err"] | "NONE";
+        rec.pendingRouteAssignUnresolved = obj["ra_unres"] | false;
         loaded.push_back(std::move(rec));
     }
 
@@ -217,7 +236,7 @@ bool PoleRegistryStore::saveToFlashLocked() {
         return false;
     }
     const auto& all = registry_.all();
-    DynamicJsonDocument doc(all.size() * 576 + 1536);
+    DynamicJsonDocument doc(all.size() * 768 + 2048);
     doc["version"] = 3;
     JsonArray arr = doc.createNestedArray("poles");
     for (const auto& r : all) {
@@ -258,6 +277,18 @@ bool PoleRegistryStore::saveToFlashLocked() {
         obj["sch_fm"] = r.schedule.offMinute;
         obj["sch_sq"] = r.schedule.scheduleSeq;
         obj["redet"]  = r.redetectedAfterDelete;
+        obj["pn_att"] = r.pendingNoticeDeliveryAttempted;
+        obj["pn_del"] = r.pendingNoticeDelivered;
+        obj["pn_err"] = r.pendingNoticeLastFailure.c_str();
+        obj["pn_ret"] = r.pendingNoticeRetryCount;
+        obj["rn_att"] = r.redetectNoticeDeliveryAttempted;
+        obj["rn_del"] = r.redetectNoticeDelivered;
+        obj["rn_err"] = r.redetectNoticeLastFailure.c_str();
+        obj["rn_ret"] = r.redetectNoticeRetryCount;
+        obj["ra_st"]  = static_cast<uint8_t>(r.routeAssignStatus);
+        obj["ra_ep"]  = r.routeEpoch;
+        obj["ra_err"] = r.routeAssignLastFailure.c_str();
+        obj["ra_unres"] = r.pendingRouteAssignUnresolved;
     }
 
     if (doc.overflowed()) {
@@ -385,16 +416,74 @@ bool PoleRegistryStore::reregisterDeletedPole(uint64_t poleId,
     return ok;
 }
 
-bool PoleRegistryStore::markPendingNotified(uint64_t poleId) {
+bool PoleRegistryStore::markPendingNoticeQueued(uint64_t poleId,
+                                                bool queued,
+                                                const std::string& failureReason) {
     xSemaphoreTake(mutex_, portMAX_DELAY);
-    const bool ok = registry_.markPendingNotified(poleId);
+    const bool ok = registry_.markPendingNoticeQueued(poleId, queued, failureReason);
     xSemaphoreGive(mutex_);
     return ok;
 }
 
-bool PoleRegistryStore::markRedetectNotified(uint64_t poleId) {
+bool PoleRegistryStore::recordPendingNoticeResult(uint64_t poleId,
+                                                  bool delivered,
+                                                  const std::string& failureReason) {
     xSemaphoreTake(mutex_, portMAX_DELAY);
-    const bool ok = registry_.markRedetectNotified(poleId);
+    const PoleRecord* before = registry_.find(poleId);
+    const bool wasDelivered = (before != nullptr) && before->pendingNoticeDelivered;
+    const bool ok = registry_.recordPendingNoticeResult(poleId, delivered, failureReason);
+    if (ok && delivered && !wasDelivered) {
+        saveToFlashLocked();
+    }
+    xSemaphoreGive(mutex_);
+    return ok;
+}
+
+bool PoleRegistryStore::markRedetectNoticeQueued(uint64_t poleId,
+                                                 bool queued,
+                                                 const std::string& failureReason) {
+    xSemaphoreTake(mutex_, portMAX_DELAY);
+    const bool ok = registry_.markRedetectNoticeQueued(poleId, queued, failureReason);
+    xSemaphoreGive(mutex_);
+    return ok;
+}
+
+bool PoleRegistryStore::recordRedetectNoticeResult(uint64_t poleId,
+                                                   bool delivered,
+                                                   const std::string& failureReason) {
+    xSemaphoreTake(mutex_, portMAX_DELAY);
+    const PoleRecord* before = registry_.find(poleId);
+    const bool wasDelivered = (before != nullptr) && before->redetectNoticeDelivered;
+    const bool ok = registry_.recordRedetectNoticeResult(poleId, delivered, failureReason);
+    if (ok && delivered && !wasDelivered) {
+        saveToFlashLocked();
+    }
+    xSemaphoreGive(mutex_);
+    return ok;
+}
+
+bool PoleRegistryStore::markPendingNotified(uint64_t poleId) {
+    return recordPendingNoticeResult(poleId, true, "");
+}
+
+bool PoleRegistryStore::markRedetectNotified(uint64_t poleId) {
+    return recordRedetectNoticeResult(poleId, true, "");
+}
+
+bool PoleRegistryStore::updateRouteAssignLifecycle(uint64_t poleId,
+                                                   RouteAssignStatus st,
+                                                   uint32_t routeEpoch,
+                                                   uint32_t nowMs,
+                                                   uint8_t attempts,
+                                                   const std::string& failureReason,
+                                                   bool unresolved,
+                                                   bool persistToFlash) {
+    xSemaphoreTake(mutex_, portMAX_DELAY);
+    const bool ok = registry_.updateRouteAssignLifecycle(
+        poleId, st, routeEpoch, nowMs, attempts, failureReason, unresolved);
+    if (ok && persistToFlash) {
+        saveToFlashLocked();
+    }
     xSemaphoreGive(mutex_);
     return ok;
 }

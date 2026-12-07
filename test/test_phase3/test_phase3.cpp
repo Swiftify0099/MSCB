@@ -201,6 +201,8 @@ void test_latest_command_supersession_replay_rejection_and_end_to_end_ack() {
     pole::PoleMeshNode p2(p2Id);
     p1.setNonceStore(&p1Nonce);
     p2.setNonceStore(&p2Nonce);
+    p1.setPersistedRegState(mesh::RegStateWire::ACTIVE);
+    p2.setPersistedRegState(mesh::RegStateWire::ACTIVE);
     TEST_ASSERT_TRUE(p1.provisionNewMeshKeyHex(kTestAesKeyHex, 1));
     TEST_ASSERT_TRUE(p2.provisionNewMeshKeyHex(kTestAesKeyHex, 1));
     p1.relay().setConfig(26, pole::RelayPolarity::ACTIVE_HIGH);

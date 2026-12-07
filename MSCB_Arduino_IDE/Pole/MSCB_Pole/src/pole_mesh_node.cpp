@@ -74,14 +74,32 @@ void PoleMeshNode::restorePersistedState(mesh::RegStateWire regState,
                                          int8_t persistedDesiredRelayOn,
                                          const PoleSchedule& sched,
                                          uint32_t persistedHighestProcessedSeq) {
+    bootRelayRestoreAttempted_ = false;
+    bootRelayRestoreFailed_    = false;
+    bootRelayRestoreReason_    = "NONE";
     regState_            = regState;
     lastExecutedSeq_     = lastSeq;
     highestProcessedSeq_ = (persistedHighestProcessedSeq > lastSeq) ? persistedHighestProcessedSeq : lastSeq;
-    desiredRelayOn_      = persistedDesiredRelayOn;
     scheduler_.setSchedule(sched);
 
-    if (desiredRelayOn_ == 0 || desiredRelayOn_ == 1) {
-        relay_.applyCommand(desiredRelayOn_ == 1);
+    if (persistedDesiredRelayOn == 0 || persistedDesiredRelayOn == 1) {
+        bootRelayRestoreAttempted_ = true;
+        const RelayApplyResult res = relay_.applyCommand(persistedDesiredRelayOn == 1);
+        if (res.execStatus == security::AckExecStatus::OK) {
+            desiredRelayOn_ = persistedDesiredRelayOn;
+        } else {
+            desiredRelayOn_         = -1;
+            bootRelayRestoreFailed_ = true;
+            if (res.execStatus == security::AckExecStatus::GPIO_READBACK_MISMATCH) {
+                bootRelayRestoreReason_ = "GPIO_READBACK_MISMATCH";
+            } else if (res.execStatus == security::AckExecStatus::RELAY_UNCONFIGURED) {
+                bootRelayRestoreReason_ = "RELAY_UNCONFIGURED";
+            } else {
+                bootRelayRestoreReason_ = "INVALID_GPIO";
+            }
+        }
+    } else {
+        desiredRelayOn_ = persistedDesiredRelayOn;
     }
 }
 
@@ -261,7 +279,9 @@ void PoleMeshNode::evaluateParents(uint32_t nowMs) {
 }
 
 void PoleMeshNode::enqueueBeacon() {
-    if (!selection_.hasParent || selection_.hopCount >= mesh::kMaxMeshHops) {
+    if (regState_ != mesh::RegStateWire::ACTIVE ||
+        !selection_.hasParent ||
+        selection_.hopCount >= mesh::kMaxMeshHops) {
         return;
     }
     mesh::PoleBeaconPayload bp;
@@ -552,7 +572,9 @@ void PoleMeshNode::tick(uint32_t nowMs) {
         }
         const bool beaconStaggerOk = (cfg_.txStaggerMs == 0) || !hasBeaconWindowGate_ ||
                                      (static_cast<int32_t>(nowMs - beaconNotBeforeMs_) >= 0);
-        if (beaconStaggerOk && (lastBeaconMs_ == 0 || (nowMs - lastBeaconMs_ >= cfg_.beaconIntervalMs))) {
+        if (regState_ == mesh::RegStateWire::ACTIVE &&
+            beaconStaggerOk &&
+            (lastBeaconMs_ == 0 || (nowMs - lastBeaconMs_ >= cfg_.beaconIntervalMs))) {
             hasBeaconWindowGate_ = false;
             lastBeaconMs_ = nowMs;
             enqueueBeacon();
@@ -1598,14 +1620,48 @@ void PoleMeshNode::handleLocalDestination(const mesh::MeshPacket& pkt,
         }
         mesh::RouteAssignPayload assign;
         if (mesh::decodeRouteAssign(inner, innerLen, assign)) {
-            regState_ = static_cast<mesh::RegStateWire>(assign.regState);
-            ++routeAssignRxCount_;
-            emitDiag(PoleDiagEvent::ROUTE_ASSIGN_RX,
-                     assign.assignedParentId,
-                     selection_.backupParentId,
-                     selection_.hopCount,
-                     selection_.primaryRssi,
-                     assign.regState);
+            const bool validState = (assign.regState <= static_cast<uint8_t>(mesh::RegStateWire::DELETED));
+            if (validState) {
+                const auto prevState = regState_;
+                regState_ = static_cast<mesh::RegStateWire>(assign.regState);
+                if (prevState != mesh::RegStateWire::ACTIVE &&
+                    regState_ == mesh::RegStateWire::ACTIVE) {
+                    lastBeaconMs_ = 0; // Allow immediate POLE_BEACON after activation
+                }
+                ++routeAssignRxCount_;
+                emitDiag(PoleDiagEvent::ROUTE_ASSIGN_RX,
+                         assign.assignedParentId,
+                         selection_.backupParentId,
+                         selection_.hopCount,
+                         selection_.primaryRssi,
+                         assign.regState);
+            }
+
+            const uint64_t replyNextHop = selection_.hasParent ? selection_.primaryParentId : pkt.prevHopId;
+            if (replyNextHop != 0) {
+                mesh::RouteAssignAckPayload ack{};
+                ack.poleId          = selfId_;
+                ack.appliedParentId = selection_.hasParent ? selection_.primaryParentId : assign.assignedParentId;
+                ack.routeEpoch      = assign.epoch;
+                ack.appliedRegState = static_cast<uint8_t>(regState_);
+                ack.hopCount        = selection_.hopCount;
+                ack.routeApplyOk    = validState ? 1 : 0;
+
+                mesh::MeshPacket ackPkt{};
+                ackPkt.msgType     = mesh::MeshMsgType::ROUTE_ASSIGN_ACK;
+                ackPkt.originId    = selfId_;
+                ackPkt.finalDestId = mesh::kGatewayNodeId;
+                ackPkt.prevHopId   = selfId_;
+                ackPkt.nextHopId   = replyNextHop;
+                ackPkt.packetId    = nextPacketId_++;
+                ackPkt.hopCount    = 0;
+                ackPkt.maxHops     = mesh::kMaxMeshHops;
+                if (mesh::encodeRouteAssignAck(ack, ackPkt.payload, sizeof(ackPkt.payload), ackPkt.payloadLen)) {
+                    if (enqueueTx(ackPkt, true)) {
+                        ++routeAssignAckSentCount_;
+                    }
+                }
+            }
         }
         return;
     }
@@ -1696,6 +1752,10 @@ void PoleMeshNode::handleLocalDestination(const mesh::MeshPacket& pkt,
 }
 
 void PoleMeshNode::forwardUpstream(const mesh::MeshPacket& pkt, uint32_t nowMs) {
+    if (regState_ != mesh::RegStateWire::ACTIVE) {
+        ++forwardedBlockedNonActiveCount_;
+        return;
+    }
     if (pkt.hopCount + 1 >= pkt.maxHops) {
         return;
     }
@@ -1742,6 +1802,10 @@ void PoleMeshNode::forwardUpstream(const mesh::MeshPacket& pkt, uint32_t nowMs) 
 }
 
 void PoleMeshNode::forwardDownstream(const mesh::MeshPacket& pkt) {
+    if (regState_ != mesh::RegStateWire::ACTIVE) {
+        ++forwardedBlockedNonActiveCount_;
+        return;
+    }
     if (pkt.hopCount + 1 >= pkt.maxHops) {
         return;
     }
@@ -1824,6 +1888,13 @@ void PoleMeshNode::onReceivePacket(const mesh::MeshPacket& pkt,
     if (pkt.msgType == mesh::MeshMsgType::POLE_BEACON) {
         mesh::PoleBeaconPayload bp;
         if (mesh::decodePoleBeacon(pkt.payload, pkt.payloadLen, bp)) {
+            if (bp.regState != static_cast<uint8_t>(mesh::RegStateWire::ACTIVE)) {
+                ++ineligibleParentRejectCount_;
+                if (neighbors_.removeNeighbor(pkt.originId)) {
+                    evaluateParents(nowMs);
+                }
+                return;
+            }
             neighbors_.observeBeacon(selfId_,
                                      pkt.originId,
                                      bp.parentId,
@@ -1877,10 +1948,42 @@ bool PoleMeshNode::ingestRawFrame(const uint8_t* frame,
     lastRxMs_        = nowMs;
 
     mesh::MeshPacket pkt;
-    if (!frame || len == 0 || !mesh::decodePacket(frame, len, pkt)) {
+    mesh::PacketDecodeDetail detail{};
+    if (!mesh::decodePacketDetailed(frame, len, pkt, &detail)) {
         ++packetDecodeFailCount_;
+        lastDecodeStatus_          = detail.status;
+        lastDecodeObservedVersion_ = detail.observedVersion;
+        lastDecodeObservedMagic_   = detail.observedMagic;
+        switch (detail.status) {
+            case mesh::PacketDecodeStatus::NULL_OR_ZERO_LEN:
+                ++decodeNullOrZeroCount_;
+                break;
+            case mesh::PacketDecodeStatus::TOO_SHORT:
+                ++decodeTooShortCount_;
+                break;
+            case mesh::PacketDecodeStatus::TOO_LONG:
+                ++decodeTooLongCount_;
+                break;
+            case mesh::PacketDecodeStatus::INVALID_MAGIC:
+                ++decodeInvalidMagicCount_;
+                break;
+            case mesh::PacketDecodeStatus::WRONG_PROTOCOL_VERSION:
+                ++wrongProtocolVersionCount_;
+                break;
+            case mesh::PacketDecodeStatus::WRONG_PAYLOAD_LEN:
+                ++decodeWrongPayloadLenCount_;
+                break;
+            case mesh::PacketDecodeStatus::CRC16_FAIL:
+                ++decodeCrc16FailCount_;
+                break;
+            default:
+                break;
+        }
         return false;
     }
+    lastDecodeStatus_          = mesh::PacketDecodeStatus::OK;
+    lastDecodeObservedVersion_ = pkt.version;
+    lastDecodeObservedMagic_   = pkt.magic;
     ++packetDecodeOkCount_;
     onReceivePacket(pkt, rxRssi, rxSnrDb, nowMs);
     return true;
@@ -1938,6 +2041,7 @@ const char* meshMsgTypeToString(uint8_t msgType) {
         case mesh::MeshMsgType::OTA_CHUNK:        return "OTA_CHUNK";
         case mesh::MeshMsgType::OTA_STATUS:       return "OTA_STATUS";
         case mesh::MeshMsgType::OTA_VERIFY_ACK:   return "OTA_VERIFY_ACK";
+        case mesh::MeshMsgType::ROUTE_ASSIGN_ACK: return "ROUTE_ASSIGN_ACK";
         default:                                  return "UNKNOWN";
     }
 }
@@ -1951,21 +2055,34 @@ std::string formatPoleLoraDiagLine(const PoleMeshNode& node, const PoleLoraDiagC
         std::snprintf(ageBuf, sizeof(ageBuf), "NONE");
     }
 
-    char buf[960];
+    const std::string protoCompat = mesh::formatProtocolCompatSummary();
+    char buf[2048];
     std::snprintf(buf,
                   sizeof(buf),
-                  "[PoleLoraDiag] pole_id=%s lora_init=%s "
+                  "[PoleLoraDiag] pole_id=%s fw_version=%s protocol_version=%u protocol_compat=%s lora_init=%s "
                   "pole_pins=NSS:%d,RST:%d,DIO0:%d,SCK:%d,MISO:%d,MOSI:%d "
                   "freq_hz=%ld sf=%u bw_hz=%ld cr=4/%u preamble=%u crc=%s tx_dbm=%u sync_word=0x%02X header=%s "
                   "raw_rx_packet_count=%lu raw_rx_byte_count=%lu packet_decode_ok=%lu packet_decode_fail=%lu "
+                  "wrong_protocol_version_count=%lu invalid_magic_count=%lu wrong_payload_len_count=%lu crc16_fail_count=%lu "
+                  "too_short_count=%lu too_long_count=%lu zero_len_decode_count=%lu last_decode_status=%s "
+                  "packet_size_from_parsePacket=%d available_before_read=%d available_after_read=%d "
+                  "bytes_actually_read=%u bounded_expected_bytes=%u negative_read_count=%lu fifo_drain_count=%lu "
+                  "raw_rssi_register=0x%02X raw_snr_register=%d calculated_rssi=%d calculated_snr=%.2f rssi_zero_flag=%s "
+                  "REG_VERSION=0x%02X REG_OP_MODE=0x%02X REG_IRQ_FLAGS=0x%02X REG_RX_NB_BYTES=%u REG_FIFO_RX_CURRENT_ADDR=0x%02X "
+                  "no_rx_done_count=%lu crc_error_irq_count=%lu zero_byte_packet_count=%lu "
+                  "truncated_spi_fifo_read_count=%lu spi_version_mismatch_count=%lu mode_drift_recovery_count=%lu "
                   "decoded_gateway_beacon_count=%lu gateway_beacon_valid_count=%lu "
                   "gateway_beacon_reject_origin=%lu gateway_beacon_reject_next_hop=%lu "
                   "gateway_beacon_payload_decode_fail=%lu gateway_beacon_rx_count=%lu "
                   "last_rx_rssi=%d last_rx_snr=%.2f last_decoded_msg_type=%s last_rx_ms=%lu "
                   "parent=%s backup_parent=%s parent_rssi=%d parent_snr=%.2f "
                   "parent_age_ms=%s parent_timeout_status=%s "
-                  "discovery_queued_count=%lu route_assign_rx_count=%lu",
+                  "discovery_queued_count=%lu route_assign_rx_count=%lu route_assign_ack_sent_count=%lu "
+                  "ineligible_parent_reject_count=%lu non_active_forward_blocked=%lu",
                   mesh::formatNodeId(node.selfId()).c_str(),
+                  (ctx.fwVersion && ctx.fwVersion[0] != '\0') ? ctx.fwVersion : "UNKNOWN",
+                  static_cast<unsigned>(ctx.protocolVersion),
+                  protoCompat.c_str(),
                   ctx.loraInitialized ? "READY" : "FAILED",
                   static_cast<int>(ctx.pinNss),
                   static_cast<int>(ctx.pinRst),
@@ -1986,6 +2103,37 @@ std::string formatPoleLoraDiagLine(const PoleMeshNode& node, const PoleLoraDiagC
                   static_cast<unsigned long>(node.rawRxByteCount()),
                   static_cast<unsigned long>(node.packetDecodeOkCount()),
                   static_cast<unsigned long>(node.packetDecodeFailCount()),
+                  static_cast<unsigned long>(node.wrongProtocolVersionCount()),
+                  static_cast<unsigned long>(node.decodeInvalidMagicCount()),
+                  static_cast<unsigned long>(node.decodeWrongPayloadLenCount()),
+                  static_cast<unsigned long>(node.decodeCrc16FailCount()),
+                  static_cast<unsigned long>(node.decodeTooShortCount()),
+                  static_cast<unsigned long>(node.decodeTooLongCount()),
+                  static_cast<unsigned long>(node.decodeNullOrZeroCount()),
+                  mesh::packetDecodeStatusToString(node.lastDecodeStatus()),
+                  ctx.sx1278.packetSizeFromParsePacket,
+                  ctx.sx1278.availableBeforeRead,
+                  ctx.sx1278.availableAfterRead,
+                  static_cast<unsigned>(ctx.sx1278.bytesActuallyRead),
+                  static_cast<unsigned>(ctx.sx1278.boundedExpectedBytes),
+                  static_cast<unsigned long>(ctx.sx1278.negativeReadCount),
+                  static_cast<unsigned long>(ctx.sx1278.fifoDrainCount),
+                  static_cast<unsigned>(ctx.sx1278.rawRssiRegister),
+                  static_cast<int>(ctx.sx1278.rawSnrRegister),
+                  static_cast<int>(ctx.sx1278.calculatedRssi),
+                  static_cast<double>(ctx.sx1278.calculatedSnr),
+                  ctx.sx1278.suspiciousRssiZero ? "SUSPICIOUS_ZERO" : "OK",
+                  static_cast<unsigned>(ctx.sx1278.liveRegVersion),
+                  static_cast<unsigned>(ctx.sx1278.liveRegOpMode),
+                  static_cast<unsigned>(ctx.sx1278.liveRegIrqFlags),
+                  static_cast<unsigned>(ctx.sx1278.regRxNbBytes),
+                  static_cast<unsigned>(ctx.sx1278.regFifoRxCurrentAddr),
+                  static_cast<unsigned long>(ctx.sx1278.noRxDoneCount),
+                  static_cast<unsigned long>(ctx.sx1278.crcErrorIrqCount),
+                  static_cast<unsigned long>(ctx.sx1278.zeroBytePacketCount),
+                  static_cast<unsigned long>(ctx.sx1278.truncatedSpiFifoReadCount),
+                  static_cast<unsigned long>(ctx.sx1278.spiVersionMismatchCount),
+                  static_cast<unsigned long>(ctx.sx1278.modeDriftRecoveryCount),
                   static_cast<unsigned long>(node.decodedGatewayBeaconCount()),
                   static_cast<unsigned long>(node.gatewayBeaconValidCount()),
                   static_cast<unsigned long>(node.gatewayBeaconRejectOriginCount()),
@@ -2003,7 +2151,10 @@ std::string formatPoleLoraDiagLine(const PoleMeshNode& node, const PoleLoraDiagC
                   ageBuf,
                   node.parentTimeoutStatus(ctx.nowMs),
                   static_cast<unsigned long>(node.discoveryQueuedCount()),
-                  static_cast<unsigned long>(node.routeAssignRxCount()));
+                  static_cast<unsigned long>(node.routeAssignRxCount()),
+                  static_cast<unsigned long>(node.routeAssignAckSentCount()),
+                  static_cast<unsigned long>(node.ineligibleParentRejectCount()),
+                  static_cast<unsigned long>(node.forwardedBlockedNonActiveCount()));
     return std::string(buf);
 }
 

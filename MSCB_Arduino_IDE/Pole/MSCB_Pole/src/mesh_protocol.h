@@ -44,7 +44,8 @@ enum class MeshMsgType : uint8_t {
     OTA_META         = 0x0F,
     OTA_CHUNK        = 0x10,
     OTA_STATUS       = 0x11,
-    OTA_VERIFY_ACK   = 0x12
+    OTA_VERIFY_ACK   = 0x12,
+    ROUTE_ASSIGN_ACK = 0x13
 };
 
 enum class RegStateWire : uint8_t {
@@ -109,6 +110,15 @@ struct RouteAssignPayload {
     uint8_t  regState         = 0;
     uint64_t assignedParentId = 0;
     uint32_t epoch            = 0;
+};
+
+struct RouteAssignAckPayload {
+    uint64_t poleId          = 0;
+    uint64_t appliedParentId = 0;
+    uint32_t routeEpoch      = 0;
+    uint8_t  appliedRegState = 0;
+    uint8_t  hopCount        = 0xFF;
+    uint8_t  routeApplyOk    = 0; // 1 = accepted/applied, 0 = rejected/invalid
 };
 
 struct MeshPingPayload {
@@ -209,9 +219,56 @@ inline uint32_t seedPacketIdForBootEpoch(uint32_t bootEpoch) {
     return ((bootEpoch & 0xFFFFUL) << 16) + 1UL;
 }
 
+enum class PacketDecodeStatus : uint8_t {
+    OK = 0,
+    NULL_OR_ZERO_LEN,
+    TOO_SHORT,
+    TOO_LONG,
+    INVALID_MAGIC,
+    WRONG_PROTOCOL_VERSION,
+    WRONG_PAYLOAD_LEN,
+    CRC16_FAIL
+};
+
+struct PacketDecodeDetail {
+    PacketDecodeStatus status             = PacketDecodeStatus::NULL_OR_ZERO_LEN;
+    uint16_t           observedMagic      = 0;
+    uint8_t            observedVersion    = 0;
+    uint8_t            observedMsgType    = 0;
+    uint8_t            declaredPayloadLen = 0;
+    size_t             observedFrameLen   = 0;
+    uint16_t           expectedCrc        = 0;
+    uint16_t           actualCrc          = 0;
+};
+
+struct ProtocolCompatInfo {
+    uint16_t magic                    = kPacketMagic;
+    uint8_t  protocolVersion          = kProtocolVersion;
+    uint8_t  maxMsgTypeId             = static_cast<uint8_t>(MeshMsgType::ROUTE_ASSIGN_ACK);
+    uint8_t  headerBytes              = static_cast<uint8_t>(kPacketHeaderBytes);
+    uint8_t  crcBytes                 = static_cast<uint8_t>(kPacketCrcBytes);
+    uint8_t  gatewayBeaconPayloadBytes = 4;
+    uint8_t  gatewayBeaconWireBytes   = 49;
+    uint8_t  heartbeatLegacyBytes     = kHeartbeatLegacyLen;
+    uint8_t  heartbeatExtV1Bytes      = kHeartbeatExtV1Len;
+    uint8_t  routeEnvelopeHeaderBytes = 3;
+    uint8_t  aesKeyBytes              = 16;
+    uint8_t  gcmIvBytes               = 12;
+    uint8_t  gcmTagBytes              = 16;
+    uint8_t  aadBytes                 = 17;
+};
+
+const char* packetDecodeStatusToString(PacketDecodeStatus status);
+ProtocolCompatInfo getProtocolCompatInfo();
+std::string formatProtocolCompatSummary();
+
 // Packet encode/decode (little-endian, bounds & CRC16 checked)
 bool encodePacket(const MeshPacket& pkt, uint8_t* outBuf, size_t maxOutLen, size_t& outLen);
 bool decodePacket(const uint8_t* buf, size_t len, MeshPacket& outPkt);
+bool decodePacketDetailed(const uint8_t* buf,
+                          size_t len,
+                          MeshPacket& outPkt,
+                          PacketDecodeDetail* outDetail = nullptr);
 
 // Payload codecs
 bool encodeGatewayBeacon(const GatewayBeaconPayload& p, uint8_t* out, size_t maxOut, uint8_t& outLen);
@@ -225,6 +282,9 @@ bool decodeDiscoveryReport(const uint8_t* in, size_t len, DiscoveryReportPayload
 
 bool encodeRouteAssign(const RouteAssignPayload& p, uint8_t* out, size_t maxOut, uint8_t& outLen);
 bool decodeRouteAssign(const uint8_t* in, size_t len, RouteAssignPayload& out);
+
+bool encodeRouteAssignAck(const RouteAssignAckPayload& p, uint8_t* out, size_t maxOut, uint8_t& outLen);
+bool decodeRouteAssignAck(const uint8_t* in, size_t len, RouteAssignAckPayload& out);
 
 bool encodeMeshPing(const MeshPingPayload& p, uint8_t* out, size_t maxOut, uint8_t& outLen);
 bool decodeMeshPing(const uint8_t* in, size_t len, MeshPingPayload& out);

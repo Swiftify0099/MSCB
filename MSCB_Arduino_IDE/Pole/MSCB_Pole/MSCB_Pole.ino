@@ -6,10 +6,16 @@
 #include <cstring>
 #include <esp_ota_ops.h>
 
+#include "src/arduino_lora_rx_bus.h"
 #include "src/lora_radio_config.h"
 #include "src/mesh_protocol.h"
 #include "src/pole_mesh_node.h"
 #include "src/pole_pins.h"
+#include "src/sx1278_rx_diag.h"
+
+#ifndef MSCB_FW_VERSION
+#define MSCB_FW_VERSION "5.0.0-phase5"
+#endif
 
 #if !defined(MSCB_NATIVE_TEST) && defined(__has_include)
 #if __has_include("pole_secrets.h")
@@ -18,7 +24,7 @@
 #endif
 
 #ifndef MSCB_MESH_AES_KEY_HEX
-#define MSCB_MESH_AES_KEY_HEX "1234567890abcdef1234567890abcdef"
+#define MSCB_MESH_AES_KEY_HEX ""
 #endif
 
 namespace {
@@ -70,8 +76,10 @@ uint32_t gLastSecRejectLogMs = 0;
 uint32_t gLastAckDiagLogMs = 0;
 uint32_t gLastRelayCmdDiagLogMs = 0;
 uint32_t gLastRxDecodeFailLogMs = 0;
+uint32_t gLastRxIrqOrFifoLogMs = 0;
 uint32_t gLastGwBeaconRejectLogMs = 0;
 uint32_t gLastLoggedBeaconRejectTotal = 0;
+mscb::lora::Sx1278RxDiagState gPoleSx1278Diag{};
 uint32_t gLastDiagCmdId = 0;
 uint32_t gLastDiagSeq = 0;
 char     gLastDiagAuth[24] = "";
@@ -103,6 +111,9 @@ mscb::pole::PoleLoraDiagContext buildPoleLoraDiagContext(uint32_t nowMs) {
     ctx.syncWord          = rf.syncWord;
     ctx.implicitHeader    = rf.implicitHeader;
     ctx.nowMs             = nowMs;
+    ctx.protocolVersion   = mscb::mesh::kProtocolVersion;
+    ctx.fwVersion         = MSCB_FW_VERSION;
+    ctx.sx1278            = gPoleSx1278Diag;
     return ctx;
 }
 
@@ -780,8 +791,8 @@ void pollSerialProvisioning() {
                                   : mscb::security::NonceManager::statusToString(nonceSt)));
 
                 Serial.printf(
-                    "[PoleConfig] id=%s dio0_gpio=%d relay_gpio=%d relay_polarity=%s relay_init=%s "
-                    "relay_readback=%s parent=%s backup=%s hops=%u\n"
+                    "[PoleConfig] id=%s fw_version=%s proto_ver=%u dio0_gpio=%d relay_gpio=%d relay_polarity=%s relay_init=%s "
+                    "relay_readback=%s relay_boot_restore=%s(%s) parent=%s backup=%s hops=%u\n"
                     "[PoleSec] id=%s %s KEY_FINGERPRINT=%s %s NONCE_FAILURE_REASON=%s\n"
                     "[PoleStats] id=%s last_exec_seq=%lu last_cmd_id=%lu tx_q=%u/%u pending_ack_q=%u/%u "
                     "cmd_rx=%lu auth_fail=%lu exec_ok=%lu exec_fail=%lu ack_seal_fail=%lu "
@@ -792,11 +803,17 @@ void pollSerialProvisioning() {
                     "Y(gpio%d):st=%u(%s) dV=%u mean=%.1f min=%u max=%u n=%u win=%lums | "
                     "B(gpio%d):st=%u(%s) dV=%u mean=%.1f min=%u max=%u n=%u win=%lums | wins_ok=%lu wins_rej=%lu def=%lu\n",
                     mscb::mesh::formatNodeId(gNode->selfId()).c_str(),
+                    MSCB_FW_VERSION,
+                    static_cast<unsigned>(mscb::mesh::kProtocolVersion),
                     static_cast<int>(mscb::pole::kConfigurablePoleLoraPins.dio0),
                     gNode->relay().pin(),
                     mscb::pole::RelayDriver::polarityToString(gNode->relay().polarity()),
                     initStr,
                     rbStr,
+                    gNode->bootRelayRestoreFailed()
+                        ? "FAILED"
+                        : (gNode->bootRelayRestoreAttempted() ? "OK" : "SKIPPED"),
+                    gNode->bootRelayRestoreReason(),
                     gNode->hasParent() ? mscb::mesh::formatNodeId(gNode->primaryParentId()).c_str() : "NONE",
                     gNode->backupParentId() ? mscb::mesh::formatNodeId(gNode->backupParentId()).c_str() : "NONE",
                     static_cast<unsigned>(gNode->hopCount()),
@@ -1048,8 +1065,18 @@ void setup() {
     gNode->setNonceStore(&gPoleNonceStore);
     gNode->setOtaSessionStore(&gOtaSessionStore);
 
+    const esp_partition_t* runPart = esp_ota_get_running_partition();
+    const char* partLabel = (runPart && runPart->label[0] != '\0') ? runPart->label : "unknown";
+    const unsigned long partAddr = runPart ? static_cast<unsigned long>(runPart->address) : 0UL;
+
     Serial.printf("Pole %s | ====================================================\n", selfIdStr());
     Serial.printf("Pole %s | MSCB Smart Street Light Pole (%s)\n", selfIdStr(), MSCB_FW_VERSION);
+    Serial.printf("Pole %s | Build: %s %s | Slot: %s (0x%06lX)\n",
+                  selfIdStr(),
+                  __DATE__,
+                  __TIME__,
+                  partLabel,
+                  partAddr);
 
     const bool zmptPinsValid =
         mscb::pole::validatePoleZmptPins(mscb::pole::kConfigurablePoleZmptPins) &&
@@ -1126,9 +1153,13 @@ void setup() {
         Serial.printf("Pole %s | [PoleRelay] Relay polarity UNCONFIRMED — GPIO 26 kept disabled. After inspecting hardware, set via Serial: SET_RELAY_POLARITY ACTIVE_LOW | ACTIVE_HIGH\n",
                       selfIdStr());
     }
-    Serial.printf("Pole %s | Restored: DesiredRelay=%d | SchedEnabled=%s | LastSEQ=%lu\n",
+    Serial.printf("Pole %s | Restored: DesiredRelay=%d | RelayBootRestore=%s(%s) | SchedEnabled=%s | LastSEQ=%lu\n",
                   selfIdStr(),
                   gNode->desiredRelayOn(),
+                  gNode->bootRelayRestoreFailed()
+                      ? "FAILED"
+                      : (gNode->bootRelayRestoreAttempted() ? "OK" : "SKIPPED"),
+                  gNode->bootRelayRestoreReason(),
                   gNode->scheduler().schedule().enabled ? "YES" : "NO",
                   static_cast<unsigned long>(gNode->lastExecutedSeq()));
     Serial.printf("Pole %s | ====================================================\n", selfIdStr());
@@ -1169,41 +1200,78 @@ void loop() {
         return;
     }
 
+    mscb::lora::ArduinoSx1278RxBus rxBus(mscb::pole::kConfigurablePoleLoraPins.nss);
     constexpr size_t kMaxRxFramesPerLoop = 8;
-    size_t rxFrames = 0;
-    int packetSize = LoRa.parsePacket();
-    while (packetSize > 0 && rxFrames < kMaxRxFramesPerLoop) {
-        ++rxFrames;
+    for (size_t rxFrames = 0; rxFrames < kMaxRxFramesPerLoop; ++rxFrames) {
         uint8_t buf[255];
-        const int boundedSize = (packetSize > static_cast<int>(sizeof(buf)))
-            ? static_cast<int>(sizeof(buf))
-            : packetSize;
         size_t len = 0;
-        // Check LoRa.available() > 0 and bound by packetSize so SPI glitches never hang on negative counts.
-        while (static_cast<int>(len) < boundedSize && LoRa.available() > 0) {
-            const int b = LoRa.read();
-            if (b < 0) {
+        const mscb::lora::Sx1278PollOutcome outcome =
+            mscb::lora::pollSx1278OneFrame(rxBus, buf, sizeof(buf), len, gPoleSx1278Diag);
+
+        if (outcome == mscb::lora::Sx1278PollOutcome::NO_RX_DONE) {
+            break;
+        }
+        if (outcome == mscb::lora::Sx1278PollOutcome::SPI_VERSION_MISMATCH ||
+            outcome == mscb::lora::Sx1278PollOutcome::CRC_ERROR_IRQ ||
+            outcome == mscb::lora::Sx1278PollOutcome::ZERO_BYTE_PACKET ||
+            outcome == mscb::lora::Sx1278PollOutcome::TRUNCATED_FIFO_READ) {
+            if (gLastRxIrqOrFifoLogMs == 0 || (now - gLastRxIrqOrFifoLogMs >= 5000UL)) {
+                gLastRxIrqOrFifoLogMs = now;
+                Serial.printf(
+                    "[PoleLoRa] id=%s WARNING: SX1278 RX event=%s reg_ver=0x%02X op_mode=0x%02X irq=0x%02X "
+                    "rx_nb=%u fifo_addr=0x%02X parse=%d avail_pre=%d read=%u bounded=%u avail_post=%d "
+                    "raw_rssi=0x%02X raw_snr=%d rssi=%d snr=%.2f crc_irq=%lu zero_pkt=%lu trunc_fifo=%lu ver_err=%lu\n",
+                    selfIdStr(),
+                    mscb::lora::sx1278PollOutcomeToString(outcome),
+                    static_cast<unsigned>(gPoleSx1278Diag.regVersion),
+                    static_cast<unsigned>(gPoleSx1278Diag.regOpMode),
+                    static_cast<unsigned>(gPoleSx1278Diag.regIrqFlags),
+                    static_cast<unsigned>(gPoleSx1278Diag.regRxNbBytes),
+                    static_cast<unsigned>(gPoleSx1278Diag.regFifoRxCurrentAddr),
+                    gPoleSx1278Diag.packetSizeFromParsePacket,
+                    gPoleSx1278Diag.availableBeforeRead,
+                    static_cast<unsigned>(gPoleSx1278Diag.bytesActuallyRead),
+                    static_cast<unsigned>(gPoleSx1278Diag.boundedExpectedBytes),
+                    gPoleSx1278Diag.availableAfterRead,
+                    static_cast<unsigned>(gPoleSx1278Diag.rawRssiRegister),
+                    static_cast<int>(gPoleSx1278Diag.rawSnrRegister),
+                    static_cast<int>(gPoleSx1278Diag.calculatedRssi),
+                    static_cast<double>(gPoleSx1278Diag.calculatedSnr),
+                    static_cast<unsigned long>(gPoleSx1278Diag.crcErrorIrqCount),
+                    static_cast<unsigned long>(gPoleSx1278Diag.zeroBytePacketCount),
+                    static_cast<unsigned long>(gPoleSx1278Diag.truncatedSpiFifoReadCount),
+                    static_cast<unsigned long>(gPoleSx1278Diag.spiVersionMismatchCount));
+            }
+            if (outcome == mscb::lora::Sx1278PollOutcome::SPI_VERSION_MISMATCH) {
                 break;
             }
-            buf[len++] = static_cast<uint8_t>(b);
+            continue;
         }
-        for (int drain = 0; drain < 255 && LoRa.available() > 0; ++drain) {
-            if (LoRa.read() < 0) {
-                break;
-            }
-        }
-        const int16_t rssi = static_cast<int16_t>(LoRa.packetRssi());
-        const float snr    = LoRa.packetSnr();
+
+        const int16_t rssi = gPoleSx1278Diag.calculatedRssi;
+        const float snr    = gPoleSx1278Diag.calculatedSnr;
 
         if (!gNode->ingestRawFrame(buf, len, rssi, snr, now)) {
             if (gLastRxDecodeFailLogMs == 0 || (now - gLastRxDecodeFailLogMs >= 5000UL)) {
                 gLastRxDecodeFailLogMs = now;
-                Serial.printf("[PoleLoRa] id=%s WARNING: Raw RX frame decode failed (bytes=%u, rssi=%d, snr=%.2f, total_fail=%lu).\n",
-                              selfIdStr(),
-                              static_cast<unsigned>(len),
-                              static_cast<int>(rssi),
-                              static_cast<double>(snr),
-                              static_cast<unsigned long>(gNode->packetDecodeFailCount()));
+                Serial.printf(
+                    "[PoleLoRa] id=%s WARNING: Raw RX frame decode failed status=%s obs_ver=%u(local=%u) "
+                    "obs_magic=0x%04X bytes=%u parse=%d raw_rssi=0x%02X rssi=%d snr=%.2f "
+                    "reg_ver=0x%02X irq=0x%02X rx_nb=%u total_fail=%lu\n",
+                    selfIdStr(),
+                    mscb::mesh::packetDecodeStatusToString(gNode->lastDecodeStatus()),
+                    static_cast<unsigned>(gNode->lastDecodeObservedVersion()),
+                    static_cast<unsigned>(mscb::mesh::kProtocolVersion),
+                    static_cast<unsigned>(gNode->lastDecodeObservedMagic()),
+                    static_cast<unsigned>(len),
+                    gPoleSx1278Diag.packetSizeFromParsePacket,
+                    static_cast<unsigned>(gPoleSx1278Diag.rawRssiRegister),
+                    static_cast<int>(rssi),
+                    static_cast<double>(snr),
+                    static_cast<unsigned>(gPoleSx1278Diag.regVersion),
+                    static_cast<unsigned>(gPoleSx1278Diag.regIrqFlags),
+                    static_cast<unsigned>(gPoleSx1278Diag.regRxNbBytes),
+                    static_cast<unsigned long>(gNode->packetDecodeFailCount()));
             }
         }
         const uint32_t rejectTotal =
@@ -1220,7 +1288,6 @@ void loop() {
                           static_cast<unsigned long>(gNode->gatewayBeaconRejectNextHopCount()),
                           static_cast<unsigned long>(gNode->gatewayBeaconPayloadDecodeFailCount()));
         }
-        packetSize = (rxFrames < kMaxRxFramesPerLoop) ? LoRa.parsePacket() : 0;
     }
 
     // Non-blocking interleaved 3-phase ZMPT101B ADC1 sampler (~500 us per step)

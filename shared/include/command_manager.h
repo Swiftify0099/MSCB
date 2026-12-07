@@ -82,7 +82,9 @@ struct EnqueueBatchResult {
     uint32_t batchId = 0;
     size_t   queuedCount = 0;
     size_t   supersededCount = 0;
+    size_t   rejectedQueueFullCount = 0;
     std::vector<uint32_t> commandIds;
+    std::vector<uint64_t> rejectedPoleIds;
 };
 
 class ICommandIdStore {
@@ -129,6 +131,7 @@ private:
 
 class CommandManager {
 public:
+    static constexpr size_t   kMaxActiveCommands   = 64;
     static constexpr size_t   kMaxHistoryEntries   = 64;
     static constexpr uint32_t kDefaultAckTimeoutMs = 8000;
     static constexpr uint8_t  kDefaultMaxAttempts  = 3;
@@ -138,6 +141,8 @@ public:
     uint32_t nextCommandId() const { return nextCommandId_; }
     uint32_t reservedCommandIdWatermark() const { return reservedCommandIdWatermark_; }
     uint32_t commandIdSaveFailCount() const { return commandIdSaveFailCount_; }
+    size_t activeCount() const { return activeRecords_.size(); }
+    size_t historyCount() const { return historyRecords_.size(); }
 
     static uint32_t calculateAttemptTimeoutMs(uint8_t hopCount,
                                               const lora::LoRaRadioConfig& cfg = lora::kActiveRadioConfig);
@@ -204,11 +209,13 @@ private:
     uint32_t commandIdSaveFailCount_     = 0;
     ICommandIdStore* cmdIdStore_         = nullptr;
     std::vector<SeqEntry> seqTable_;
-    std::vector<PoleCommandRecord> records_;
+    std::vector<PoleCommandRecord> activeRecords_;
+    std::vector<PoleCommandRecord> historyRecords_;
 
     void ensureCommandIdBlockReserved();
     uint32_t allocateNextSeq(uint64_t poleId);
     size_t supersedePendingForTarget(uint64_t targetPoleId, uint32_t nowMs);
+    void moveActiveToHistory(size_t activeIdx);
     void trimHistoryIfNeeded();
 };
 

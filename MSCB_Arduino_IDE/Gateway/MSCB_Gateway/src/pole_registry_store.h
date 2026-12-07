@@ -42,8 +42,20 @@ public:
                                uint32_t epochSec,
                                std::string& outError);
 
+    bool markPendingNoticeQueued(uint64_t poleId, bool queued, const std::string& failureReason = "");
+    bool recordPendingNoticeResult(uint64_t poleId, bool delivered, const std::string& failureReason = "");
+    bool markRedetectNoticeQueued(uint64_t poleId, bool queued, const std::string& failureReason = "");
+    bool recordRedetectNoticeResult(uint64_t poleId, bool delivered, const std::string& failureReason = "");
     bool markPendingNotified(uint64_t poleId);
     bool markRedetectNotified(uint64_t poleId);
+    bool updateRouteAssignLifecycle(uint64_t poleId,
+                                    RouteAssignStatus st,
+                                    uint32_t routeEpoch,
+                                    uint32_t nowMs,
+                                    uint8_t attempts,
+                                    const std::string& failureReason,
+                                    bool unresolved,
+                                    bool persistToFlash = false);
 
     std::vector<PoleRecord> snapshotAll() const;
     std::vector<PoleRecord> snapshotByState(PoleRegState state) const;

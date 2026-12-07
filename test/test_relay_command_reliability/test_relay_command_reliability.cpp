@@ -453,6 +453,9 @@ void test_ack_queue_full_retention_and_parent_unavailable() {
     p1.setNonceStore(&p1Nonce);
     p2.setNonceStore(&p2Nonce);
     p2QFull.setNonceStore(&p2QFullNonce);
+    p1.setPersistedRegState(mesh::RegStateWire::ACTIVE);
+    p2.setPersistedRegState(mesh::RegStateWire::ACTIVE);
+    p2QFull.setPersistedRegState(mesh::RegStateWire::ACTIVE);
     TEST_ASSERT_TRUE(p1.provisionNewMeshKeyHex(kSharedKeyHex, 1));
     TEST_ASSERT_TRUE(p2.provisionNewMeshKeyHex(kSharedKeyHex, 1));
     TEST_ASSERT_TRUE(p2QFull.provisionNewMeshKeyHex(kSharedKeyHex, 1));
@@ -556,6 +559,8 @@ void test_multihop_ack_forwarding_and_gateway_validation() {
     pole::PoleMeshNode p2(kPole2Id);
     p1.setNonceStore(&p1Nonce);
     p2.setNonceStore(&p2Nonce);
+    p1.setPersistedRegState(mesh::RegStateWire::ACTIVE);
+    p2.setPersistedRegState(mesh::RegStateWire::ACTIVE);
     TEST_ASSERT_TRUE(p1.provisionNewMeshKeyHex(kSharedKeyHex, 1));
     TEST_ASSERT_TRUE(p2.provisionNewMeshKeyHex(kSharedKeyHex, 1));
     p2.relay().setConfig(26, pole::RelayPolarity::ACTIVE_HIGH);
@@ -812,6 +817,10 @@ void test_pole_tx_fail_backup_parent_and_intermediate_queue_full_3hop() {
     p1b.setNonceStore(&p1bNonce);
     p2.setNonceStore(&p2Nonce);
     p3.setNonceStore(&p3Nonce);
+    p1.setPersistedRegState(mesh::RegStateWire::ACTIVE);
+    p1b.setPersistedRegState(mesh::RegStateWire::ACTIVE);
+    p2.setPersistedRegState(mesh::RegStateWire::ACTIVE);
+    p3.setPersistedRegState(mesh::RegStateWire::ACTIVE);
     TEST_ASSERT_TRUE(p1.provisionNewMeshKeyHex(kSharedKeyHex, 1));
     TEST_ASSERT_TRUE(p1b.provisionNewMeshKeyHex(kSharedKeyHex, 1));
     TEST_ASSERT_TRUE(p2.provisionNewMeshKeyHex(kSharedKeyHex, 1));

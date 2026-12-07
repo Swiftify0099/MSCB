@@ -694,6 +694,36 @@ void test_pole_identity_stability_and_independent_two_pole_diagnostics() {
     TEST_ASSERT_TRUE(sawB);
 }
 
+void test_wifi_source_diagnostics_and_clear_commands() {
+    TEST_ASSERT_EQUAL_STRING("CLEAR_WIFI", classifySerialCommandVerb("CLEAR_WIFI").c_str());
+    TEST_ASSERT_EQUAL_STRING("CLEAR_CONFIG", classifySerialCommandVerb("CLEAR_CONFIG").c_str());
+
+    GatewayConfig cfg{};
+    cfg.gatewayId = "GW-AABBCCDDEEFF";
+    TEST_ASSERT_EQUAL_STRING("UNSET", cfg.wifiCredSource.c_str());
+    const std::string unsetLine = formatProvisionConfigLine(cfg);
+    TEST_ASSERT_TRUE(unsetLine.find("ssid=<unset>") != std::string::npos);
+    TEST_ASSERT_TRUE(unsetLine.find("wifi_source=UNSET") != std::string::npos);
+
+    cfg.wifiSsid = "OfficeNet";
+    cfg.wifiPassword = "SuperSecretPassword123";
+    cfg.wifiCredSource = "NVS_PERSISTED";
+    const std::string nvsLine = formatProvisionConfigLine(cfg);
+    TEST_ASSERT_TRUE(nvsLine.find("ssid=OfficeNet") != std::string::npos);
+    TEST_ASSERT_TRUE(nvsLine.find("wifi_source=NVS_PERSISTED") != std::string::npos);
+    TEST_ASSERT_TRUE(nvsLine.find("SuperSecretPassword123") == std::string::npos);
+
+    ConsoleCapture cap;
+    GatewaySerialConsole console;
+    console.setConfig(&cfg);
+    console.setOutputCallback(&ConsoleCapture::onOutput, &cap);
+    console.dispatchLine("CLEAR_WIFI");
+    const std::string joined = cap.joined();
+    TEST_ASSERT_TRUE(joined.find("cmd=CLEAR_WIFI") != std::string::npos);
+    TEST_ASSERT_TRUE(joined.find("CLEAR_WIFI") != std::string::npos);
+    TEST_ASSERT_TRUE(joined.find("CLEAR_CONFIG") != std::string::npos);
+}
+
 int main(int argc, char** argv) {
     UNITY_BEGIN();
     RUN_TEST(test_serial_parser_lf_crlf_empty_and_partial);
@@ -701,5 +731,6 @@ int main(int argc, char** argv) {
     RUN_TEST(test_gateway_loop_services_show_config_while_halted_in_ota_failure);
     RUN_TEST(test_gateway_show_config_works_without_lora_or_telegram_and_redacts_secrets);
     RUN_TEST(test_pole_identity_stability_and_independent_two_pole_diagnostics);
+    RUN_TEST(test_wifi_source_diagnostics_and_clear_commands);
     return UNITY_END();
 }

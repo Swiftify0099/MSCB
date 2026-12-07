@@ -1,6 +1,7 @@
 #include "pole_registry.h"
 
 #include <algorithm>
+#include "telegram_paginator.h"
 #include <cctype>
 
 namespace mscb {
@@ -265,12 +266,18 @@ DiscoveryOutcome PoleRegistry::onDiscoveryReport(const mesh::DiscoveryReportPayl
 bool PoleRegistry::validateNameAndLocation(const std::string& name,
                                            const std::string& location,
                                            std::string& outError) const {
-    if (name.empty() || name.size() > kMaxPoleNameLen) {
-        outError = "Pole Name must be 1-32 characters.";
+    if (!telegram::TelegramPaginator::isValidUtf8(name) ||
+        name.empty() ||
+        telegram::TelegramPaginator::utf8CharCount(name) > kMaxPoleNameLen ||
+        name.size() > kMaxPoleNameBytes) {
+        outError = "Pole Name must be 1-32 valid UTF-8 characters.";
         return false;
     }
-    if (location.empty() || location.size() > kMaxPoleLocationLen) {
-        outError = "Pole Location must be 1-48 characters.";
+    if (!telegram::TelegramPaginator::isValidUtf8(location) ||
+        location.empty() ||
+        telegram::TelegramPaginator::utf8CharCount(location) > kMaxPoleLocationLen ||
+        location.size() > kMaxPoleLocationBytes) {
+        outError = "Pole Location must be 1-48 valid UTF-8 characters.";
         return false;
     }
     for (unsigned char ch : name) {
@@ -358,15 +365,20 @@ bool PoleRegistry::registerPendingPole(uint64_t poleId,
         return false;
     }
 
-    rec->name               = name;
-    rec->location           = location;
-    rec->parentId           = selectedParentId;
-    rec->state              = PoleRegState::ACTIVE;
-    rec->registeredEpochSec = epochSec;
-    rec->deletedEpochSec    = 0;
-    rec->redetectedAfterDelete = false;
-    rec->pendingNotified       = false;
-    rec->redetectNotified      = false;
+    rec->name                          = name;
+    rec->location                      = location;
+    rec->parentId                      = selectedParentId;
+    rec->state                         = PoleRegState::ACTIVE;
+    rec->registeredEpochSec            = epochSec;
+    rec->deletedEpochSec               = 0;
+    rec->redetectedAfterDelete         = false;
+    rec->pendingNotified               = false;
+    rec->redetectNotified              = false;
+    rec->pendingNoticeQueued           = false;
+    rec->redetectNoticeQueued          = false;
+    rec->routeAssignStatus             = RouteAssignStatus::QUEUED;
+    rec->pendingRouteAssignUnresolved  = true;
+    rec->routeAssignLastFailure        = "NONE";
     return true;
 }
 
@@ -390,11 +402,20 @@ bool PoleRegistry::deletePole(uint64_t poleId, uint32_t epochSec, std::string& o
         return false;
     }
 
-    rec->state                 = PoleRegState::DELETED;
-    rec->deletedEpochSec       = epochSec;
-    rec->redetectedAfterDelete = false;
-    rec->pendingNotified       = false;
-    rec->redetectNotified      = false;
+    rec->state                           = PoleRegState::DELETED;
+    rec->deletedEpochSec                 = epochSec;
+    rec->redetectedAfterDelete           = false;
+    rec->pendingNotified                 = false;
+    rec->redetectNotified                = false;
+    rec->pendingNoticeQueued             = false;
+    rec->redetectNoticeQueued            = false;
+    rec->redetectNoticeDeliveryAttempted = false;
+    rec->redetectNoticeDelivered         = false;
+    rec->redetectNoticeLastFailure       = "NONE";
+    rec->redetectNoticeRetryCount        = 0;
+    rec->routeAssignStatus               = RouteAssignStatus::QUEUED;
+    rec->pendingRouteAssignUnresolved    = true;
+    rec->routeAssignLastFailure          = "NONE";
     return true;
 }
 
@@ -429,13 +450,18 @@ bool PoleRegistry::restoreDeletedPole(uint64_t poleId, uint32_t epochSec, std::s
         return false;
     }
 
-    rec->parentId              = targetParent;
-    rec->state                 = PoleRegState::ACTIVE;
-    rec->registeredEpochSec    = epochSec;
-    rec->deletedEpochSec       = 0;
-    rec->redetectedAfterDelete = false;
-    rec->pendingNotified       = false;
-    rec->redetectNotified      = false;
+    rec->parentId                      = targetParent;
+    rec->state                         = PoleRegState::ACTIVE;
+    rec->registeredEpochSec            = epochSec;
+    rec->deletedEpochSec               = 0;
+    rec->redetectedAfterDelete         = false;
+    rec->pendingNotified               = false;
+    rec->redetectNotified              = false;
+    rec->pendingNoticeQueued           = false;
+    rec->redetectNoticeQueued          = false;
+    rec->routeAssignStatus             = RouteAssignStatus::QUEUED;
+    rec->pendingRouteAssignUnresolved  = true;
+    rec->routeAssignLastFailure        = "NONE";
     return true;
 }
 
@@ -465,28 +491,126 @@ bool PoleRegistry::reregisterDeletedPole(uint64_t poleId,
         return false;
     }
 
-    rec->name                  = name;
-    rec->location              = location;
-    rec->parentId              = selectedParentId;
-    rec->state                 = PoleRegState::ACTIVE;
-    rec->registeredEpochSec    = epochSec;
-    rec->deletedEpochSec       = 0;
-    rec->redetectedAfterDelete = false;
-    rec->redetectNotified      = false;
+    rec->name                          = name;
+    rec->location                      = location;
+    rec->parentId                      = selectedParentId;
+    rec->state                         = PoleRegState::ACTIVE;
+    rec->registeredEpochSec            = epochSec;
+    rec->deletedEpochSec               = 0;
+    rec->redetectedAfterDelete         = false;
+    rec->pendingNotified               = false;
+    rec->redetectNotified              = false;
+    rec->pendingNoticeQueued           = false;
+    rec->redetectNoticeQueued          = false;
+    rec->routeAssignStatus             = RouteAssignStatus::QUEUED;
+    rec->pendingRouteAssignUnresolved  = true;
+    rec->routeAssignLastFailure        = "NONE";
+    return true;
+}
+
+bool PoleRegistry::markPendingNoticeQueued(uint64_t poleId,
+                                           bool queued,
+                                           const std::string& failureReason) {
+    PoleRecord* rec = findMutable(poleId);
+    if (!rec) return false;
+    rec->pendingNoticeQueued = queued;
+    if (!queued && !failureReason.empty()) {
+        rec->pendingNoticeLastFailure = failureReason;
+    }
+    return true;
+}
+
+bool PoleRegistry::recordPendingNoticeResult(uint64_t poleId,
+                                             bool delivered,
+                                             const std::string& failureReason) {
+    PoleRecord* rec = findMutable(poleId);
+    if (!rec) return false;
+    rec->pendingNoticeDeliveryAttempted = true;
+    rec->pendingNoticeQueued            = false;
+    if (delivered) {
+        rec->pendingNoticeDelivered   = true;
+        rec->pendingNotified          = true;
+        rec->pendingNoticeLastFailure = "NONE";
+    } else {
+        ++rec->pendingNoticeRetryCount;
+        rec->pendingNoticeLastFailure = failureReason.empty() ? "TELEGRAM_SEND_FAILED" : failureReason;
+    }
+    return true;
+}
+
+bool PoleRegistry::markRedetectNoticeQueued(uint64_t poleId,
+                                            bool queued,
+                                            const std::string& failureReason) {
+    PoleRecord* rec = findMutable(poleId);
+    if (!rec) return false;
+    rec->redetectNoticeQueued = queued;
+    if (!queued && !failureReason.empty()) {
+        rec->redetectNoticeLastFailure = failureReason;
+    }
+    return true;
+}
+
+bool PoleRegistry::recordRedetectNoticeResult(uint64_t poleId,
+                                              bool delivered,
+                                              const std::string& failureReason) {
+    PoleRecord* rec = findMutable(poleId);
+    if (!rec) return false;
+    rec->redetectNoticeDeliveryAttempted = true;
+    rec->redetectNoticeQueued            = false;
+    if (delivered) {
+        rec->redetectNoticeDelivered   = true;
+        rec->redetectNotified          = true;
+        rec->redetectNoticeLastFailure = "NONE";
+    } else {
+        ++rec->redetectNoticeRetryCount;
+        rec->redetectNoticeLastFailure = failureReason.empty() ? "TELEGRAM_SEND_FAILED" : failureReason;
+    }
     return true;
 }
 
 bool PoleRegistry::markPendingNotified(uint64_t poleId) {
-    PoleRecord* rec = findMutable(poleId);
-    if (!rec) return false;
-    rec->pendingNotified = true;
-    return true;
+    return recordPendingNoticeResult(poleId, true, "");
 }
 
 bool PoleRegistry::markRedetectNotified(uint64_t poleId) {
+    return recordRedetectNoticeResult(poleId, true, "");
+}
+
+const char* PoleRegistry::routeAssignStatusToString(RouteAssignStatus st) {
+    switch (st) {
+        case RouteAssignStatus::NONE:                  return "NONE";
+        case RouteAssignStatus::QUEUED:                return "QUEUED";
+        case RouteAssignStatus::LOCAL_TX_OK:           return "LOCAL_TX_OK";
+        case RouteAssignStatus::LOCAL_TX_FAIL:         return "LOCAL_TX_FAIL";
+        case RouteAssignStatus::DESTINATION_CONFIRMED: return "DESTINATION_CONFIRMED";
+        case RouteAssignStatus::TIMED_OUT:             return "TIMED_OUT";
+        case RouteAssignStatus::QUEUE_FULL_REJECTED:   return "QUEUE_FULL_REJECTED";
+        case RouteAssignStatus::BUILD_FAILED:          return "BUILD_FAILED";
+        default:                                       return "UNKNOWN";
+    }
+}
+
+bool PoleRegistry::updateRouteAssignLifecycle(uint64_t poleId,
+                                              RouteAssignStatus st,
+                                              uint32_t routeEpoch,
+                                              uint32_t nowMs,
+                                              uint8_t attempts,
+                                              const std::string& failureReason,
+                                              bool unresolved) {
     PoleRecord* rec = findMutable(poleId);
     if (!rec) return false;
-    rec->redetectNotified = true;
+    rec->routeAssignStatus            = st;
+    if (routeEpoch != 0) {
+        rec->routeEpoch = routeEpoch;
+    }
+    if (st == RouteAssignStatus::LOCAL_TX_OK || st == RouteAssignStatus::LOCAL_TX_FAIL) {
+        rec->lastRouteAssignTxMs = nowMs;
+    } else if (st == RouteAssignStatus::DESTINATION_CONFIRMED) {
+        rec->lastRouteAssignAckMs = nowMs;
+    }
+    rec->routeAssignTxAttempts        = attempts;
+    rec->routeAssignLastFailure       = failureReason.empty() ? "NONE" : failureReason;
+    rec->pendingRouteAssignUnresolved = unresolved;
     return true;
 }
 

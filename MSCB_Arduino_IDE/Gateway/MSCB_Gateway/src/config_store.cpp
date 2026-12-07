@@ -210,6 +210,8 @@ std::string classifySerialCommandVerb(const std::string& trimmedLine) {
     if (trimmedLine == "SHOW_CONFIG") return "SHOW_CONFIG";
     if (trimmedLine == "SHOW_RELAY_DIAG") return "SHOW_RELAY_DIAG";
     if (trimmedLine == "SHOW_LORA_DIAG") return "SHOW_LORA_DIAG";
+    if (trimmedLine == "CLEAR_WIFI") return "CLEAR_WIFI";
+    if (trimmedLine == "CLEAR_CONFIG") return "CLEAR_CONFIG";
     if (startsWithPrefix(trimmedLine, "SET_WIFI ") || trimmedLine == "SET_WIFI") return "SET_WIFI";
     if (startsWithPrefix(trimmedLine, "SET_TOKEN ") || trimmedLine == "SET_TOKEN") return "SET_TOKEN";
     if (startsWithPrefix(trimmedLine, "SET_ADMIN ") || trimmedLine == "SET_ADMIN") return "SET_ADMIN";
@@ -245,12 +247,14 @@ std::string formatProvisionConfigLine(const GatewayConfig& cfg) {
     const std::string fp = cfg.hasMeshKey()
         ? security::computeKeyFingerprintFromHex(cfg.meshAesKeyHex)
         : "NONE";
-    char buf[384];
+    const char* wifiSource = cfg.wifiCredSource.empty() ? "UNSET" : cfg.wifiCredSource.c_str();
+    char buf[448];
     std::snprintf(buf,
                   sizeof(buf),
-                  "[Provision] gw_id=%s ssid=%s pass=%s tg_token=%s tg_admin=%s mesh_key=%s %s KEY_FINGERPRINT=%s",
+                  "[Provision] gw_id=%s ssid=%s wifi_source=%s pass=%s tg_token=%s tg_admin=%s mesh_key=%s %s KEY_FINGERPRINT=%s",
                   cfg.gatewayId.empty() ? "<unset>" : cfg.gatewayId.c_str(),
                   cfg.wifiSsid.empty() ? "<unset>" : cfg.wifiSsid.c_str(),
+                  wifiSource,
                   redactSecret(cfg.wifiPassword).c_str(),
                   redactSecret(cfg.telegramBotToken).c_str(),
                   cfg.telegramAdminChatId.empty() ? "<unset>" : cfg.telegramAdminChatId.c_str(),
@@ -450,10 +454,12 @@ void GatewayBeaconScheduler::recordTxResult(bool txOk,
 }
 
 std::string formatGatewayLoraDiagLine(const GatewayRuntimeDiagSnapshot& snap) {
-    char buf[960];
+    const std::string protoCompat = mesh::formatProtocolCompatSummary();
+    char buf[1536];
     std::snprintf(buf,
                   sizeof(buf),
-                  "[GatewayLoraDiag] gateway_lora_ready=%s gateway_boot_state=%s gateway_normal_loop_active=%s "
+                  "[GatewayLoraDiag] fw_version=%s protocol_version=%u protocol_compat=%s "
+                  "gateway_lora_ready=%s gateway_boot_state=%s gateway_normal_loop_active=%s "
                   "gateway_mesh_poll_count=%lu gateway_pins=NSS:%d,RST:%d,DIO0:%d,SCK:%d,MISO:%d,MOSI:%d "
                   "gateway_radio_frequency_hz=%ld gateway_radio_sf=%u gateway_radio_bw_hz=%ld "
                   "gateway_radio_cr=4/%u gateway_radio_preamble=%u gateway_radio_crc=%s gateway_radio_tx_dbm=%u "
@@ -461,8 +467,13 @@ std::string formatGatewayLoraDiagLine(const GatewayRuntimeDiagSnapshot& snap) {
                   "beacon_scheduler_state=%s beacon_attempt_count=%lu beacon_encode_ok=%lu "
                   "beacon_tx_ok=%lu beacon_tx_fail=%lu beacon_pacer_blocked=%lu beacon_last_seq=%lu "
                   "beacon_last_tx_result=%s beacon_last_tx_ms=%lu "
-                  "mesh_tx_count=%lu mesh_rx_count=%lu packet_decode_ok=%lu packet_decode_fail=%lu "
+                  "last_beacon_sequence=%lu last_beacon_tx_timestamp=%lu last_beacon_tx_status=%s "
+                  "mesh_tx_count=%lu mesh_rx_count=%lu packet_decode_ok=%lu packet_decode_fail=%lu wrong_protocol_version_count=%lu "
+                  "gw_REG_VERSION=0x%02X gw_REG_OP_MODE=0x%02X gw_crc_error_irq=%lu gw_trunc_fifo=%lu "
                   "last_failure_reason=%s radio_tx_detail=%s",
+                  snap.firmwareVersion.empty() ? "UNKNOWN" : snap.firmwareVersion.c_str(),
+                  static_cast<unsigned>(snap.protocolVersion),
+                  protoCompat.c_str(),
                   snap.loraReady ? "YES" : "NO",
                   snap.localHealthState.empty() ? "UNKNOWN" : snap.localHealthState.c_str(),
                   snap.normalLoopActive ? "YES" : "NO",
@@ -491,10 +502,18 @@ std::string formatGatewayLoraDiagLine(const GatewayRuntimeDiagSnapshot& snap) {
                   static_cast<unsigned long>(snap.beaconLastSeq),
                   snap.beaconLastTxResult.empty() ? "NOT_SCHEDULED" : snap.beaconLastTxResult.c_str(),
                   static_cast<unsigned long>(snap.beaconLastTxMs),
+                  static_cast<unsigned long>(snap.beaconLastSeq),
+                  static_cast<unsigned long>(snap.beaconLastTxMs),
+                  snap.beaconLastTxResult.empty() ? "NOT_SCHEDULED" : snap.beaconLastTxResult.c_str(),
                   static_cast<unsigned long>(snap.meshTxCount),
                   static_cast<unsigned long>(snap.meshRxCount),
                   static_cast<unsigned long>(snap.packetDecodeOkCount),
                   static_cast<unsigned long>(snap.packetDecodeFailCount),
+                  static_cast<unsigned long>(snap.wrongProtocolVersionCount),
+                  static_cast<unsigned>(snap.sx1278.liveRegVersion),
+                  static_cast<unsigned>(snap.sx1278.liveRegOpMode),
+                  static_cast<unsigned long>(snap.sx1278.crcErrorIrqCount),
+                  static_cast<unsigned long>(snap.sx1278.truncatedSpiFifoReadCount),
                   snap.lastFailureReason.empty() ? "NONE" : snap.lastFailureReason.c_str(),
                   snap.lastRadioTxDetail.empty() ? "NONE" : snap.lastRadioTxDetail.c_str());
     return std::string(buf);
@@ -604,7 +623,7 @@ void GatewaySerialConsole::dispatchLine(const std::string& trimmedLine) {
         return;
     }
 
-    emitLine("[Provision] Commands: SET_WIFI <ssid>|<pass>, SET_TOKEN <token>, SET_ADMIN <chat_id>, SET_MESH_KEY <32hex>, SET_GWID <id>, SHOW_CONFIG, SHOW_RELAY_DIAG, SHOW_LORA_DIAG");
+    emitLine("[Provision] Commands: SET_WIFI <ssid>|<pass>, CLEAR_WIFI, CLEAR_CONFIG, SET_TOKEN <token>, SET_ADMIN <chat_id>, SET_MESH_KEY <32hex>, SET_GWID <id>, SHOW_CONFIG, SHOW_RELAY_DIAG, SHOW_LORA_DIAG");
 }
 
 #if !defined(MSCB_NATIVE_TEST)
@@ -677,11 +696,16 @@ bool ConfigStore::begin() {
         gwId = strlen(MSCB_GATEWAY_ID) > 0 ? String(MSCB_GATEWAY_ID) : String(deriveDefaultGatewayId().c_str());
         prefs.putString(kKeyGatewayId, gwId);
     }
-    if (ssid.isEmpty() && strlen(MSCB_DEFAULT_WIFI_SSID) > 0) {
+    const bool compileDefaultWifiPresent = (strlen(MSCB_DEFAULT_WIFI_SSID) > 0);
+    std::string wifiSource = "UNSET";
+    if (!ssid.isEmpty()) {
+        wifiSource = "NVS_PERSISTED";
+    } else if (compileDefaultWifiPresent) {
         ssid = MSCB_DEFAULT_WIFI_SSID;
         pass = MSCB_DEFAULT_WIFI_PASSWORD;
         prefs.putString(kKeyWifiSsid, ssid);
         prefs.putString(kKeyWifiPass, pass);
+        wifiSource = "COMPILE_TIME_SECRETS";
     }
     if (token.isEmpty() && strlen(MSCB_TELEGRAM_BOT_TOKEN) > 0) {
         token = MSCB_TELEGRAM_BOT_TOKEN;
@@ -745,6 +769,7 @@ bool ConfigStore::begin() {
     config_.gatewayId           = gwId.c_str();
     config_.wifiSsid            = ssid.c_str();
     config_.wifiPassword        = pass.c_str();
+    config_.wifiCredSource      = wifiSource;
     config_.telegramBotToken    = token.c_str();
     config_.telegramAdminChatId = admin.c_str();
     config_.meshAesKeyHex       = meshK.c_str();
@@ -760,9 +785,11 @@ bool ConfigStore::begin() {
     const std::string fp = config_.hasMeshKey()
         ? security::computeKeyFingerprintFromHex(config_.meshAesKeyHex)
         : "NONE";
-    Serial.printf("[Config] Loaded NVS: gw_id=%s ssid=%s pass=%s tg_token=%s tg_admin=%s mesh_key=%s %s KEY_FINGERPRINT=%s epoch=%lu\n",
+    Serial.printf("[Config] Loaded NVS: gw_id=%s ssid=%s wifi_source=%s compile_default_wifi=%s pass=%s tg_token=%s tg_admin=%s mesh_key=%s %s KEY_FINGERPRINT=%s epoch=%lu\n",
                   config_.gatewayId.c_str(),
                   config_.wifiSsid.empty() ? "<unset>" : config_.wifiSsid.c_str(),
+                  config_.wifiCredSource.c_str(),
+                  compileDefaultWifiPresent ? "PRESENT" : "EMPTY",
                   redactSecret(config_.wifiPassword).c_str(),
                   redactSecret(config_.telegramBotToken).c_str(),
                   config_.telegramAdminChatId.empty() ? "<unset>" : config_.telegramAdminChatId.c_str(),
@@ -771,9 +798,17 @@ bool ConfigStore::begin() {
                   fp.c_str(),
                   static_cast<unsigned long>(config_.meshBootEpoch));
 
+    if (config_.wifiCredSource == "NVS_PERSISTED" && !compileDefaultWifiPresent) {
+        Serial.printf("[Config] NOTICE: Using NVS-stored Wi-Fi SSID '%s' from a previous flash even though compile-time default SSID is EMPTY (\"\"). Code uploads do NOT erase NVS unless you send Serial 'CLEAR_WIFI' / 'CLEAR_CONFIG' or enable Arduino IDE 'Tools -> Erase All Flash Before Sketch Upload'.\n",
+                      config_.wifiSsid.c_str());
+    } else if (config_.wifiCredSource == "COMPILE_TIME_SECRETS") {
+        Serial.printf("[Config] NOTICE: NVS Wi-Fi was empty and was seeded from compile-time secrets.h / build flags (SSID '%s').\n",
+                      config_.wifiSsid.c_str());
+    }
+
     if (!config_.hasWifiCredentials() || !config_.hasTelegramCredentials() || !config_.hasMeshKey()) {
         Serial.println("[Config] Provision via USB Serial: "
-                       "SET_WIFI <ssid>|<pass>, SET_TOKEN <token>, SET_ADMIN <chat_id>, SET_MESH_KEY <32hex>, SET_GWID <id>");
+                       "SET_WIFI <ssid>|<pass>, CLEAR_WIFI, CLEAR_CONFIG, SET_TOKEN <token>, SET_ADMIN <chat_id>, SET_MESH_KEY <32hex>, SET_GWID <id>");
     }
     return true;
 }
@@ -794,6 +829,7 @@ bool ConfigStore::saveWifiCredentials(const std::string& ssid, const std::string
     }
     config_.wifiSsid = ssid;
     config_.wifiPassword = password;
+    config_.wifiCredSource = ssid.empty() ? "UNSET" : "RUNTIME_UPDATED";
     return true;
 }
 
@@ -803,6 +839,53 @@ bool ConfigStore::saveWifiSsid(const std::string& ssid) {
 
 bool ConfigStore::saveWifiPassword(const std::string& password) {
     return saveWifiCredentials(config_.wifiSsid, password);
+}
+
+bool ConfigStore::clearWifiCredentials() {
+    Preferences prefs;
+    if (!prefs.begin(config::kNvsNamespace, false)) {
+        return false;
+    }
+    prefs.remove(kKeyWifiSsid);
+    prefs.remove(kKeyWifiPass);
+    const String rbSsid = prefs.getString(kKeyWifiSsid, "");
+    const String rbPass = prefs.getString(kKeyWifiPass, "");
+    prefs.end();
+    if (!rbSsid.isEmpty() || !rbPass.isEmpty()) {
+        return false;
+    }
+    config_.wifiSsid.clear();
+    config_.wifiPassword.clear();
+    config_.wifiCredSource = "UNSET";
+    return true;
+}
+
+bool ConfigStore::clearAllConfig() {
+    Preferences prefs;
+    if (!prefs.begin(config::kNvsNamespace, false)) {
+        return false;
+    }
+    const uint32_t epoch = prefs.getUInt(kKeyBootEpoch, config_.meshBootEpoch);
+    const bool cleared = prefs.clear();
+    prefs.putUInt(kKeyBootEpoch, epoch);
+    const std::string defaultGwId = deriveDefaultGatewayId();
+    prefs.putString(kKeyGatewayId, defaultGwId.c_str());
+    const String rbSsid = prefs.getString(kKeyWifiSsid, "");
+    prefs.end();
+    if (!cleared || !rbSsid.isEmpty()) {
+        return false;
+    }
+
+    const uint32_t nextKeyRev = config_.meshKeyRevision + 1;
+    config_ = GatewayConfig{};
+    config_.gatewayId = defaultGwId;
+    config_.wifiCredSource = "UNSET";
+    config_.meshBootEpoch = epoch;
+    config_.meshKeyRevision = nextKeyRev;
+    config_.tzOffsetSec = MSCB_DEFAULT_TZ_OFFSET_SEC;
+    lastMeshKeyNonceStatus_ = security::NonceManagerStatus::UNINITIALIZED;
+    lastMeshKeyError_ = "NONE";
+    return true;
 }
 
 bool ConfigStore::saveTelegramBotToken(const std::string& token) {
@@ -1137,6 +1220,30 @@ bool ConfigStore::handleSerialMutation(const std::string& trimmedLine) {
         std::string url = trimmed.substring(17).c_str();
         if (savePoleOtaUrl(url)) {
             Serial.println("[Provision] Pole OTA URL saved.");
+        }
+        return true;
+    }
+
+    if (trimmed == "CLEAR_WIFI") {
+        if (clearWifiCredentials()) {
+            Serial.println("[Provision] NVS Wi-Fi credentials cleared (wifi_source=UNSET). WifiManager will disconnect and clear driver STA cache; use SET_WIFI <ssid>|<pass> to reprovision.");
+        } else {
+            Serial.println("[Provision] ERROR: Failed to clear Wi-Fi credentials from NVS.");
+        }
+        return true;
+    }
+
+    if (trimmed == "CLEAR_CONFIG") {
+        if (clearAllConfig()) {
+            if (meshKeySyncCb_) {
+                bool liveReady = false;
+                security::NonceManagerStatus liveStatus = security::NonceManagerStatus::UNINITIALIZED;
+                std::string liveFp = "NONE";
+                meshKeySyncCb_(meshKeySyncCtx_, liveReady, liveStatus, liveFp);
+            }
+            Serial.println("[Provision] All NVS provisioning config cleared (Wi-Fi, Telegram token/admin, mesh key, OTA URLs; boot_epoch preserved). Note: if secrets.h still has defaults, empty NVS fields re-seed on next boot unless secrets.h is also cleared.");
+        } else {
+            Serial.println("[Provision] ERROR: Failed to clear NVS provisioning config.");
         }
         return true;
     }

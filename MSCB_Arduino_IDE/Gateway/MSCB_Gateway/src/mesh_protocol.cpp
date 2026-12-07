@@ -144,30 +144,104 @@ bool encodePacket(const MeshPacket& pkt, uint8_t* outBuf, size_t maxOutLen, size
     return true;
 }
 
-bool decodePacket(const uint8_t* buf, size_t len, MeshPacket& outPkt) {
-    if (!buf || len < kPacketHeaderBytes + kPacketCrcBytes || len > kMaxPacketBytes) {
-        return false;
+const char* packetDecodeStatusToString(PacketDecodeStatus status) {
+    switch (status) {
+        case PacketDecodeStatus::OK:                     return "OK";
+        case PacketDecodeStatus::NULL_OR_ZERO_LEN:       return "NULL_OR_ZERO_LEN";
+        case PacketDecodeStatus::TOO_SHORT:              return "TOO_SHORT";
+        case PacketDecodeStatus::TOO_LONG:               return "TOO_LONG";
+        case PacketDecodeStatus::INVALID_MAGIC:          return "INVALID_MAGIC";
+        case PacketDecodeStatus::WRONG_PROTOCOL_VERSION: return "WRONG_PROTOCOL_VERSION";
+        case PacketDecodeStatus::WRONG_PAYLOAD_LEN:      return "WRONG_PAYLOAD_LEN";
+        case PacketDecodeStatus::CRC16_FAIL:             return "CRC16_FAIL";
+        default:                                         return "UNKNOWN";
     }
-    const uint16_t magic = readU16(buf + 0);
-    if (magic != kPacketMagic) {
-        return false;
+}
+
+ProtocolCompatInfo getProtocolCompatInfo() {
+    return ProtocolCompatInfo{};
+}
+
+std::string formatProtocolCompatSummary() {
+    const ProtocolCompatInfo info = getProtocolCompatInfo();
+    char buf[192];
+    std::snprintf(buf,
+                  sizeof(buf),
+                  "magic=0x%04X,proto_ver=%u,hdr=%u,crc=%u,gw_beacon=%uB(%u+%u+%u),max_msg=0x%02X,hb=%u/%uB,env_hdr=%uB,aes=%uB/%uB/%uB",
+                  static_cast<unsigned>(info.magic),
+                  static_cast<unsigned>(info.protocolVersion),
+                  static_cast<unsigned>(info.headerBytes),
+                  static_cast<unsigned>(info.crcBytes),
+                  static_cast<unsigned>(info.gatewayBeaconWireBytes),
+                  static_cast<unsigned>(info.headerBytes),
+                  static_cast<unsigned>(info.gatewayBeaconPayloadBytes),
+                  static_cast<unsigned>(info.crcBytes),
+                  static_cast<unsigned>(info.maxMsgTypeId),
+                  static_cast<unsigned>(info.heartbeatLegacyBytes),
+                  static_cast<unsigned>(info.heartbeatExtV1Bytes),
+                  static_cast<unsigned>(info.routeEnvelopeHeaderBytes),
+                  static_cast<unsigned>(info.aesKeyBytes),
+                  static_cast<unsigned>(info.gcmIvBytes),
+                  static_cast<unsigned>(info.gcmTagBytes));
+    return std::string(buf);
+}
+
+bool decodePacketDetailed(const uint8_t* buf,
+                          size_t len,
+                          MeshPacket& outPkt,
+                          PacketDecodeDetail* outDetail) {
+    PacketDecodeDetail local{};
+    local.observedFrameLen = len;
+
+    auto finish = [&](PacketDecodeStatus st, bool ok) -> bool {
+        local.status = st;
+        if (outDetail) {
+            *outDetail = local;
+        }
+        return ok;
+    };
+
+    if (!buf || len == 0) {
+        return finish(PacketDecodeStatus::NULL_OR_ZERO_LEN, false);
     }
-    if (buf[2] != kProtocolVersion) {
-        return false;
+    if (len >= 2) {
+        local.observedMagic = readU16(buf + 0);
+    }
+    if (len >= 3) {
+        local.observedVersion = buf[2];
+    }
+    if (len >= 4) {
+        local.observedMsgType = buf[3];
+    }
+    if (len >= kPacketHeaderBytes) {
+        local.declaredPayloadLen = buf[42];
+    }
+
+    if (len < kPacketHeaderBytes + kPacketCrcBytes) {
+        return finish(PacketDecodeStatus::TOO_SHORT, false);
+    }
+    if (len > kMaxPacketBytes) {
+        return finish(PacketDecodeStatus::TOO_LONG, false);
+    }
+    if (local.observedMagic != kPacketMagic) {
+        return finish(PacketDecodeStatus::INVALID_MAGIC, false);
+    }
+    if (local.observedVersion != kProtocolVersion) {
+        return finish(PacketDecodeStatus::WRONG_PROTOCOL_VERSION, false);
     }
     const uint8_t payloadLen = buf[42];
     if (payloadLen > kMaxMeshPayload || len != kPacketHeaderBytes + payloadLen + kPacketCrcBytes) {
-        return false;
+        return finish(PacketDecodeStatus::WRONG_PAYLOAD_LEN, false);
     }
 
-    const uint16_t expectedCrc = computeCrc16Ccitt(buf, kPacketHeaderBytes + payloadLen);
-    const uint16_t actualCrc   = readU16(buf + kPacketHeaderBytes + payloadLen);
-    if (expectedCrc != actualCrc) {
-        return false;
+    local.expectedCrc = computeCrc16Ccitt(buf, kPacketHeaderBytes + payloadLen);
+    local.actualCrc   = readU16(buf + kPacketHeaderBytes + payloadLen);
+    if (local.expectedCrc != local.actualCrc) {
+        return finish(PacketDecodeStatus::CRC16_FAIL, false);
     }
 
     outPkt = MeshPacket{};
-    outPkt.magic       = magic;
+    outPkt.magic       = local.observedMagic;
     outPkt.version     = buf[2];
     outPkt.msgType     = static_cast<MeshMsgType>(buf[3]);
     outPkt.originId    = readU64(buf + 4);
@@ -181,7 +255,11 @@ bool decodePacket(const uint8_t* buf, size_t len, MeshPacket& outPkt) {
     if (payloadLen > 0) {
         std::memcpy(outPkt.payload, buf + kPacketHeaderBytes, payloadLen);
     }
-    return true;
+    return finish(PacketDecodeStatus::OK, true);
+}
+
+bool decodePacket(const uint8_t* buf, size_t len, MeshPacket& outPkt) {
+    return decodePacketDetailed(buf, len, outPkt, nullptr);
 }
 
 bool encodeGatewayBeacon(const GatewayBeaconPayload& p, uint8_t* out, size_t maxOut, uint8_t& outLen) {
@@ -308,6 +386,33 @@ bool decodeRouteAssign(const uint8_t* in, size_t len, RouteAssignPayload& out) {
     out.regState         = in[0];
     out.assignedParentId = readU64(in + 1);
     out.epoch            = readU32(in + 9);
+    return true;
+}
+
+bool encodeRouteAssignAck(const RouteAssignAckPayload& p, uint8_t* out, size_t maxOut, uint8_t& outLen) {
+    if (!out || maxOut < 23) {
+        return false;
+    }
+    writeU64(out + 0, p.poleId);
+    writeU64(out + 8, p.appliedParentId);
+    writeU32(out + 16, p.routeEpoch);
+    out[20] = p.appliedRegState;
+    out[21] = p.hopCount;
+    out[22] = p.routeApplyOk;
+    outLen = 23;
+    return true;
+}
+
+bool decodeRouteAssignAck(const uint8_t* in, size_t len, RouteAssignAckPayload& out) {
+    if (!in || len < 23) {
+        return false;
+    }
+    out.poleId          = readU64(in + 0);
+    out.appliedParentId = readU64(in + 8);
+    out.routeEpoch      = readU32(in + 16);
+    out.appliedRegState = in[20];
+    out.hopCount        = in[21];
+    out.routeApplyOk    = in[22];
     return true;
 }
 

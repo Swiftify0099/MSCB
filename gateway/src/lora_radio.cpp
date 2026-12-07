@@ -3,6 +3,7 @@
 #include <LoRa.h>
 #include <SPI.h>
 #include <cstdio>
+#include "arduino_lora_rx_bus.h"
 #include "lora_radio_config.h"
 
 namespace mscb {
@@ -93,29 +94,16 @@ bool LoraRadio::receiveFrame(LoraRxFrame& outFrame) {
     if (status_ != LoraInitStatus::READY) {
         return false;
     }
-    const int packetSize = LoRa.parsePacket();
-    if (packetSize <= 0) {
+    lora::ArduinoSx1278RxBus rxBus(hardware::kGatewayLoraPins.nss);
+    size_t readLen = 0;
+    const lora::Sx1278PollOutcome outcome =
+        lora::pollSx1278OneFrame(rxBus, outFrame.data, sizeof(outFrame.data), readLen, rxDiag_);
+    if (outcome != lora::Sx1278PollOutcome::FRAME_READ_OK) {
         return false;
     }
-    const int boundedSize = (packetSize > static_cast<int>(sizeof(outFrame.data)))
-        ? static_cast<int>(sizeof(outFrame.data))
-        : packetSize;
-    outFrame.len = 0;
-    // Check available() > 0 and bound by packetSize so SPI glitches never spin on negative counts.
-    while (static_cast<int>(outFrame.len) < boundedSize && LoRa.available() > 0) {
-        const int b = LoRa.read();
-        if (b < 0) {
-            break;
-        }
-        outFrame.data[outFrame.len++] = static_cast<uint8_t>(b);
-    }
-    for (int drain = 0; drain < 255 && LoRa.available() > 0; ++drain) {
-        if (LoRa.read() < 0) {
-            break;
-        }
-    }
-    outFrame.rssi = LoRa.packetRssi();
-    outFrame.snr  = LoRa.packetSnr();
+    outFrame.len  = readLen;
+    outFrame.rssi = rxDiag_.calculatedRssi;
+    outFrame.snr  = rxDiag_.calculatedSnr;
     return outFrame.len > 0;
 }
 

@@ -371,7 +371,7 @@ RouterOutput TelegramRouter::buildPendingDetail(uint64_t poleId, const RouterInp
     }
 
     const bool isDirect = (rec->hopCount <= 1 && rec->recommendedParentId == mesh::kGatewayNodeId);
-    char buf[512];
+    char buf[700];
     std::snprintf(buf, sizeof(buf),
                   "Pending Pole Details\n"
                   "Hardware ID: %s\n"
@@ -379,7 +379,8 @@ RouterOutput TelegramRouter::buildPendingDetail(uint64_t poleId, const RouterInp
                   "Recommended Parent: %s\n"
                   "Backup Parent: %s\n"
                   "Link Score: %u/100 | Path Score: %u/100\n"
-                  "RSSI: %d dBm | SNR: %.2f dB",
+                  "RSSI: %d dBm | SNR: %.2f dB\n"
+                  "Notice State: queued=%s attempted=%s delivered=%s retries=%lu last_err=%s",
                   mesh::formatNodeId(rec->poleId).c_str(),
                   isDirect ? "Direct" : "Indirect",
                   static_cast<unsigned>(rec->hopCount),
@@ -389,7 +390,12 @@ RouterOutput TelegramRouter::buildPendingDetail(uint64_t poleId, const RouterInp
                   static_cast<unsigned>(rec->linkScore),
                   static_cast<unsigned>(rec->pathScore),
                   static_cast<int>(rec->rssi),
-                  static_cast<double>(rec->snrX4) / 4.0);
+                  static_cast<double>(rec->snrX4) / 4.0,
+                  rec->pendingNoticeQueued ? "YES" : "NO",
+                  rec->pendingNoticeDeliveryAttempted ? "YES" : "NO",
+                  rec->pendingNoticeDelivered ? "YES" : "NO",
+                  static_cast<unsigned long>(rec->pendingNoticeRetryCount),
+                  rec->pendingNoticeLastFailure.c_str());
     out.replyText = buf;
 
     const std::vector<telegram::MenuButtonItem> items = {
@@ -413,10 +419,7 @@ RouterOutput TelegramRouter::buildActiveList(size_t page, const RouterInputConte
     std::vector<telegram::MenuButtonItem> items;
     for (const auto& p : ctx.poles) {
         if (p.state != PoleRegState::ACTIVE) continue;
-        char lbl[64];
-        std::snprintf(lbl, sizeof(lbl), "%s [%s]",
-                      p.name.c_str(),
-                      relayStateTag(p.confirmedRelayState));
+        const std::string lbl = p.name + " [" + relayStateTag(p.confirmedRelayState) + "]";
         items.push_back({lbl, "av:" + mesh::formatNodeId(p.poleId)});
     }
     if (items.empty()) {
@@ -594,11 +597,9 @@ RouterOutput TelegramRouter::buildActiveDetail(uint64_t poleId,
     std::vector<telegram::MenuButtonItem> childItems;
     for (const auto& d : descendants) {
         const bool isDirectChild = (d.parentId == rec->poleId);
-        char lbl[64];
-        std::snprintf(lbl, sizeof(lbl), "%s%s [%s]",
-                      isDirectChild ? "Child: " : "Sub-Child: ",
-                      d.name.c_str(),
-                      relayStateTag(d.confirmedRelayState));
+        const std::string lbl =
+            std::string(isDirectChild ? "Child: " : "Sub-Child: ") +
+            d.name + " [" + relayStateTag(d.confirmedRelayState) + "]";
         childItems.push_back({lbl, "av:" + mesh::formatNodeId(d.poleId)});
     }
 
@@ -770,11 +771,9 @@ RouterOutput TelegramRouter::buildDeletedList(size_t page, const RouterInputCont
     std::vector<telegram::MenuButtonItem> items;
     for (const auto& p : ctx.poles) {
         if (p.state != PoleRegState::DELETED) continue;
-        char lbl[64];
-        std::snprintf(lbl, sizeof(lbl), "%s [%s]%s",
-                      p.name.empty() ? "Unnamed" : p.name.c_str(),
-                      mesh::formatNodeId(p.poleId).c_str(),
-                      p.redetectedAfterDelete ? " *" : "");
+        const std::string baseName = p.name.empty() ? std::string("Unnamed") : p.name;
+        const std::string lbl = baseName + " [" + mesh::formatNodeId(p.poleId) + "]" +
+                                (p.redetectedAfterDelete ? " *" : "");
         items.push_back({lbl, "dv:" + mesh::formatNodeId(p.poleId)});
     }
     if (items.empty()) {
@@ -1010,10 +1009,8 @@ RouterOutput TelegramRouter::buildOtaIndividualList(size_t page, const RouterInp
     std::vector<telegram::MenuButtonItem> items;
     for (const auto& p : ctx.poles) {
         if (p.state != PoleRegState::ACTIVE) continue;
-        char lbl[64];
-        std::snprintf(lbl, sizeof(lbl), "%s (%s)",
-                      p.name.c_str(),
-                      p.parentId == mesh::kGatewayNodeId ? "Direct" : "Indirect");
+        const std::string lbl = p.name + " (" +
+                                (p.parentId == mesh::kGatewayNodeId ? "Direct" : "Indirect") + ")";
         items.push_back({lbl, "otap:" + mesh::formatNodeId(p.poleId)});
     }
     if (items.empty()) {
@@ -1279,7 +1276,11 @@ RouterOutput TelegramRouter::handlePendingInput(const std::string& text,
     }
 
     if (inputState_ == AdminInputState::AWAITING_POLE_NAME) {
-        if (text.empty() || text.size() > PoleRegistry::kMaxPoleNameLen) {
+        const size_t nameChars = telegram::TelegramPaginator::utf8CharCount(text);
+        if (!telegram::TelegramPaginator::isValidUtf8(text) ||
+            text.empty() ||
+            nameChars > PoleRegistry::kMaxPoleNameLen ||
+            text.size() > PoleRegistry::kMaxPoleNameBytes) {
             out.replyText = "Pole Name must be 1-32 characters. Try again or /cancel:";
             return out;
         }
@@ -1290,7 +1291,11 @@ RouterOutput TelegramRouter::handlePendingInput(const std::string& text,
     }
 
     if (inputState_ == AdminInputState::AWAITING_POLE_LOCATION) {
-        if (text.empty() || text.size() > PoleRegistry::kMaxPoleLocationLen) {
+        const size_t locChars = telegram::TelegramPaginator::utf8CharCount(text);
+        if (!telegram::TelegramPaginator::isValidUtf8(text) ||
+            text.empty() ||
+            locChars > PoleRegistry::kMaxPoleLocationLen ||
+            text.size() > PoleRegistry::kMaxPoleLocationBytes) {
             out.replyText = "Pole Location must be 1-48 characters. Try again or /cancel:";
             return out;
         }

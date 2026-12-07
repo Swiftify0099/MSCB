@@ -36,6 +36,17 @@ enum class DiscoveryOutcome : uint8_t {
     REDETECTED_DELETED
 };
 
+enum class RouteAssignStatus : uint8_t {
+    NONE = 0,
+    QUEUED,
+    LOCAL_TX_OK,
+    LOCAL_TX_FAIL,
+    DESTINATION_CONFIRMED,
+    TIMED_OUT,
+    QUEUE_FULL_REJECTED,
+    BUILD_FAILED
+};
+
 struct CandidateParentInfo {
     uint64_t nodeId    = 0;
     uint8_t  hopCount  = 0xFF;
@@ -119,17 +130,38 @@ struct PoleRecord {
     bool     poleTimeValid            = false;
     PoleSchedule schedule{};
 
-    bool redetectedAfterDelete = false;
-    bool pendingNotified       = false;
-    bool redetectNotified      = false;
+    bool     redetectedAfterDelete           = false;
+    bool     pendingNotified                 = false; // True ONLY after Telegram send confirms delivery
+    bool     redetectNotified                = false; // True ONLY after Telegram send confirms delivery
+    bool     pendingNoticeQueued             = false;
+    bool     pendingNoticeDeliveryAttempted  = false;
+    bool     pendingNoticeDelivered          = false;
+    std::string pendingNoticeLastFailure     = "NONE";
+    uint32_t pendingNoticeRetryCount         = 0;
+
+    bool     redetectNoticeQueued            = false;
+    bool     redetectNoticeDeliveryAttempted = false;
+    bool     redetectNoticeDelivered         = false;
+    std::string redetectNoticeLastFailure    = "NONE";
+    uint32_t redetectNoticeRetryCount        = 0;
+
+    RouteAssignStatus routeAssignStatus            = RouteAssignStatus::NONE;
+    uint32_t          routeEpoch                   = 0;
+    uint32_t          lastRouteAssignTxMs          = 0;
+    uint32_t          lastRouteAssignAckMs         = 0;
+    uint8_t           routeAssignTxAttempts        = 0;
+    std::string       routeAssignLastFailure       = "NONE";
+    bool              pendingRouteAssignUnresolved = false;
 
     std::vector<CandidateParentInfo> candidates;
 };
 
 class PoleRegistry {
 public:
-    static constexpr size_t kMaxPoleNameLen     = 32;
-    static constexpr size_t kMaxPoleLocationLen = 48;
+    static constexpr size_t kMaxPoleNameLen     = 32;  // UTF-8 codepoints
+    static constexpr size_t kMaxPoleLocationLen = 48;  // UTF-8 codepoints
+    static constexpr size_t kMaxPoleNameBytes     = 96;  // Hard byte cap (32 * 3B Devanagari)
+    static constexpr size_t kMaxPoleLocationBytes = 144; // Hard byte cap (48 * 3B Devanagari)
 
     void clear();
     size_t count() const { return records_.size(); }
@@ -173,8 +205,21 @@ public:
                                uint32_t epochSec,
                                std::string& outError);
 
+    bool markPendingNoticeQueued(uint64_t poleId, bool queued, const std::string& failureReason = "");
+    bool recordPendingNoticeResult(uint64_t poleId, bool delivered, const std::string& failureReason = "");
+    bool markRedetectNoticeQueued(uint64_t poleId, bool queued, const std::string& failureReason = "");
+    bool recordRedetectNoticeResult(uint64_t poleId, bool delivered, const std::string& failureReason = "");
     bool markPendingNotified(uint64_t poleId);
     bool markRedetectNotified(uint64_t poleId);
+
+    bool updateRouteAssignLifecycle(uint64_t poleId,
+                                    RouteAssignStatus st,
+                                    uint32_t routeEpoch,
+                                    uint32_t nowMs,
+                                    uint8_t attempts,
+                                    const std::string& failureReason,
+                                    bool unresolved);
+    static const char* routeAssignStatusToString(RouteAssignStatus st);
 
     // Validates whether setting parent of `poleId` to `candidateParentId` is loop-free
     bool wouldCreateCycle(uint64_t poleId, uint64_t candidateParentId) const;

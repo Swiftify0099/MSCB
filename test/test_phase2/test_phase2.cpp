@@ -62,6 +62,40 @@ public:
         deliverPacket(pkt, nowMs);
     }
 
+    void sendRouteAssign(uint64_t targetId, uint32_t epoch, uint32_t nowMs) {
+        const PoleRecord* rec = registry.find(targetId);
+        TEST_ASSERT_NOT_NULL(rec);
+        std::vector<uint64_t> route;
+        if (!registry.computeRouteTo(targetId, route) || route.empty()) {
+            route.clear();
+            route.push_back(targetId);
+        }
+        mesh::RouteAssignPayload assign{};
+        assign.regState = static_cast<uint8_t>(
+            rec->state == PoleRegState::ACTIVE
+                ? mesh::RegStateWire::ACTIVE
+                : (rec->state == PoleRegState::DELETED
+                       ? mesh::RegStateWire::DELETED
+                       : mesh::RegStateWire::UNREGISTERED_OR_PENDING));
+        assign.assignedParentId = rec->parentId;
+        assign.epoch            = epoch;
+        uint8_t inner[32];
+        uint8_t innerLen = 0;
+        TEST_ASSERT_TRUE(mesh::encodeRouteAssign(assign, inner, sizeof(inner), innerLen));
+
+        mesh::MeshPacket pkt;
+        pkt.msgType     = mesh::MeshMsgType::ROUTE_ASSIGN;
+        pkt.originId    = mesh::kGatewayNodeId;
+        pkt.finalDestId = targetId;
+        pkt.prevHopId   = mesh::kGatewayNodeId;
+        pkt.nextHopId   = route[0];
+        pkt.packetId    = gwPacketId++;
+        pkt.hopCount    = 0;
+        pkt.maxHops     = mesh::kMaxMeshHops;
+        TEST_ASSERT_TRUE(mesh::wrapRouteEnvelope(route, inner, innerLen, pkt.payload, sizeof(pkt.payload), pkt.payloadLen));
+        deliverPacket(pkt, nowMs);
+    }
+
     void sendDownstreamPing(uint64_t targetId, uint32_t nonce, uint32_t nowMs) {
         std::vector<uint64_t> route;
         TEST_ASSERT_TRUE(registry.computeRouteTo(targetId, route));
@@ -212,11 +246,11 @@ void test_multihop_mesh_3_levels_bidirectional_and_route_recovery() {
     net.setBidirectionalLink(p1bId, p2Id, -86, 2.5f);
     net.setBidirectionalLink(p2Id, p3Id, -68, 8.0f);
 
-    // Step 1: Gateway beacons -> Direct Poles (P1 & P1B) attach & emit beacons -> P2 attaches -> P3 attaches
-    for (uint32_t t = 1000; t <= 16000; t += 5000) {
-        net.broadcastGatewayBeacon(t);
-        net.stepAll(t);
-    }
+    // Updated for Phase 3 Active-only parent rule:
+    // Step 1: Gateway beacons -> Direct Poles (P1 & P1B) attach as PENDING and report discovery;
+    // PENDING Poles must NOT become parents for P2 yet.
+    net.broadcastGatewayBeacon(1000);
+    net.stepAll(1000);
 
     TEST_ASSERT_TRUE(p1.hasParent());
     TEST_ASSERT_EQUAL_UINT64(mesh::kGatewayNodeId, p1.primaryParentId());
@@ -225,25 +259,44 @@ void test_multihop_mesh_3_levels_bidirectional_and_route_recovery() {
     TEST_ASSERT_TRUE(p1b.hasParent());
     TEST_ASSERT_EQUAL_UINT64(mesh::kGatewayNodeId, p1b.primaryParentId());
     TEST_ASSERT_EQUAL_UINT8(1, p1b.hopCount());
+    TEST_ASSERT_FALSE(p2.hasParent());
+
+    // Register P1 and P1B as ACTIVE via Gateway Registry -> ROUTE_ASSIGN activates their beacons
+    std::string err;
+    TEST_ASSERT_TRUE(net.registry.registerPendingPole(p1Id, "Pole-1", "Main Rd", mesh::kGatewayNodeId, 100, err));
+    TEST_ASSERT_TRUE(net.registry.registerPendingPole(p1bId, "Pole-1B", "Side Rd", mesh::kGatewayNodeId, 101, err));
+    net.sendRouteAssign(p1Id, 1, 2000);
+    net.sendRouteAssign(p1bId, 2, 2100);
+    net.broadcastGatewayBeacon(6000);
+    net.stepAll(6000);
+    net.stepAll(6100); // Flush P2's newly queued DISCOVERY_REPORT up to Gateway registry
 
     TEST_ASSERT_TRUE(p2.hasParent());
     TEST_ASSERT_EQUAL_UINT64(p1Id, p2.primaryParentId());
     TEST_ASSERT_EQUAL_UINT64(p1bId, p2.backupParentId());
     TEST_ASSERT_EQUAL_UINT8(2, p2.hopCount());
+    TEST_ASSERT_FALSE(p3.hasParent()); // PENDING P2 cannot parent P3 yet
+
+    // Register P2 as ACTIVE -> ROUTE_ASSIGN routes through P1 to activate P2 -> P3 attaches at hop 3
+    TEST_ASSERT_TRUE(net.registry.registerPendingPole(p2Id, "Pole-2", "Main Rd 2", p1Id, 102, err));
+    net.sendRouteAssign(p2Id, 3, 7000);
+    net.stepAll(7100);  // Deliver ROUTE_ASSIGN to P2 via P1
+    net.broadcastGatewayBeacon(12000);
+    net.stepAll(12000); // P2 emits POLE_BEACON -> P3 attaches
+    net.stepAll(12100); // Flush P3's newly queued DISCOVERY_REPORT up to Gateway registry
 
     TEST_ASSERT_TRUE(p3.hasParent());
     TEST_ASSERT_EQUAL_UINT64(p2Id, p3.primaryParentId());
     TEST_ASSERT_EQUAL_UINT8(3, p3.hopCount());
 
-    // All 4 discovered as Pending on Gateway
-    TEST_ASSERT_EQUAL_UINT32(4, static_cast<uint32_t>(net.registry.listByState(PoleRegState::PENDING).size()));
-
-    // Register all 4 as Active via Gateway Registry
-    std::string err;
-    TEST_ASSERT_TRUE(net.registry.registerPendingPole(p1Id, "Pole-1", "Main Rd", mesh::kGatewayNodeId, 100, err));
-    TEST_ASSERT_TRUE(net.registry.registerPendingPole(p1bId, "Pole-1B", "Side Rd", mesh::kGatewayNodeId, 101, err));
-    TEST_ASSERT_TRUE(net.registry.registerPendingPole(p2Id, "Pole-2", "Main Rd 2", p1Id, 102, err));
+    // Register P3 as ACTIVE -> all 4 ACTIVE
     TEST_ASSERT_TRUE(net.registry.registerPendingPole(p3Id, "Pole-3", "Main Rd 3", p2Id, 103, err));
+    net.sendRouteAssign(p3Id, 4, 13000);
+    net.broadcastGatewayBeacon(15000);
+    net.stepAll(15000);
+
+    TEST_ASSERT_EQUAL_UINT32(0, static_cast<uint32_t>(net.registry.listByState(PoleRegState::PENDING).size()));
+    TEST_ASSERT_EQUAL_UINT32(4, static_cast<uint32_t>(net.registry.listByState(PoleRegState::ACTIVE).size()));
 
     // Verify Parent/Child queries
     TEST_ASSERT_EQUAL_UINT32(2, static_cast<uint32_t>(net.registry.getChildrenOf(mesh::kGatewayNodeId).size()));
@@ -377,6 +430,7 @@ void test_registration_duplicate_protection_delete_redetect_and_restore() {
 
 void test_dedup_and_ttl_loop_prevention() {
     pole::PoleMeshNode node(0x5555ULL);
+    node.setPersistedRegState(mesh::RegStateWire::ACTIVE);
     // Attach node to Gateway
     mesh::MeshPacket gwBeacon;
     gwBeacon.msgType     = mesh::MeshMsgType::GATEWAY_BEACON;

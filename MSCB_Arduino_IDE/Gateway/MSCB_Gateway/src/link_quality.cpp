@@ -59,9 +59,20 @@ bool NeighborTable::observeBeacon(uint64_t selfId,
     if (senderId == kBroadcastNodeId || senderId == selfId) {
         return false;
     }
-    // Reject unattached senders, loop-causing senders (whose parent is us), or max-hop saturation
+    // Reject unattached senders, direct/known ancestor loops, or max-hop saturation
     if (senderHopCount == 0xFF || senderParentId == selfId || (senderHopCount + 1) >= kMaxMeshHops) {
         return false;
+    }
+    uint64_t cursor = senderParentId;
+    for (size_t depth = 0; depth < kMaxNeighbors && cursor != 0 && cursor != kGatewayNodeId; ++depth) {
+        if (cursor == selfId) {
+            return false;
+        }
+        const NeighborEntry* anc = find(cursor);
+        if (!anc) {
+            break;
+        }
+        cursor = anc->upstreamParentId;
     }
 
     NeighborEntry* slot = nullptr;
@@ -139,6 +150,16 @@ void NeighborTable::reportTxFailure(uint64_t neighborId) {
             return;
         }
     }
+}
+
+bool NeighborTable::removeNeighbor(uint64_t neighborId) {
+    for (size_t i = 0; i < kMaxNeighbors; ++i) {
+        if (entries_[i].active && entries_[i].nodeId == neighborId) {
+            entries_[i] = NeighborEntry{};
+            return true;
+        }
+    }
+    return false;
 }
 
 const NeighborEntry* NeighborTable::find(uint64_t nodeId) const {

@@ -68,6 +68,7 @@ public:
 
     void reportTxSuccess(uint64_t neighborId, uint32_t nowMs);
     void reportTxFailure(uint64_t neighborId);
+    bool removeNeighbor(uint64_t neighborId);
 
     ParentSelectionResult selectParents(uint64_t currentParentId,
                                         uint32_t nowMs,

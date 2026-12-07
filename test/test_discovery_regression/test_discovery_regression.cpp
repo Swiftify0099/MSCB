@@ -418,10 +418,39 @@ void test_indirect_2hop_and_3hop_discovery_preserving_origin_and_dest() {
         }
     };
 
-    for (uint32_t t = 1000; t <= 12000; t += 4000) {
+    for (uint32_t t = 1000; t <= 4000; t += 3000) {
         p1.onReceivePacket(gw.buildBeacon(), -65, 9.0f, t);
         relayStep(t);
     }
+
+    // Updated for Phase 3 Active-only parent rule:
+    // PENDING P1 cannot advertise itself as a parent or forward for P2 yet.
+    TEST_ASSERT_EQUAL_UINT8(1, p1.hopCount());
+    TEST_ASSERT_FALSE(p2.hasParent());
+
+    // Admin registers P1 -> Gateway sends ROUTE_ASSIGN(ACTIVE) -> P1 can now parent P2
+    std::string err;
+    TEST_ASSERT_TRUE(gw.registry.registerPendingPole(p1Id, "P1", "Rd 1", mesh::kGatewayNodeId, 10, err));
+    p1.onReceivePacket(gw.buildRouteAssign(p1Id, 5000), -65, 9.0f, 5000);
+    p1.tick(6000);
+    for (uint32_t t = 6000; t <= 11000; t += 5000) {
+        p1.onReceivePacket(gw.buildBeacon(), -65, 9.0f, t);
+        relayStep(t);
+    }
+
+    TEST_ASSERT_EQUAL_UINT8(2, p2.hopCount());
+    TEST_ASSERT_EQUAL_UINT64(p1Id, p2.primaryParentId());
+    TEST_ASSERT_FALSE(p3.hasParent()); // PENDING P2 cannot parent P3 yet
+
+    // Admin registers P2 -> P1 forwards ROUTE_ASSIGN(ACTIVE) to P2 -> P2 can now parent P3
+    TEST_ASSERT_TRUE(gw.registry.registerPendingPole(p2Id, "P2", "Rd 2", p1Id, 11, err));
+    p1.onReceivePacket(gw.buildRouteAssign(p2Id, 12000), -65, 9.0f, 12000);
+    relayStep(12000);
+    for (uint32_t t = 13000; t <= 18000; t += 5000) {
+        p1.onReceivePacket(gw.buildBeacon(), -65, 9.0f, t);
+        relayStep(t);
+    }
+    relayStep(18100); // Flush P3's DISCOVERY_REPORT via ACTIVE P2 -> ACTIVE P1 -> Gateway
 
     TEST_ASSERT_EQUAL_UINT8(1, p1.hopCount());
     TEST_ASSERT_EQUAL_UINT8(2, p2.hopCount());

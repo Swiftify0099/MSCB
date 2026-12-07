@@ -146,33 +146,35 @@ uint32_t CommandManager::allocateNextSeq(uint64_t poleId) {
 
 size_t CommandManager::supersedePendingForTarget(uint64_t targetPoleId, uint32_t nowMs) {
     size_t count = 0;
-    for (auto& r : records_) {
-        if (r.targetPoleId == targetPoleId &&
-            (r.status == CommandStatus::QUEUED ||
-             r.status == CommandStatus::RETRY_PENDING ||
-             r.status == CommandStatus::SENT_AWAITING_ACK)) {
-            r.status = CommandStatus::SUPERSEDED;
+    for (size_t i = 0; i < activeRecords_.size();) {
+        auto& r = activeRecords_[i];
+        if (r.targetPoleId == targetPoleId) {
+            r.status      = CommandStatus::SUPERSEDED;
             r.completedMs = nowMs;
-            r.detail = "Superseded by newer command before completion";
+            r.detail      = "Superseded by newer command before completion";
+            moveActiveToHistory(i);
             ++count;
+        } else {
+            ++i;
         }
     }
     return count;
 }
 
+void CommandManager::moveActiveToHistory(size_t activeIdx) {
+    if (activeIdx >= activeRecords_.size()) {
+        return;
+    }
+    historyRecords_.push_back(std::move(activeRecords_[activeIdx]));
+    activeRecords_.erase(activeRecords_.begin() + static_cast<ptrdiff_t>(activeIdx));
+    trimHistoryIfNeeded();
+}
+
 void CommandManager::trimHistoryIfNeeded() {
-    while (records_.size() > kMaxHistoryEntries) {
-        // Prefer removing oldest completed records first
-        auto it = std::find_if(records_.begin(), records_.end(), [](const PoleCommandRecord& r) {
-            return r.status != CommandStatus::QUEUED &&
-                   r.status != CommandStatus::RETRY_PENDING &&
-                   r.status != CommandStatus::SENT_AWAITING_ACK;
-        });
-        if (it != records_.end()) {
-            records_.erase(it);
-        } else {
-            records_.erase(records_.begin());
-        }
+    // Only completed history is bounded here; active commands are stored
+    // separately in activeRecords_ and are NEVER evicted by history trimming.
+    while (historyRecords_.size() > kMaxHistoryEntries) {
+        historyRecords_.erase(historyRecords_.begin());
     }
 }
 
@@ -189,10 +191,17 @@ EnqueueBatchResult CommandManager::enqueueTargets(const std::vector<CommandTarge
         if (t.poleId <= mesh::kGatewayNodeId) {
             continue;
         }
-        // 1 & 2. Cancel/supersede any older pending command for this target Pole
+        // 1 & 2. Cancel/supersede any older active command for this target Pole
         res.supersededCount += supersedePendingForTarget(t.poleId, nowMs);
 
-        // 3 & 4. Assign new strictly increasing SEQ ONLY to the latest command
+        // Enforce explicit active capacity without evicting any existing active command
+        if (activeRecords_.size() >= kMaxActiveCommands) {
+            ++res.rejectedQueueFullCount;
+            res.rejectedPoleIds.push_back(t.poleId);
+            continue;
+        }
+
+        // 3 & 4. Assign new strictly increasing SEQ ONLY to the accepted latest command
         ensureCommandIdBlockReserved();
         const uint32_t cmdId = nextCommandId_++;
         const uint32_t seq   = allocateNextSeq(t.poleId);
@@ -213,17 +222,16 @@ EnqueueBatchResult CommandManager::enqueueTargets(const std::vector<CommandTarge
         rec.attemptTimeoutMs = kDefaultAckTimeoutMs;
         rec.detail           = "Queued for encrypted LoRa transmission";
 
-        records_.push_back(rec);
+        activeRecords_.push_back(std::move(rec));
         res.commandIds.push_back(cmdId);
         ++res.queuedCount;
     }
 
-    trimHistoryIfNeeded();
     return res;
 }
 
 bool CommandManager::popNextReadyToSend(PoleCommandRecord& outRecord, uint32_t nowMs) {
-    for (const auto& r : records_) {
+    for (const auto& r : activeRecords_) {
         if (r.status == CommandStatus::QUEUED) {
             outRecord = r;
             return true;
@@ -241,10 +249,10 @@ bool CommandManager::markSent(uint32_t commandId,
                               uint32_t nowMs,
                               uint8_t hopCount,
                               uint32_t attemptTimeoutMs) {
-    for (auto& r : records_) {
+    for (auto& r : activeRecords_) {
         if (r.commandId == commandId) {
             if (r.status != CommandStatus::QUEUED && r.status != CommandStatus::RETRY_PENDING) {
-                return false; // Already superseded or failed
+                return false;
             }
             ++r.attemptCount;
             r.hopCount         = (hopCount == 0) ? 1 : hopCount;
@@ -264,16 +272,15 @@ bool CommandManager::markSent(uint32_t commandId,
 }
 
 bool CommandManager::markSendFailed(uint32_t commandId, const std::string& reason, uint32_t nowMs) {
-    for (auto& r : records_) {
+    for (size_t i = 0; i < activeRecords_.size(); ++i) {
+        auto& r = activeRecords_[i];
         if (r.commandId == commandId) {
-            if (r.status == CommandStatus::SUPERSEDED) {
-                return false;
-            }
-            r.status = CommandStatus::FAILED;
-            r.completedMs = nowMs;
+            r.status         = CommandStatus::FAILED;
+            r.completedMs    = nowMs;
             r.confirmedRelay = security::RelayOutputState::UNKNOWN;
-            r.gpioReadback = 0xFF;
-            r.detail = reason;
+            r.gpioReadback   = 0xFF;
+            r.detail         = reason;
+            moveActiveToHistory(i);
             return true;
         }
     }
@@ -284,11 +291,9 @@ bool CommandManager::markRetryOrFail(uint32_t commandId,
                                      const std::string& reason,
                                      uint32_t nowMs,
                                      uint8_t hopCount) {
-    for (auto& r : records_) {
+    for (size_t i = 0; i < activeRecords_.size(); ++i) {
+        auto& r = activeRecords_[i];
         if (r.commandId == commandId) {
-            if (r.status == CommandStatus::SUPERSEDED) {
-                return false;
-            }
             if (r.status != CommandStatus::QUEUED && r.status != CommandStatus::RETRY_PENDING) {
                 return false;
             }
@@ -305,6 +310,7 @@ bool CommandManager::markRetryOrFail(uint32_t commandId,
             r.confirmedRelay = security::RelayOutputState::UNKNOWN;
             r.gpioReadback   = 0xFF;
             r.detail         = reason;
+            moveActiveToHistory(i);
             return true;
         }
     }
@@ -323,42 +329,10 @@ bool CommandManager::onAckReceived(const security::RelayAckPlain& ack,
                                    PoleCommandRecord& outUpdated,
                                    AckMatchOutcome& outOutcome) {
     outOutcome = AckMatchOutcome::UNKNOWN_COMMAND_ID;
-    for (auto& r : records_) {
-        if (r.commandId != ack.commandId) {
-            continue;
-        }
-        if (r.targetPoleId != ack.poleId) {
-            outOutcome = AckMatchOutcome::POLE_ID_MISMATCH;
-            return false;
-        }
-        if (r.seq != ack.seq) {
-            outOutcome = AckMatchOutcome::SEQ_MISMATCH;
-            return false;
-        }
-        // Reject stale/outdated ACKs if this command was already superseded
-        const auto rawExecSt = static_cast<security::AckExecStatus>(ack.execStatus);
-        if (rawExecSt == security::AckExecStatus::REJECTED_STALE_SEQ && ack.lastExecSeq > 0) {
-            seedMinSeqForPole(ack.poleId, ack.lastExecSeq);
-        }
-        if (r.status == CommandStatus::SUPERSEDED) {
-            outOutcome = AckMatchOutcome::REJECTED_SUPERSEDED;
-            return false;
-        }
-        if (r.status == CommandStatus::TIMEOUT && r.seq < currentSeqForPole(r.targetPoleId)) {
-            r.status = CommandStatus::SUPERSEDED;
-            r.detail = "Timed-out command superseded by newer command before late ACK";
-            outOutcome = AckMatchOutcome::REJECTED_SUPERSEDED;
-            return false;
-        }
-        if (r.status != CommandStatus::SENT_AWAITING_ACK &&
-            r.status != CommandStatus::RETRY_PENDING &&
-            r.status != CommandStatus::TIMEOUT) {
-            outOutcome = AckMatchOutcome::REJECTED_ALREADY_COMPLETED;
-            return false;
-        }
 
-        r.completedMs   = nowMs;
-        r.gpioReadback  = ack.gpioReadback;
+    auto applyAckOutcome = [&](PoleCommandRecord& r) {
+        r.completedMs  = nowMs;
+        r.gpioReadback = ack.gpioReadback;
 
         const auto execSt = static_cast<security::AckExecStatus>(ack.execStatus);
         if (execSt == security::AckExecStatus::OK) {
@@ -370,12 +344,12 @@ bool CommandManager::onAckReceived(const security::RelayAckPlain& ack,
                 r.status = CommandStatus::CONFIRMED_OFF;
                 r.detail = "Relay OFF confirmed by destination Pole — GPIO26 readback verified.";
             } else {
-                r.status = CommandStatus::FAILED;
+                r.status         = CommandStatus::FAILED;
                 r.confirmedRelay = security::RelayOutputState::UNKNOWN;
-                r.detail = "Destination ACK reported unknown relay state";
+                r.detail         = "Destination ACK reported unknown relay state";
             }
         } else if (execSt == security::AckExecStatus::REJECTED_STALE_SEQ) {
-            r.status = CommandStatus::FAILED;
+            r.status         = CommandStatus::FAILED;
             r.confirmedRelay = static_cast<security::RelayOutputState>(ack.actualRelayState);
             if (ack.lastExecSeq > 0) {
                 seedMinSeqForPole(ack.poleId, ack.lastExecSeq);
@@ -389,27 +363,89 @@ bool CommandManager::onAckReceived(const security::RelayAckPlain& ack,
                 r.detail = "Rejected by Pole (stale/superseded SEQ)";
             }
         } else if (execSt == security::AckExecStatus::RELAY_UNCONFIGURED) {
-            r.status = CommandStatus::FAILED;
+            r.status         = CommandStatus::FAILED;
             r.confirmedRelay = security::RelayOutputState::UNKNOWN;
-            r.detail = "Destination Pole received command; relay polarity unconfirmed; GPIO26 not activated.";
+            r.detail         = "Destination Pole received command; relay polarity unconfirmed; GPIO26 not activated.";
         } else if (execSt == security::AckExecStatus::INVALID_GPIO) {
-            r.status = CommandStatus::FAILED;
+            r.status         = CommandStatus::FAILED;
             r.confirmedRelay = security::RelayOutputState::UNKNOWN;
-            r.detail = "Configured Relay GPIO is invalid for Pole MCU";
+            r.detail         = "Configured Relay GPIO is invalid for Pole MCU";
         } else if (execSt == security::AckExecStatus::GPIO_READBACK_MISMATCH) {
-            r.status = CommandStatus::FAILED;
+            r.status         = CommandStatus::FAILED;
             r.confirmedRelay = security::RelayOutputState::UNKNOWN;
-            r.detail = "Destination Pole received command; GPIO26 output could not be verified.";
+            r.detail         = "Destination Pole received command; GPIO26 output could not be verified.";
         } else {
-            r.status = CommandStatus::FAILED;
+            r.status         = CommandStatus::FAILED;
             r.confirmedRelay = security::RelayOutputState::UNKNOWN;
-            r.detail = "Target Pole rejected command";
+            r.detail         = "Target Pole rejected command";
         }
+    };
 
+    for (size_t i = 0; i < activeRecords_.size(); ++i) {
+        auto& r = activeRecords_[i];
+        if (r.commandId != ack.commandId) {
+            continue;
+        }
+        if (r.targetPoleId != ack.poleId) {
+            outOutcome = AckMatchOutcome::POLE_ID_MISMATCH;
+            return false;
+        }
+        if (r.seq != ack.seq) {
+            outOutcome = AckMatchOutcome::SEQ_MISMATCH;
+            return false;
+        }
+        const auto rawExecSt = static_cast<security::AckExecStatus>(ack.execStatus);
+        if (rawExecSt == security::AckExecStatus::REJECTED_STALE_SEQ && ack.lastExecSeq > 0) {
+            seedMinSeqForPole(ack.poleId, ack.lastExecSeq);
+        }
+        if (r.status != CommandStatus::SENT_AWAITING_ACK &&
+            r.status != CommandStatus::RETRY_PENDING) {
+            outOutcome = AckMatchOutcome::REJECTED_ALREADY_COMPLETED;
+            return false;
+        }
+        applyAckOutcome(r);
+        outUpdated = r;
+        outOutcome = AckMatchOutcome::MATCHED;
+        moveActiveToHistory(i);
+        return true;
+    }
+
+    for (auto& r : historyRecords_) {
+        if (r.commandId != ack.commandId) {
+            continue;
+        }
+        if (r.targetPoleId != ack.poleId) {
+            outOutcome = AckMatchOutcome::POLE_ID_MISMATCH;
+            return false;
+        }
+        if (r.seq != ack.seq) {
+            outOutcome = AckMatchOutcome::SEQ_MISMATCH;
+            return false;
+        }
+        const auto rawExecSt = static_cast<security::AckExecStatus>(ack.execStatus);
+        if (rawExecSt == security::AckExecStatus::REJECTED_STALE_SEQ && ack.lastExecSeq > 0) {
+            seedMinSeqForPole(ack.poleId, ack.lastExecSeq);
+        }
+        if (r.status == CommandStatus::SUPERSEDED) {
+            outOutcome = AckMatchOutcome::REJECTED_SUPERSEDED;
+            return false;
+        }
+        if (r.status == CommandStatus::TIMEOUT && r.seq < currentSeqForPole(r.targetPoleId)) {
+            r.status   = CommandStatus::SUPERSEDED;
+            r.detail   = "Timed-out command superseded by newer command before late ACK";
+            outOutcome = AckMatchOutcome::REJECTED_SUPERSEDED;
+            return false;
+        }
+        if (r.status != CommandStatus::TIMEOUT) {
+            outOutcome = AckMatchOutcome::REJECTED_ALREADY_COMPLETED;
+            return false;
+        }
+        applyAckOutcome(r);
         outUpdated = r;
         outOutcome = AckMatchOutcome::MATCHED;
         return true;
     }
+
     return false;
 }
 
@@ -418,7 +454,8 @@ void CommandManager::evaluateRetriesAndTimeouts(uint32_t nowMs,
                                                 std::vector<PoleCommandRecord>& outTimedOut) {
     outRetryScheduled.clear();
     outTimedOut.clear();
-    for (auto& r : records_) {
+    for (size_t i = 0; i < activeRecords_.size();) {
+        auto& r = activeRecords_[i];
         if (r.status == CommandStatus::SENT_AWAITING_ACK &&
             (nowMs - r.sentMs) >= r.attemptTimeoutMs) {
             if (r.attemptCount < r.maxAttempts) {
@@ -427,41 +464,54 @@ void CommandManager::evaluateRetriesAndTimeouts(uint32_t nowMs,
                 r.detail        = "Retry in progress (" + std::to_string(r.attemptCount) +
                                   "/" + std::to_string(r.maxAttempts) + " attempts sent)";
                 outRetryScheduled.push_back(r);
-            } else {
-                r.status         = CommandStatus::TIMEOUT;
-                r.completedMs    = nowMs;
-                r.confirmedRelay = security::RelayOutputState::UNKNOWN;
-                r.gpioReadback   = 0xFF;
-                char msg[96];
-                std::snprintf(msg,
-                              sizeof(msg),
-                              "Destination ACK not received after %u attempts — physical relay state unknown.",
-                              static_cast<unsigned>(r.attemptCount));
-                r.detail = msg;
-                outTimedOut.push_back(r);
+                ++i;
+                continue;
             }
+            r.status         = CommandStatus::TIMEOUT;
+            r.completedMs    = nowMs;
+            r.confirmedRelay = security::RelayOutputState::UNKNOWN;
+            r.gpioReadback   = 0xFF;
+            char msg[96];
+            std::snprintf(msg,
+                          sizeof(msg),
+                          "Destination ACK not received after %u attempts — physical relay state unknown.",
+                          static_cast<unsigned>(r.attemptCount));
+            r.detail = msg;
+            outTimedOut.push_back(r);
+            moveActiveToHistory(i);
+            continue;
         }
+        ++i;
     }
 }
 
 std::vector<PoleCommandRecord> CommandManager::checkTimeouts(uint32_t nowMs, uint32_t ackTimeoutMs) {
     std::vector<PoleCommandRecord> timedOut;
-    for (auto& r : records_) {
+    for (size_t i = 0; i < activeRecords_.size();) {
+        auto& r = activeRecords_[i];
         if (r.status == CommandStatus::SENT_AWAITING_ACK &&
             (nowMs - r.sentMs) >= ackTimeoutMs) {
-            r.status = CommandStatus::TIMEOUT;
-            r.completedMs = nowMs;
+            r.status         = CommandStatus::TIMEOUT;
+            r.completedMs    = nowMs;
             r.confirmedRelay = security::RelayOutputState::UNKNOWN;
-            r.gpioReadback = 0xFF;
-            r.detail = "Destination ACK not received — physical relay state unknown.";
+            r.gpioReadback   = 0xFF;
+            r.detail         = "Destination ACK not received — physical relay state unknown.";
             timedOut.push_back(r);
+            moveActiveToHistory(i);
+            continue;
         }
+        ++i;
     }
     return timedOut;
 }
 
 const PoleCommandRecord* CommandManager::findByCommandId(uint32_t commandId) const {
-    for (const auto& r : records_) {
+    for (const auto& r : activeRecords_) {
+        if (r.commandId == commandId) {
+            return &r;
+        }
+    }
+    for (const auto& r : historyRecords_) {
         if (r.commandId == commandId) {
             return &r;
         }
@@ -470,29 +520,41 @@ const PoleCommandRecord* CommandManager::findByCommandId(uint32_t commandId) con
 }
 
 std::vector<PoleCommandRecord> CommandManager::snapshotRecent(size_t maxItems) const {
-    std::vector<PoleCommandRecord> out;
-    const size_t n = std::min(maxItems, records_.size());
-    out.reserve(n);
-    for (size_t i = 0; i < n; ++i) {
-        out.push_back(records_[records_.size() - 1 - i]);
+    std::vector<PoleCommandRecord> combined;
+    combined.reserve(activeRecords_.size() + historyRecords_.size());
+    combined.insert(combined.end(), activeRecords_.begin(), activeRecords_.end());
+    combined.insert(combined.end(), historyRecords_.begin(), historyRecords_.end());
+    std::sort(combined.begin(), combined.end(), [](const PoleCommandRecord& a, const PoleCommandRecord& b) {
+        return a.commandId > b.commandId;
+    });
+    if (combined.size() > maxItems) {
+        combined.resize(maxItems);
     }
-    return out;
+    return combined;
 }
 
 std::vector<PoleCommandRecord> CommandManager::snapshotBatch(uint32_t batchId) const {
     std::vector<PoleCommandRecord> out;
-    for (const auto& r : records_) {
+    for (const auto& r : activeRecords_) {
         if (r.batchId == batchId) {
             out.push_back(r);
         }
     }
+    for (const auto& r : historyRecords_) {
+        if (r.batchId == batchId) {
+            out.push_back(r);
+        }
+    }
+    std::sort(out.begin(), out.end(), [](const PoleCommandRecord& a, const PoleCommandRecord& b) {
+        return a.commandId < b.commandId;
+    });
     return out;
 }
 
 std::vector<PoleCommandRecord> CommandManager::snapshotLatestPerPole() const {
+    std::vector<PoleCommandRecord> sorted = snapshotRecent(activeRecords_.size() + historyRecords_.size());
     std::vector<PoleCommandRecord> out;
-    for (size_t i = records_.size(); i > 0; --i) {
-        const auto& r = records_[i - 1];
+    for (const auto& r : sorted) {
         bool seen = false;
         for (const auto& existing : out) {
             if (existing.targetPoleId == r.targetPoleId) {

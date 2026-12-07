@@ -17,7 +17,9 @@
 #endif
 
 #include <string>
+#include "mesh_protocol.h"
 #include "nonce_manager.h"
+#include "sx1278_rx_diag.h"
 
 namespace mscb {
 
@@ -37,6 +39,7 @@ struct GatewayConfig {
     std::string gatewayId;
     std::string wifiSsid;
     std::string wifiPassword;
+    std::string wifiCredSource = "UNSET";
     std::string telegramBotToken;
     std::string telegramAdminChatId;
     std::string meshAesKeyHex;
@@ -159,6 +162,9 @@ struct GatewayRuntimeDiagSnapshot {
     uint32_t    meshRxCount = 0;
     uint32_t    packetDecodeOkCount = 0;
     uint32_t    packetDecodeFailCount = 0;
+    uint32_t    wrongProtocolVersionCount = 0;
+    uint8_t     protocolVersion = mesh::kProtocolVersion;
+    lora::Sx1278RxDiagState sx1278{};
     std::string lastFailureReason = "NOT_SCHEDULED";
     std::string lastRadioTxDetail = "NONE";
 };
@@ -328,6 +334,8 @@ public:
     bool saveWifiCredentials(const std::string& ssid, const std::string& password);
     bool saveWifiSsid(const std::string& ssid);
     bool saveWifiPassword(const std::string& password);
+    bool clearWifiCredentials();
+    bool clearAllConfig();
     bool saveTelegramBotToken(const std::string& token);
     bool saveTelegramAdminChatId(const std::string& chatId);
     bool saveGatewayId(const std::string& gatewayId);

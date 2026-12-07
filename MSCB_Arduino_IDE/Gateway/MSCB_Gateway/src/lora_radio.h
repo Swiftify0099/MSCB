@@ -13,6 +13,7 @@
 #include <stddef.h>
 #include <stdint.h>
 #include "gateway_pins.h"
+#include "sx1278_rx_diag.h"
 
 namespace mscb {
 
@@ -44,12 +45,14 @@ public:
     const hardware::LoraPinValidationReport& pinReport() const { return pinReport_; }
     const hardware::LoraPinAssignment& resolvedPins() const { return hardware::kGatewayLoraPins; }
     const char* lastTxDetail() const { return lastTxDetail_; }
+    const lora::Sx1278RxDiagState& rxDiagState() const { return rxDiag_; }
     String statusSummary() const;
 
 private:
     LoraInitStatus status_ = LoraInitStatus::UNINITIALIZED;
     hardware::LoraPinValidationReport pinReport_{};
     char lastTxDetail_[40] = "NONE";
+    lora::Sx1278RxDiagState rxDiag_{};
 };
 
 } // namespace mscb

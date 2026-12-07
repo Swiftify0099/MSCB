@@ -17,8 +17,9 @@ void WifiManager::begin() {
 
     const auto& cfg = configStore_.get();
     if (!cfg.hasWifiCredentials()) {
+        WiFi.disconnect(true, true); // Also clear any stale STA credentials in IDF nvs.net80211
         state_ = WifiState::UNCONFIGURED;
-        Serial.println("[WiFi] No SSID configured yet. Waiting for provisioning.");
+        Serial.println("[WiFi] No SSID configured yet (wifi_source=UNSET; NVS & driver STA cache clean). Waiting for provisioning.");
         return;
     }
 
@@ -45,6 +46,22 @@ void WifiManager::startConnect(const std::string& ssid, const std::string& pass,
 void WifiManager::poll() {
     const uint32_t now = millis();
     const wl_status_t wl = WiFi.status();
+
+    if (!configStore_.get().hasWifiCredentials()) {
+        if (state_ != WifiState::UNCONFIGURED) {
+            WiFi.disconnect(true, true); // Disconnect and clear driver STA cache on CLEAR_WIFI/CLEAR_CONFIG
+            xSemaphoreTake(mutex_, portMAX_DELAY);
+            state_ = WifiState::UNCONFIGURED;
+            hasFallback_ = false;
+            fallbackSsid_.clear();
+            fallbackPass_.clear();
+            pendingSsid_.clear();
+            pendingReport_ = WifiUpdateReport{};
+            xSemaphoreGive(mutex_);
+            Serial.println("[WiFi] Credentials cleared; disconnected and wiped driver STA cache. Waiting for provisioning.");
+        }
+        return;
+    }
 
     if (state_ == WifiState::UNCONFIGURED) {
         if (configStore_.get().hasWifiCredentials()) {

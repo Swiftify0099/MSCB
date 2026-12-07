@@ -34,8 +34,8 @@ struct PendingGatewayAction {
 
     uint64_t targetPoleId     = 0;
     uint64_t selectedParentId = 0;
-    char poleName[36]{};
-    char poleLocation[52]{};
+    char poleName[100]{};
+    char poleLocation[152]{};
     PoleSchedule schedule{};
 };
 
@@ -104,6 +104,8 @@ private:
     bool deliverMeshNotice(const std::string& adminChatId,
                            const RouterInputContext& ctx,
                            const MeshAdminNotice& notice);
+    void upsertRetryNotice(const MeshAdminNotice& notice, uint32_t nextAttemptMs, uint8_t attempts);
+    void drainNoticesWhileOffline(const std::string& reason);
     void dispatchMeshNotices(const std::string& adminChatId, const RouterInputContext& ctx);
 };
 

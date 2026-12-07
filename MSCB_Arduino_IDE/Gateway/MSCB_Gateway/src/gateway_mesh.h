@@ -38,7 +38,8 @@ enum class MeshNoticeType : uint8_t {
     POLE_OFFLINE_ALERT,
     POLE_RECOVERY_ALERT,
     SCHEDULE_ACK_RESULT,
-    POLE_OTA_EVENT
+    POLE_OTA_EVENT,
+    ROUTE_ASSIGN_RESULT
 };
 
 struct MeshAdminNotice {
@@ -69,6 +70,8 @@ struct MeshAdminNotice {
     uint8_t  schedOnMinute         = 0;
     uint8_t  schedOffHour          = 0;
     uint8_t  schedOffMinute        = 0;
+    RouteAssignStatus routeAssignStatus = RouteAssignStatus::NONE;
+    uint8_t  appliedRegState       = 0;
     char detail[96]{};
 };
 
@@ -106,7 +109,7 @@ public:
     void begin();
     void poll();
 
-    bool sendRouteAssign(uint64_t poleId);
+    bool sendRouteAssign(uint64_t poleId, std::string* outDetail = nullptr);
     bool sendMeshPing(uint64_t targetPoleId, std::string& outError);
 
     // Phase 3 encrypted command dispatch with mandatory latest-command supersession
@@ -164,6 +167,9 @@ public:
     const std::string& lastRadioTxDetail() const { return beaconScheduler_.lastRadioTxDetail(); }
     uint32_t packetDecodeOkCount() const { return packetDecodeOkCount_; }
     uint32_t packetDecodeFailCount() const { return packetDecodeFailCount_; }
+    uint32_t wrongProtocolVersionCount() const { return wrongProtocolVersionCount_; }
+    uint32_t routeAssignAckRxCount() const { return routeAssignAckRxCount_; }
+    uint32_t routeAssignTimeoutCount() const { return pendingRouteAssigns_.totalAckTimeouts(); }
     void noteBootValidationHalted() { beaconScheduler_.noteBootValidationBlocked(); }
     uint32_t discoveryRxCount() const { return discoveryRxCount_; }
     uint32_t discoveryDecodeFailCount() const { return discoveryDecodeFailCount_; }
@@ -198,6 +204,7 @@ private:
     ota::RadioTxPacer txPacer_{ota::RadioTxPacer::kDefaultGatewayGuardMs, lora::kActiveRadioConfig};
     GatewayBeaconScheduler beaconScheduler_{};
     uint32_t nextPacketId_ = 1;
+    uint32_t nextRouteEpoch_ = 1;
     uint32_t nextPingNonce_ = 1;
     uint32_t pendingPingNonce_ = 0;
     uint64_t pendingPingTarget_ = 0;
@@ -208,6 +215,9 @@ private:
     uint32_t txCount_ = 0;
     uint32_t packetDecodeOkCount_ = 0;
     uint32_t packetDecodeFailCount_ = 0;
+    uint32_t wrongProtocolVersionCount_ = 0;
+    uint32_t routeAssignAckRxCount_ = 0;
+    bool     routeDispatchTurn_ = true;
     uint32_t discoveryRxCount_ = 0;
     uint32_t discoveryDecodeFailCount_ = 0;
     uint32_t registryNewPendingCount_ = 0;
@@ -231,7 +241,15 @@ private:
     void sendGatewayBeacon();
     void dispatchNextQueuedCommand();
     void dispatchPendingRouteAssigns();
-    bool buildRouteAssignPacket(uint64_t poleId, mesh::MeshPacket& outPkt);
+    void pollRouteAssignAckTimeouts(uint32_t nowMs);
+    bool buildRouteAssignPacket(uint64_t poleId, uint32_t routeEpoch, mesh::MeshPacket& outPkt);
+    void emitRouteAssignNotice(const PoleRecord& rec,
+                               RouteAssignStatus status,
+                               uint8_t appliedRegState,
+                               uint64_t parentId,
+                               uint8_t hopCount,
+                               uint32_t routeEpoch,
+                               const char* detail);
     void drivePoleOtaCampaign();
     bool sendOtaVerifyAck(uint64_t poleId, uint32_t sessionId);
     void handleIncomingPacket(const mesh::MeshPacket& pkt, int rxRssi, float rxSnr);

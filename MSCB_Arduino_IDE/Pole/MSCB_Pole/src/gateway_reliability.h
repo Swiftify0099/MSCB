@@ -77,31 +77,68 @@ private:
 };
 
 struct DeferredRouteAssignEntry {
-    uint64_t poleId     = 0;
-    uint32_t queuedAtMs = 0;
-    uint32_t nextTryMs  = 0;
-    uint8_t  attempts   = 0;
+    uint64_t poleId        = 0;
+    uint32_t routeEpoch    = 0;
+    uint32_t queuedAtMs    = 0;
+    uint32_t nextTryMs     = 0;
+    uint8_t  attempts      = 0;
+    uint8_t  ackTimeouts   = 0;
+    uint32_t ackDeadlineMs = 0;
 };
 
 /**
  * @brief Deduplicated, bounded retry queue for Gateway ROUTE_ASSIGN frames when
- *        LoRa radio TX pacer is busy or immediate TX fails.
+ *        LoRa radio TX pacer is busy or immediate TX fails, plus awaiting-ACK
+ *        tracking until destination ROUTE_ASSIGN_ACK confirmation arrives.
  */
 class PendingRouteAssignQueue {
 public:
-    static constexpr size_t   kMaxEntries  = 16;
-    static constexpr uint8_t  kMaxAttempts = 6;
-    static constexpr uint32_t kRetryGapMs  = 250;
+    static constexpr size_t   kMaxEntries      = 16;
+    static constexpr uint8_t  kMaxAttempts     = 6;
+    static constexpr uint32_t kRetryGapMs      = 250;
+    static constexpr uint32_t kDefaultAckWaitMs = 4000;
+    static constexpr uint8_t  kMaxAckTimeouts  = 2;
 
-    bool enqueue(uint64_t poleId, uint32_t nowMs);
+    bool enqueue(uint64_t poleId, uint32_t nowMs, uint32_t routeEpoch = 0);
     bool popNextReady(uint32_t nowMs, DeferredRouteAssignEntry& outEntry);
     void reportOutcome(const DeferredRouteAssignEntry& entry, bool ok, uint32_t nowMs);
+    void reportBuildFailure(const DeferredRouteAssignEntry& entry, uint32_t nowMs, bool retryLater = true);
+    void trackAwaitingAck(uint64_t poleId,
+                          uint32_t routeEpoch,
+                          uint32_t nowMs,
+                          uint8_t priorAckTimeouts = 0,
+                          uint32_t ackTimeoutMs = kDefaultAckWaitMs);
+    bool confirmAck(uint64_t poleId, uint32_t ackEpoch, DeferredRouteAssignEntry* outConfirmed = nullptr);
+    void pollAckTimeouts(uint32_t nowMs,
+                         std::vector<DeferredRouteAssignEntry>& outRequeued,
+                         std::vector<DeferredRouteAssignEntry>& outTimedOut);
     void remove(uint64_t poleId);
     void clear();
     size_t size() const { return entries_.size(); }
+    size_t awaitingAckCount() const { return awaitingAck_.size(); }
+
+    uint32_t totalEnqueued() const { return totalEnqueued_; }
+    uint32_t totalRetries() const { return totalRetries_; }
+    uint32_t totalDroppedCapacity() const { return totalDroppedCapacity_; }
+    uint32_t totalDroppedMaxRetries() const { return totalDroppedMaxRetries_; }
+    uint32_t totalBuildFailures() const { return totalBuildFailures_; }
+    uint32_t totalAckConfirmed() const { return totalAckConfirmed_; }
+    uint32_t totalAckTimeouts() const { return totalAckTimeouts_; }
+    const char* lastFailureReason() const { return lastFailureReason_; }
+    uint64_t lastFailurePoleId() const { return lastFailurePoleId_; }
 
 private:
     std::vector<DeferredRouteAssignEntry> entries_;
+    std::vector<DeferredRouteAssignEntry> awaitingAck_;
+    uint32_t totalEnqueued_          = 0;
+    uint32_t totalRetries_           = 0;
+    uint32_t totalDroppedCapacity_   = 0;
+    uint32_t totalDroppedMaxRetries_ = 0;
+    uint32_t totalBuildFailures_     = 0;
+    uint32_t totalAckConfirmed_      = 0;
+    uint32_t totalAckTimeouts_       = 0;
+    const char* lastFailureReason_   = "NONE";
+    uint64_t lastFailurePoleId_      = 0;
 };
 
 } // namespace mscb

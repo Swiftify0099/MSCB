@@ -19,6 +19,7 @@
 #include "pole_scheduler.h"
 #include "relay_driver.h"
 #include "secure_mesh.h"
+#include "sx1278_rx_diag.h"
 #include "zmpt_sensor.h"
 
 namespace mscb {
@@ -169,6 +170,9 @@ public:
                                int8_t persistedDesiredRelayOn, // -1=unset, 0=OFF, 1=ON
                                const PoleSchedule& sched,
                                uint32_t persistedHighestProcessedSeq = 0);
+    bool bootRelayRestoreAttempted() const { return bootRelayRestoreAttempted_; }
+    bool bootRelayRestoreFailed() const { return bootRelayRestoreFailed_; }
+    const char* bootRelayRestoreReason() const { return bootRelayRestoreReason_; }
 
     RelayDriver& relay() { return relay_; }
     const RelayDriver& relay() const { return relay_; }
@@ -264,6 +268,19 @@ public:
     uint32_t rawRxByteCount() const { return rawRxByteCount_; }
     uint32_t packetDecodeOkCount() const { return packetDecodeOkCount_; }
     uint32_t packetDecodeFailCount() const { return packetDecodeFailCount_; }
+    uint32_t decodeNullOrZeroCount() const { return decodeNullOrZeroCount_; }
+    uint32_t decodeTooShortCount() const { return decodeTooShortCount_; }
+    uint32_t decodeTooLongCount() const { return decodeTooLongCount_; }
+    uint32_t decodeInvalidMagicCount() const { return decodeInvalidMagicCount_; }
+    uint32_t wrongProtocolVersionCount() const { return wrongProtocolVersionCount_; }
+    uint32_t decodeWrongPayloadLenCount() const { return decodeWrongPayloadLenCount_; }
+    uint32_t decodeCrc16FailCount() const { return decodeCrc16FailCount_; }
+    mesh::PacketDecodeStatus lastDecodeStatus() const { return lastDecodeStatus_; }
+    uint8_t  lastDecodeObservedVersion() const { return lastDecodeObservedVersion_; }
+    uint16_t lastDecodeObservedMagic() const { return lastDecodeObservedMagic_; }
+    uint32_t ineligibleParentRejectCount() const { return ineligibleParentRejectCount_; }
+    uint32_t forwardedBlockedNonActiveCount() const { return forwardedBlockedNonActiveCount_; }
+    uint32_t routeAssignAckSentCount() const { return routeAssignAckSentCount_; }
     uint32_t decodedGatewayBeaconCount() const { return decodedGatewayBeaconCount_; }
     uint32_t gatewayBeaconValidCount() const { return gatewayBeaconValidCount_; }
     uint32_t gatewayBeaconRejectOriginCount() const { return gatewayBeaconRejectOriginCount_; }
@@ -385,6 +402,22 @@ private:
     uint32_t rawRxByteCount_       = 0;
     uint32_t packetDecodeOkCount_  = 0;
     uint32_t packetDecodeFailCount_ = 0;
+    uint32_t decodeNullOrZeroCount_ = 0;
+    uint32_t decodeTooShortCount_ = 0;
+    uint32_t decodeTooLongCount_ = 0;
+    uint32_t decodeInvalidMagicCount_ = 0;
+    uint32_t wrongProtocolVersionCount_ = 0;
+    uint32_t decodeWrongPayloadLenCount_ = 0;
+    uint32_t decodeCrc16FailCount_ = 0;
+    mesh::PacketDecodeStatus lastDecodeStatus_ = mesh::PacketDecodeStatus::OK;
+    uint8_t  lastDecodeObservedVersion_ = 0;
+    uint16_t lastDecodeObservedMagic_   = 0;
+    uint32_t ineligibleParentRejectCount_ = 0;
+    uint32_t forwardedBlockedNonActiveCount_ = 0;
+    uint32_t routeAssignAckSentCount_ = 0;
+    bool     bootRelayRestoreAttempted_ = false;
+    bool     bootRelayRestoreFailed_    = false;
+    const char* bootRelayRestoreReason_ = "NONE";
     uint32_t decodedGatewayBeaconCount_ = 0;
     uint32_t gatewayBeaconValidCount_   = 0;
     uint32_t gatewayBeaconRejectOriginCount_ = 0;
@@ -503,6 +536,9 @@ struct PoleLoraDiagContext {
     uint8_t  syncWord         = 0;
     bool     implicitHeader   = false;
     uint32_t nowMs            = 0;
+    uint8_t  protocolVersion  = mesh::kProtocolVersion;
+    const char* fwVersion     = nullptr;
+    lora::Sx1278RxDiagState sx1278{};
 };
 
 const char* meshMsgTypeToString(uint8_t msgType);
