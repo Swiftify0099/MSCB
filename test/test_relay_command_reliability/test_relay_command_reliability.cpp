@@ -312,7 +312,7 @@ void test_relay_polarity_gpio26_safety_and_readback_mismatch() {
     TEST_ASSERT_TRUE(cmdMgr.onAckReceived(opened, 1150, updated, outcome));
     TEST_ASSERT_EQUAL_UINT8(static_cast<uint8_t>(CommandStatus::FAILED), static_cast<uint8_t>(updated.status));
     TEST_ASSERT_NOT_EQUAL(static_cast<uint8_t>(CommandStatus::TIMEOUT), static_cast<uint8_t>(updated.status));
-    TEST_ASSERT_TRUE(updated.detail.find("unconfirmed") != std::string::npos);
+    TEST_ASSERT_TRUE(updated.detail.find("relay polarity unconfirmed; GPIO26 not activated") != std::string::npos);
 
     // 12 & 13: ACTIVE_LOW and ACTIVE_HIGH GPIO26 mock operation
     pole::RelayDriver lowDrv(26, pole::RelayPolarity::ACTIVE_LOW);
@@ -371,6 +371,7 @@ void test_relay_polarity_gpio26_safety_and_readback_mismatch() {
     TEST_ASSERT_EQUAL_UINT8(static_cast<uint8_t>(CommandStatus::FAILED), static_cast<uint8_t>(updated.status));
     TEST_ASSERT_EQUAL_UINT8(static_cast<uint8_t>(security::RelayOutputState::UNKNOWN),
                             static_cast<uint8_t>(updated.confirmedRelay));
+    TEST_ASSERT_TRUE(updated.detail.find("GPIO26 output could not be verified") != std::string::npos);
 }
 
 // Scenarios 18, 19, 20:
@@ -610,6 +611,304 @@ void test_multihop_ack_forwarding_and_gateway_validation() {
     TEST_ASSERT_TRUE(timeouts[0].detail.find("physical relay state unknown") != std::string::npos);
 }
 
+// Phase B/F/G scenarios 2-7, 11-14, 33:
+// Gateway bounded retry lifecycle, airtime-aware per-hop timeouts, fresh outer packetId & NonceManager IV,
+// lost command / lost ACK recovery, supersession of RETRY_PENDING, late ACK completion,
+// retry exhaustion timeout message, and dispatched SEQ persistence across reboot.
+void test_gateway_bounded_retry_supersession_and_airtime_timeouts() {
+    // Airtime-aware timeout grows with hop count
+    const uint32_t t1 = CommandManager::calculateAttemptTimeoutMs(1);
+    const uint32_t t3 = CommandManager::calculateAttemptTimeoutMs(3);
+    TEST_ASSERT_TRUE(t1 >= 2000 && t1 <= 8000);
+    TEST_ASSERT_TRUE(t3 > t1 && t3 <= 8000);
+
+    security::MemoryNonceStore gwNonce, p1Nonce;
+    security::SecureMeshCodec gwCodec;
+    gwCodec.setNonceStore(&gwNonce);
+    TEST_ASSERT_TRUE(gwCodec.provisionNewKeyHex(kSharedKeyHex, mesh::kGatewayNodeId));
+
+    pole::PoleMeshNode p1(kPole1Id);
+    p1.setNonceStore(&p1Nonce);
+    TEST_ASSERT_TRUE(p1.provisionNewMeshKeyHex(kSharedKeyHex, 1));
+    p1.relay().setConfig(26, pole::RelayPolarity::ACTIVE_LOW);
+    TEST_ASSERT_TRUE(p1.relay().begin());
+    attachDirectToGateway(p1, 1000);
+    mesh::MeshPacket discard;
+    while (p1.popTxPacket(discard)) {}
+
+    PoleRegistry reg;
+    mesh::DiscoveryReportPayload rpt{};
+    rpt.poleId = kPole1Id; rpt.selectedParentId = mesh::kGatewayNodeId; rpt.hopCount = 1; rpt.parentLinkScore = 95;
+    reg.onDiscoveryReport(rpt, 1000);
+    std::string err;
+    TEST_ASSERT_TRUE(reg.registerPendingPole(kPole1Id, "P1", "Main Rd", mesh::kGatewayNodeId, 10, err));
+
+    CommandManager cmdMgr;
+    const auto b1 = cmdMgr.enqueueTargets({{kPole1Id, "P1"}}, 1, CommandScope::INDIVIDUAL, 2000);
+    TEST_ASSERT_EQUAL_UINT32(1, static_cast<uint32_t>(b1.queuedCount));
+
+    // Attempt 1: Gateway sends initial packet (SEQ=1) -> simulate LOST command packet (not delivered to p1)
+    PoleCommandRecord rec;
+    TEST_ASSERT_TRUE(cmdMgr.popNextReadyToSend(rec, 2010));
+    TEST_ASSERT_TRUE(reg.recordDispatchedCmdSeq(rec.targetPoleId, rec.seq));
+    TEST_ASSERT_EQUAL_UINT32(1, reg.find(kPole1Id)->lastCmdSeq); // SEQ persisted even before ACK
+    TEST_ASSERT_EQUAL_UINT8(static_cast<uint8_t>(security::RelayOutputState::UNKNOWN),
+                            reg.find(kPole1Id)->confirmedRelayState);
+
+    const uint64_t nonceBefore1 = gwCodec.nonceManager().nextCounter();
+    const mesh::MeshPacket pkt1 = buildRelayCmdPacket(gwCodec, {kPole1Id}, kPole1Id, kPole1Id, rec.commandId, rec.seq, rec.action);
+    TEST_ASSERT_EQUAL_UINT64(nonceBefore1 + 1, gwCodec.nonceManager().nextCounter());
+    TEST_ASSERT_TRUE(cmdMgr.markSent(rec.commandId, 2010, 1, t1));
+
+    // Before attemptTimeoutMs expires -> neither retry nor timeout!
+    std::vector<PoleCommandRecord> retryScheduled, timedOut;
+    cmdMgr.evaluateRetriesAndTimeouts(2010 + t1 - 10, retryScheduled, timedOut);
+    TEST_ASSERT_EQUAL_UINT32(0, static_cast<uint32_t>(retryScheduled.size()));
+    TEST_ASSERT_EQUAL_UINT32(0, static_cast<uint32_t>(timedOut.size()));
+
+    // After attemptTimeoutMs -> retry #1 scheduled (not timeout yet!)
+    const uint32_t tRetryCheck = 2010 + t1;
+    cmdMgr.evaluateRetriesAndTimeouts(tRetryCheck, retryScheduled, timedOut);
+    TEST_ASSERT_EQUAL_UINT32(1, static_cast<uint32_t>(retryScheduled.size()));
+    TEST_ASSERT_EQUAL_UINT32(0, static_cast<uint32_t>(timedOut.size()));
+    TEST_ASSERT_EQUAL_UINT8(static_cast<uint8_t>(CommandStatus::RETRY_PENDING),
+                            static_cast<uint8_t>(cmdMgr.findByCommandId(rec.commandId)->status));
+
+    // Before backoff expires, popNextReadyToSend returns false; once backoff expires, it returns same cmdId & SEQ
+    PoleCommandRecord retryRec;
+    TEST_ASSERT_FALSE(cmdMgr.popNextReadyToSend(retryRec, tRetryCheck + 10));
+    const uint32_t tRetryPop = retryScheduled[0].nextRetryAtMs;
+    TEST_ASSERT_TRUE(cmdMgr.popNextReadyToSend(retryRec, tRetryPop));
+    TEST_ASSERT_EQUAL_UINT32(rec.commandId, retryRec.commandId);
+    TEST_ASSERT_EQUAL_UINT32(rec.seq, retryRec.seq);
+    TEST_ASSERT_EQUAL_UINT8(1, retryRec.attemptCount);
+
+    // Attempt 2: fresh outer packetId & fresh NonceManager IV -> delivered to Pole, but first ACK is LOST!
+    const mesh::MeshPacket pkt2 = buildRelayCmdPacket(gwCodec, {kPole1Id}, kPole1Id, kPole1Id, retryRec.commandId, retryRec.seq, retryRec.action);
+    TEST_ASSERT_NOT_EQUAL(pkt1.packetId, pkt2.packetId);
+    TEST_ASSERT_EQUAL_UINT64(nonceBefore1 + 2, gwCodec.nonceManager().nextCounter());
+    TEST_ASSERT_TRUE(cmdMgr.markSent(retryRec.commandId, tRetryPop, 1, t1));
+
+    p1.onReceivePacket(pkt2, -62, 9.0f, tRetryPop + 20);
+    TEST_ASSERT_EQUAL_UINT32(1, p1.relayExecSuccessCount());
+    TEST_ASSERT_EQUAL_UINT8(0, p1.relay().readbackLevel()); // ACTIVE_LOW ON -> LOW
+    mesh::MeshPacket lostAck;
+    TEST_ASSERT_TRUE(popFirstMsgType(p1, mesh::MeshMsgType::RELAY_ACK, lostAck)); // Drop this ACK!
+
+    // Attempt 2 times out -> Attempt 3 (final retry) scheduled, delivered to Pole -> Pole recognizes duplicate,
+    // does NOT toggle GPIO twice, resends authenticated ACK -> Gateway verifies & completes CONFIRMED_ON!
+    const uint32_t tRetry2Check = tRetryPop + t1;
+    cmdMgr.evaluateRetriesAndTimeouts(tRetry2Check, retryScheduled, timedOut);
+    TEST_ASSERT_EQUAL_UINT32(1, static_cast<uint32_t>(retryScheduled.size()));
+    TEST_ASSERT_EQUAL_UINT32(0, static_cast<uint32_t>(timedOut.size()));
+
+    const uint32_t tRetry2Pop = retryScheduled[0].nextRetryAtMs;
+    TEST_ASSERT_TRUE(cmdMgr.popNextReadyToSend(retryRec, tRetry2Pop));
+    const mesh::MeshPacket pkt3 = buildRelayCmdPacket(gwCodec, {kPole1Id}, kPole1Id, kPole1Id, retryRec.commandId, retryRec.seq, retryRec.action);
+    TEST_ASSERT_NOT_EQUAL(pkt2.packetId, pkt3.packetId);
+    TEST_ASSERT_EQUAL_UINT64(nonceBefore1 + 3, gwCodec.nonceManager().nextCounter());
+    TEST_ASSERT_TRUE(cmdMgr.markSent(retryRec.commandId, tRetry2Pop, 1, t1));
+
+    p1.onReceivePacket(pkt3, -62, 9.0f, tRetry2Pop + 20);
+    TEST_ASSERT_EQUAL_UINT32(1, p1.relayExecSuccessCount()); // Still 1: never executed twice!
+    mesh::MeshPacket ack3;
+    TEST_ASSERT_TRUE(popFirstMsgType(p1, mesh::MeshMsgType::RELAY_ACK, ack3));
+    security::RelayAckPlain opened3;
+    TEST_ASSERT_TRUE(gwCodec.openRelayAck(ack3.payload, ack3.payloadLen, ack3.originId, ack3.finalDestId, opened3));
+    PoleCommandRecord updated;
+    AckMatchOutcome outcome;
+    TEST_ASSERT_TRUE(cmdMgr.onAckReceived(opened3, tRetry2Pop + 50, updated, outcome));
+    TEST_ASSERT_EQUAL_UINT8(static_cast<uint8_t>(CommandStatus::CONFIRMED_ON), static_cast<uint8_t>(updated.status));
+    TEST_ASSERT_TRUE(updated.detail.find("GPIO26 readback verified") != std::string::npos);
+
+    // 11 & 12: New command supersedes RETRY_PENDING; superseded command is never retried!
+    const auto bOld = cmdMgr.enqueueTargets({{kPole1Id, "P1"}}, 0, CommandScope::INDIVIDUAL, 20000);
+    TEST_ASSERT_TRUE(cmdMgr.popNextReadyToSend(rec, 20010));
+    TEST_ASSERT_TRUE(cmdMgr.markSent(rec.commandId, 20010, 1, t1));
+    cmdMgr.evaluateRetriesAndTimeouts(20010 + t1, retryScheduled, timedOut);
+    TEST_ASSERT_EQUAL_UINT8(static_cast<uint8_t>(CommandStatus::RETRY_PENDING),
+                            static_cast<uint8_t>(cmdMgr.findByCommandId(bOld.commandIds[0])->status));
+    const auto bNew = cmdMgr.enqueueTargets({{kPole1Id, "P1"}}, 1, CommandScope::INDIVIDUAL, 20020 + t1);
+    TEST_ASSERT_EQUAL_UINT32(1, static_cast<uint32_t>(bNew.supersededCount));
+    TEST_ASSERT_EQUAL_UINT8(static_cast<uint8_t>(CommandStatus::SUPERSEDED),
+                            static_cast<uint8_t>(cmdMgr.findByCommandId(bOld.commandIds[0])->status));
+    TEST_ASSERT_TRUE(cmdMgr.popNextReadyToSend(rec, 25000));
+    TEST_ASSERT_EQUAL_UINT32(bNew.commandIds[0], rec.commandId); // Only new command pops
+
+    // 14 & 33 & 13: Exhaust all 3 attempts -> final TIMEOUT reports "after 3 attempts" & UNKNOWN;
+    // late valid ACK can still update a timed-out command when un-superseded.
+    uint32_t simT = 25000;
+    for (int att = 0; att < CommandManager::kDefaultMaxAttempts; ++att) {
+        if (att > 0) {
+            TEST_ASSERT_TRUE(cmdMgr.popNextReadyToSend(rec, simT));
+        }
+        TEST_ASSERT_TRUE(cmdMgr.markSent(rec.commandId, simT, 1, t1));
+        simT += t1;
+        cmdMgr.evaluateRetriesAndTimeouts(simT, retryScheduled, timedOut);
+        if (att + 1 < CommandManager::kDefaultMaxAttempts) {
+            TEST_ASSERT_EQUAL_UINT32(1, static_cast<uint32_t>(retryScheduled.size()));
+            TEST_ASSERT_EQUAL_UINT32(0, static_cast<uint32_t>(timedOut.size()));
+            simT = retryScheduled[0].nextRetryAtMs;
+        } else {
+            TEST_ASSERT_EQUAL_UINT32(0, static_cast<uint32_t>(retryScheduled.size()));
+            TEST_ASSERT_EQUAL_UINT32(1, static_cast<uint32_t>(timedOut.size()));
+            TEST_ASSERT_EQUAL_UINT8(static_cast<uint8_t>(CommandStatus::TIMEOUT), static_cast<uint8_t>(timedOut[0].status));
+            TEST_ASSERT_EQUAL_UINT8(static_cast<uint8_t>(security::RelayOutputState::UNKNOWN),
+                                    static_cast<uint8_t>(timedOut[0].confirmedRelay));
+            TEST_ASSERT_TRUE(timedOut[0].detail.find("after 3 attempts") != std::string::npos);
+        }
+    }
+
+    // Late valid ACK arrives for timed-out command -> completes cleanly
+    security::RelayAckPlain lateAck{kPole1Id, rec.commandId, rec.seq,
+                                    static_cast<uint8_t>(security::AckExecStatus::OK),
+                                    static_cast<uint8_t>(security::RelayOutputState::ON), 0, 1};
+    TEST_ASSERT_TRUE(cmdMgr.onAckReceived(lateAck, simT + 100, updated, outcome));
+    TEST_ASSERT_EQUAL_UINT8(static_cast<uint8_t>(CommandStatus::CONFIRMED_ON), static_cast<uint8_t>(updated.status));
+}
+
+// Phase C & D scenarios 16, 17, 18, 21:
+// Pole local RF TX failure retains exact ACK and retries on backup parent with fresh outer packetId;
+// Intermediate Pole queue-full retains upstream RELAY_ACK and forwards 3-hop ACK unmodified.
+void test_pole_tx_fail_backup_parent_and_intermediate_queue_full_3hop() {
+    constexpr uint64_t kP1bId = 0x1B1B1B1B1B1BULL;
+    constexpr uint64_t kP3Id  = 0x333333333333ULL;
+
+    security::MemoryNonceStore gwNonce, p1Nonce, p1bNonce, p2Nonce, p3Nonce;
+    security::SecureMeshCodec gwCodec;
+    gwCodec.setNonceStore(&gwNonce);
+    TEST_ASSERT_TRUE(gwCodec.provisionNewKeyHex(kSharedKeyHex, mesh::kGatewayNodeId));
+
+    pole::PoleMeshNode p1(kPole1Id);
+    pole::PoleMeshNode p1b(kP1bId);
+    pole::PoleMeshNode p2(kPole2Id);
+    pole::PoleMeshNode p3(kP3Id);
+    p1.setNonceStore(&p1Nonce);
+    p1b.setNonceStore(&p1bNonce);
+    p2.setNonceStore(&p2Nonce);
+    p3.setNonceStore(&p3Nonce);
+    TEST_ASSERT_TRUE(p1.provisionNewMeshKeyHex(kSharedKeyHex, 1));
+    TEST_ASSERT_TRUE(p1b.provisionNewMeshKeyHex(kSharedKeyHex, 1));
+    TEST_ASSERT_TRUE(p2.provisionNewMeshKeyHex(kSharedKeyHex, 1));
+    TEST_ASSERT_TRUE(p3.provisionNewMeshKeyHex(kSharedKeyHex, 1));
+    p3.relay().setConfig(26, pole::RelayPolarity::ACTIVE_HIGH);
+    TEST_ASSERT_TRUE(p3.relay().begin());
+
+    // Attach P1 (stronger) & P1B (backup) -> GW; P2 -> P1 (backup P1B); P3 -> P2 (3 hops!)
+    mesh::MeshPacket gwB{};
+    gwB.msgType = mesh::MeshMsgType::GATEWAY_BEACON;
+    gwB.originId = mesh::kGatewayNodeId; gwB.prevHopId = mesh::kGatewayNodeId; gwB.packetId = gNextPktId++; gwB.maxHops = 1;
+    mesh::GatewayBeaconPayload gbp{1};
+    mesh::encodeGatewayBeacon(gbp, gwB.payload, sizeof(gwB.payload), gwB.payloadLen);
+    p1.onReceivePacket(gwB, -60, 9.0f, 1000);
+    p1b.onReceivePacket(gwB, -78, 5.0f, 1000);
+    p1.tick(1000);
+    p1b.tick(1000);
+
+    mesh::MeshPacket tx;
+    while (p1.popTxPacket(tx)) {
+        if (tx.msgType == mesh::MeshMsgType::POLE_BEACON) p2.onReceivePacket(tx, -62, 8.5f, 1000);
+    }
+    while (p1b.popTxPacket(tx)) {
+        if (tx.msgType == mesh::MeshMsgType::POLE_BEACON) p2.onReceivePacket(tx, -80, 4.0f, 1000);
+    }
+    p2.tick(1000);
+    while (p2.popTxPacket(tx)) {
+        if (tx.msgType == mesh::MeshMsgType::POLE_BEACON) p3.onReceivePacket(tx, -64, 8.0f, 1000);
+    }
+    p3.tick(1000);
+    while (p3.popTxPacket(tx)) {}
+
+    TEST_ASSERT_EQUAL_UINT64(kPole1Id, p2.primaryParentId());
+    TEST_ASSERT_EQUAL_UINT64(kP1bId, p2.backupParentId());
+    TEST_ASSERT_EQUAL_UINT64(kPole2Id, p3.primaryParentId());
+    TEST_ASSERT_EQUAL_UINT8(3, p3.hopCount());
+
+    // Send 3-hop command GW -> P1 -> P2 -> P3
+    const mesh::MeshPacket cmd3 = buildRelayCmdPacket(gwCodec, {kPole1Id, kPole2Id, kP3Id}, kP3Id, kP3Id, 77, 1, 1);
+    p1.onReceivePacket(cmd3, -60, 9.0f, 2000);
+    mesh::MeshPacket hop1, hop2;
+    TEST_ASSERT_TRUE(popFirstMsgType(p1, mesh::MeshMsgType::RELAY_CMD, hop1));
+    p2.onReceivePacket(hop1, -62, 8.5f, 2010);
+    TEST_ASSERT_TRUE(popFirstMsgType(p2, mesh::MeshMsgType::RELAY_CMD, hop2));
+    p3.onReceivePacket(hop2, -64, 8.0f, 2020);
+
+    TEST_ASSERT_EQUAL_UINT32(1, p3.relayExecSuccessCount());
+    mesh::MeshPacket p3Ack;
+    TEST_ASSERT_TRUE(popFirstMsgType(p3, mesh::MeshMsgType::RELAY_ACK, p3Ack));
+
+    // 16: Simulate local radio TX failure on P3 -> P3 retains exact ciphertext and retries with fresh outer packetId!
+    const uint32_t origAckPktId = p3Ack.packetId;
+    const uint64_t p3NonceBefore = p3.securityCodec().nonceManager().nextCounter();
+    p3.reportTxPacketCompleted(p3Ack, false, 2030);
+    TEST_ASSERT_EQUAL_UINT32(1, p3.relayAckTxFailCount());
+    TEST_ASSERT_EQUAL_UINT32(1, static_cast<uint32_t>(p3.pendingRelayAckCount()));
+
+    p3.tick(2040);
+    TEST_ASSERT_EQUAL_UINT64(p3NonceBefore, p3.securityCodec().nonceManager().nextCounter()); // Did NOT re-encrypt!
+    TEST_ASSERT_EQUAL_UINT32(1, p3.relayAckRetryCount());
+    mesh::MeshPacket p3AckRetry;
+    TEST_ASSERT_TRUE(popFirstMsgType(p3, mesh::MeshMsgType::RELAY_ACK, p3AckRetry));
+    TEST_ASSERT_NOT_EQUAL(origAckPktId, p3AckRetry.packetId);
+    TEST_ASSERT_EQUAL_UINT8(p3Ack.payloadLen, p3AckRetry.payloadLen);
+    TEST_ASSERT_EQUAL_UINT8_ARRAY(p3Ack.payload, p3AckRetry.payload, p3Ack.payloadLen);
+
+    // 17: Saturate intermediate P2's TX queue BEFORE P3's ACK arrives -> P2 retains upstream ACK!
+    for (uint32_t i = 0; i < pole::PoleMeshNode::kMaxTxQueueSize; ++i) {
+        mesh::MeshPacket filler{};
+        filler.msgType     = mesh::MeshMsgType::RELAY_ACK;
+        filler.originId    = kOtherId;
+        filler.finalDestId = mesh::kGatewayNodeId;
+        filler.prevHopId   = kOtherId;
+        filler.nextHopId   = kPole2Id;
+        filler.packetId    = 9000 + i;
+        filler.maxHops     = mesh::kMaxMeshHops;
+        filler.payloadLen  = 4;
+        p2.onReceivePacket(filler, -65, 8.0f, 2050);
+    }
+    p2.onReceivePacket(p3AckRetry, -64, 8.0f, 2060);
+    TEST_ASSERT_EQUAL_UINT32(1, p2.relayAckForwardQueueFullCount());
+    TEST_ASSERT_EQUAL_UINT32(1, static_cast<uint32_t>(p2.pendingRelayAckCount()));
+
+    // 18: Also fail P2's primary parent P1 so P2 fails over to Backup Parent P1B!
+    p2.reportParentTxFailure(2070);
+    p2.reportParentTxFailure(2080);
+    p2.reportParentTxFailure(2090);
+    TEST_ASSERT_EQUAL_UINT64(kP1bId, p2.primaryParentId());
+
+    // Drain 1 filler from P2, tick -> P2 retries forwarded P3 ACK via new parent P1B -> P1B forwards -> GW verifies!
+    TEST_ASSERT_TRUE(p2.popTxPacket(tx));
+    p2.tick(2100);
+    TEST_ASSERT_EQUAL_UINT32(0, static_cast<uint32_t>(p2.pendingRelayAckCount()));
+    TEST_ASSERT_EQUAL_UINT32(1, p2.relayAckRetryCount());
+
+    mesh::MeshPacket p2FwdAck;
+    bool foundP3Ack = false;
+    while (p2.popTxPacket(tx)) {
+        if (tx.msgType == mesh::MeshMsgType::RELAY_ACK && tx.originId == kP3Id) {
+            p2FwdAck = tx;
+            foundP3Ack = true;
+        }
+    }
+    TEST_ASSERT_TRUE(foundP3Ack);
+    TEST_ASSERT_EQUAL_UINT64(kP1bId, p2FwdAck.nextHopId);
+
+    p1b.onReceivePacket(p2FwdAck, -80, 4.0f, 2110);
+    mesh::MeshPacket gwAck;
+    TEST_ASSERT_TRUE(popFirstMsgType(p1b, mesh::MeshMsgType::RELAY_ACK, gwAck));
+    TEST_ASSERT_EQUAL_UINT64(mesh::kGatewayNodeId, gwAck.nextHopId);
+    TEST_ASSERT_EQUAL_UINT64(kP3Id, gwAck.originId);
+    TEST_ASSERT_EQUAL_UINT8_ARRAY(p3Ack.payload, gwAck.payload, p3Ack.payloadLen);
+
+    security::RelayAckPlain opened;
+    TEST_ASSERT_TRUE(gwCodec.openRelayAck(gwAck.payload, gwAck.payloadLen, gwAck.originId, gwAck.finalDestId, opened));
+    TEST_ASSERT_EQUAL_UINT64(kP3Id, opened.poleId);
+    TEST_ASSERT_EQUAL_UINT32(77, opened.commandId);
+    TEST_ASSERT_EQUAL_UINT32(1, opened.seq);
+    TEST_ASSERT_EQUAL_UINT8(static_cast<uint8_t>(security::AckExecStatus::OK), opened.execStatus);
+    TEST_ASSERT_EQUAL_UINT8(1, opened.gpioReadback);
+}
+
 int main(int argc, char** argv) {
     UNITY_BEGIN();
     RUN_TEST(test_authenticated_on_off_and_fingerprint_match);
@@ -618,5 +917,7 @@ int main(int argc, char** argv) {
     RUN_TEST(test_duplicate_conflicting_and_stale_command_handling);
     RUN_TEST(test_ack_queue_full_retention_and_parent_unavailable);
     RUN_TEST(test_multihop_ack_forwarding_and_gateway_validation);
+    RUN_TEST(test_gateway_bounded_retry_supersession_and_airtime_timeouts);
+    RUN_TEST(test_pole_tx_fail_backup_parent_and_intermediate_queue_full_3hop);
     return UNITY_END();
 }

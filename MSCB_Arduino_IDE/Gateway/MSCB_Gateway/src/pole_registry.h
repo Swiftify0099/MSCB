@@ -114,6 +114,7 @@ public:
     std::vector<PoleRecord> getDescendantsOf(uint64_t rootParentId, bool activeOnly = true) const;
 
     bool updateRelayFeedback(uint64_t poleId, uint32_t seq, uint8_t confirmedRelayState);
+    bool recordDispatchedCmdSeq(uint64_t poleId, uint32_t seq);
     bool updateHeartbeatTelemetry(const mesh::HeartbeatPayload& hb,
                                   uint32_t nowMs,
                                   uint32_t nowEpochSec);

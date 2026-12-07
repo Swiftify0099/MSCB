@@ -87,6 +87,15 @@ bool PoleRegistry::updateRelayFeedback(uint64_t poleId, uint32_t seq, uint8_t co
     return true;
 }
 
+bool PoleRegistry::recordDispatchedCmdSeq(uint64_t poleId, uint32_t seq) {
+    PoleRecord* rec = findMutable(poleId);
+    if (!rec || seq <= rec->lastCmdSeq) {
+        return false;
+    }
+    rec->lastCmdSeq = seq;
+    return true;
+}
+
 bool PoleRegistry::updateHeartbeatTelemetry(const mesh::HeartbeatPayload& hb,
                                             uint32_t nowMs,
                                             uint32_t nowEpochSec) {

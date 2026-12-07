@@ -19,6 +19,8 @@
 #include <string>
 #include <vector>
 
+#include "lora_radio_config.h"
+#include "ota_protocol.h"
 #include "secure_mesh.h"
 
 namespace mscb {
@@ -36,7 +38,8 @@ enum class CommandStatus : uint8_t {
     CONFIRMED_OFF,
     SUPERSEDED,
     TIMEOUT,
-    FAILED
+    FAILED,
+    RETRY_PENDING
 };
 
 enum class AckMatchOutcome : uint8_t {
@@ -59,8 +62,13 @@ struct PoleCommandRecord {
     CommandStatus status = CommandStatus::QUEUED;
     security::RelayOutputState confirmedRelay = security::RelayOutputState::UNKNOWN;
     uint8_t  gpioReadback = 0xFF;
+    uint8_t  attemptCount = 0;
+    uint8_t  maxAttempts  = 3;
+    uint8_t  hopCount     = 1;
     uint32_t createdMs  = 0;
     uint32_t sentMs     = 0;
+    uint32_t nextRetryAtMs = 0;
+    uint32_t attemptTimeoutMs = 8000;
     uint32_t completedMs = 0;
     std::string detail;
 };
@@ -79,8 +87,15 @@ struct EnqueueBatchResult {
 
 class CommandManager {
 public:
-    static constexpr size_t   kMaxHistoryEntries = 64;
+    static constexpr size_t   kMaxHistoryEntries   = 64;
     static constexpr uint32_t kDefaultAckTimeoutMs = 8000;
+    static constexpr uint8_t  kDefaultMaxAttempts  = 3;
+
+    static uint32_t calculateAttemptTimeoutMs(uint8_t hopCount,
+                                              const lora::LoRaRadioConfig& cfg = lora::kActiveRadioConfig);
+    static uint32_t calculateRetryBackoffMs(uint8_t completedAttempts,
+                                            uint8_t hopCount,
+                                            const lora::LoRaRadioConfig& cfg = lora::kActiveRadioConfig);
 
     void seedMinSeqForPole(uint64_t poleId, uint32_t minSeq);
     uint32_t currentSeqForPole(uint64_t poleId) const;
@@ -89,12 +104,20 @@ public:
     EnqueueBatchResult enqueueTargets(const std::vector<CommandTargetSpec>& targets,
                                       uint8_t action,
                                       CommandScope scope,
-                                      uint32_t nowMs);
+                                      uint32_t nowMs,
+                                      uint8_t maxAttempts = kDefaultMaxAttempts);
 
-    // Fetches next QUEUED command for LoRa TX; superseded commands are skipped/never sent
-    bool popNextReadyToSend(PoleCommandRecord& outRecord);
-    bool markSent(uint32_t commandId, uint32_t nowMs);
+    // Fetches next QUEUED or due RETRY_PENDING command for LoRa TX; superseded commands are skipped
+    bool popNextReadyToSend(PoleCommandRecord& outRecord, uint32_t nowMs = 0);
+    bool markSent(uint32_t commandId,
+                  uint32_t nowMs,
+                  uint8_t hopCount = 1,
+                  uint32_t attemptTimeoutMs = kDefaultAckTimeoutMs);
     bool markSendFailed(uint32_t commandId, const std::string& reason, uint32_t nowMs);
+    bool markRetryOrFail(uint32_t commandId,
+                         const std::string& reason,
+                         uint32_t nowMs,
+                         uint8_t hopCount = 1);
 
     // Processes an authenticated destination RELAY_ACK; returns true if matched active command
     bool onAckReceived(const security::RelayAckPlain& ack,
@@ -105,13 +128,19 @@ public:
                        PoleCommandRecord& outUpdated,
                        AckMatchOutcome& outOutcome);
 
-    // Checks pending SENT_AWAITING_ACK entries against ackTimeoutMs
+    // Evaluates bounded retry scheduling and final timeout exhaustion using airtime-aware per-attempt timeouts
+    void evaluateRetriesAndTimeouts(uint32_t nowMs,
+                                    std::vector<PoleCommandRecord>& outRetryScheduled,
+                                    std::vector<PoleCommandRecord>& outTimedOut);
+
+    // Checks pending SENT_AWAITING_ACK entries against fixed ackTimeoutMs (single-attempt timeout helper)
     std::vector<PoleCommandRecord> checkTimeouts(uint32_t nowMs,
                                                  uint32_t ackTimeoutMs = kDefaultAckTimeoutMs);
 
     const PoleCommandRecord* findByCommandId(uint32_t commandId) const;
     std::vector<PoleCommandRecord> snapshotRecent(size_t maxItems = 32) const;
     std::vector<PoleCommandRecord> snapshotBatch(uint32_t batchId) const;
+    std::vector<PoleCommandRecord> snapshotLatestPerPole() const;
 
     static const char* statusToString(CommandStatus st);
 

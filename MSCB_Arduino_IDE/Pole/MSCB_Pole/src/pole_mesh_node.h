@@ -86,6 +86,8 @@ enum class PoleDiagEvent : uint8_t {
     RELAY_ACK_NO_PARENT,
     RELAY_ACK_SEAL_FAILED,
     RELAY_ACK_QUEUE_FULL_RETAINED,
+    RELAY_ACK_TX_FAIL_RETAINED,
+    RELAY_ACK_FWD_QUEUE_FULL_RETAINED,
     RELAY_ACK_RETRY_QUEUED,
     RELAY_ACK_DROPPED_MAX_RETRIES
 };
@@ -203,6 +205,9 @@ public:
     uint32_t relayAckQueueFullCount() const { return relayAckQueueFullCount_; }
     uint32_t relayAckQueueSuccessCount() const { return relayAckQueueSuccessCount_; }
     uint32_t relayAckTxCompleteCount() const { return relayAckTxCompleteCount_; }
+    uint32_t relayAckTxFailCount() const { return relayAckTxFailCount_; }
+    uint32_t relayAckRetryCount() const { return relayAckRetryCount_; }
+    uint32_t relayAckForwardQueueFullCount() const { return relayAckForwardQueueFullCount_; }
     uint32_t relayParentUnavailableCount() const { return relayParentUnavailableCount_; }
     size_t pendingRelayAckCount() const { return pendingRelayAcks_.size(); }
     const char* lastSecurityRejectReason() const { return lastSecurityRejectReason_; }
@@ -301,6 +306,9 @@ private:
     uint32_t relayAckQueueFullCount_     = 0;
     uint32_t relayAckQueueSuccessCount_  = 0;
     uint32_t relayAckTxCompleteCount_    = 0;
+    uint32_t relayAckTxFailCount_        = 0;
+    uint32_t relayAckRetryCount_         = 0;
+    uint32_t relayAckForwardQueueFullCount_ = 0;
     uint32_t relayParentUnavailableCount_ = 0;
     uint32_t gatewayBeaconRxCount_ = 0;
     uint32_t discoveryQueuedCount_ = 0;
@@ -328,8 +336,10 @@ private:
 
     struct PendingRelayAckEntry {
         mesh::MeshPacket pkt{};
-        uint8_t  retryCount    = 0;
-        uint32_t lastAttemptMs = 0;
+        uint8_t  retryCount         = 0;
+        uint32_t lastAttemptMs      = 0;
+        bool     needsFreshPacketId = false;
+        bool     wasAlreadyCounted  = false;
     };
 
     std::vector<mesh::MeshPacket> txQueue_;
@@ -359,9 +369,13 @@ private:
                                 security::RelayOutputState relayState,
                                 uint8_t gpioReadback,
                                 uint32_t nowMs);
+    bool retainRelayAckForRetry(const mesh::MeshPacket& pkt,
+                                bool needsFreshPacketId,
+                                bool wasAlreadyCounted,
+                                uint32_t nowMs);
     void flushPendingRelayAcks(uint32_t nowMs);
     void sendScheduleAck(const security::ScheduleAckPlain& ack);
-    void forwardUpstream(const mesh::MeshPacket& pkt);
+    void forwardUpstream(const mesh::MeshPacket& pkt, uint32_t nowMs);
     void forwardDownstream(const mesh::MeshPacket& pkt);
 };
 

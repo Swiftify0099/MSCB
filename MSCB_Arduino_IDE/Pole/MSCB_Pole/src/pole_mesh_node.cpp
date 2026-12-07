@@ -538,12 +538,48 @@ void PoleMeshNode::reportParentTxFailure(uint32_t nowMs) {
 }
 
 void PoleMeshNode::reportTxPacketCompleted(const mesh::MeshPacket& pkt, bool ok, uint32_t nowMs) {
-    if (ok && pkt.msgType == mesh::MeshMsgType::RELAY_ACK && pkt.originId == selfId_) {
-        ++relayAckTxCompleteCount_;
+    if (pkt.msgType == mesh::MeshMsgType::RELAY_ACK) {
+        if (ok) {
+            if (pkt.originId == selfId_) {
+                ++relayAckTxCompleteCount_;
+            }
+        } else {
+            ++relayAckTxFailCount_;
+            retainRelayAckForRetry(pkt, true /* needsFreshPacketId */, true /* wasAlreadyCounted */, nowMs);
+            emitDiag(PoleDiagEvent::RELAY_ACK_TX_FAIL_RETAINED,
+                     pkt.originId,
+                     0,
+                     pkt.hopCount,
+                     static_cast<int16_t>(pendingRelayAcks_.size()),
+                     static_cast<uint8_t>(regState_));
+        }
     }
     if (!ok && selection_.hasParent && pkt.nextHopId == selection_.primaryParentId) {
         reportParentTxFailure(nowMs);
     }
+}
+
+bool PoleMeshNode::retainRelayAckForRetry(const mesh::MeshPacket& pkt,
+                                          bool needsFreshPacketId,
+                                          bool wasAlreadyCounted,
+                                          uint32_t nowMs) {
+    if (pendingRelayAcks_.size() >= kMaxPendingRelayAckQueue) {
+        pendingRelayAcks_.erase(pendingRelayAcks_.begin());
+        emitDiag(PoleDiagEvent::RELAY_ACK_DROPPED_MAX_RETRIES,
+                 pkt.originId,
+                 0,
+                 pkt.hopCount,
+                 0,
+                 static_cast<uint8_t>(regState_));
+    }
+    PendingRelayAckEntry entry;
+    entry.pkt                = pkt; // Exact encrypted MeshPacket retained (never re-encrypted)
+    entry.retryCount         = 0;
+    entry.lastAttemptMs      = nowMs;
+    entry.needsFreshPacketId = needsFreshPacketId;
+    entry.wasAlreadyCounted  = wasAlreadyCounted;
+    pendingRelayAcks_.push_back(entry);
+    return true;
 }
 
 RelayAckResult PoleMeshNode::sendRelayAck(uint32_t commandId,
@@ -615,20 +651,7 @@ RelayAckResult PoleMeshNode::sendRelayAck(uint32_t commandId,
     }
 
     ++relayAckQueueFullCount_;
-    if (pendingRelayAcks_.size() >= kMaxPendingRelayAckQueue) {
-        pendingRelayAcks_.erase(pendingRelayAcks_.begin());
-        emitDiag(PoleDiagEvent::RELAY_ACK_DROPPED_MAX_RETRIES,
-                 selection_.primaryParentId,
-                 0,
-                 selection_.hopCount,
-                 0,
-                 static_cast<uint8_t>(execStatus));
-    }
-    PendingRelayAckEntry entry;
-    entry.pkt           = reply; // Exact encrypted MeshPacket retained (never re-encrypted)
-    entry.retryCount    = 0;
-    entry.lastAttemptMs = nowMs;
-    pendingRelayAcks_.push_back(entry);
+    retainRelayAckForRetry(reply, false /* needsFreshPacketId */, false /* wasAlreadyCounted */, nowMs);
     emitDiag(PoleDiagEvent::RELAY_ACK_QUEUE_FULL_RETAINED,
              selection_.primaryParentId,
              0,
@@ -649,9 +672,25 @@ void PoleMeshNode::flushPendingRelayAcks(uint32_t nowMs) {
         PendingRelayAckEntry& front = pendingRelayAcks_.front();
         // Update routing next-hop only if parent changed; encrypted payload & IV remain untouched
         front.pkt.nextHopId = selection_.primaryParentId;
+        if (front.needsFreshPacketId) {
+            if (front.pkt.originId == selfId_) {
+                front.pkt.packetId = nextPacketId_++;
+            } else {
+                // Keep outer packetId distinct from previous failed TX without touching inner ciphertext
+                front.pkt.packetId = (front.pkt.packetId ^ 0x80000000UL) + 1UL;
+            }
+            front.needsFreshPacketId = false;
+        }
         if (enqueueTx(front.pkt, true)) {
-            ++ackSentCount_;
-            ++relayAckQueueSuccessCount_;
+            ++relayAckRetryCount_;
+            if (front.pkt.originId == selfId_) {
+                ++relayAckQueueSuccessCount_;
+                if (!front.wasAlreadyCounted) {
+                    ++ackSentCount_;
+                }
+            } else if (!front.wasAlreadyCounted) {
+                ++forwardedCount_;
+            }
             emitDiag(PoleDiagEvent::RELAY_ACK_RETRY_QUEUED,
                      selection_.primaryParentId,
                      0,
@@ -1335,14 +1374,29 @@ void PoleMeshNode::handleLocalDestination(const mesh::MeshPacket& pkt,
     }
 }
 
-void PoleMeshNode::forwardUpstream(const mesh::MeshPacket& pkt) {
+void PoleMeshNode::forwardUpstream(const mesh::MeshPacket& pkt, uint32_t nowMs) {
+    if (pkt.hopCount + 1 >= pkt.maxHops) {
+        return;
+    }
+    const bool isRelayAck = (pkt.msgType == mesh::MeshMsgType::RELAY_ACK);
     if (!selection_.hasParent || selection_.primaryParentId == 0) {
+        if (isRelayAck) {
+            ++relayParentUnavailableCount_;
+            mesh::MeshPacket deferred = pkt;
+            deferred.prevHopId = selfId_;
+            deferred.nextHopId = 0;
+            deferred.hopCount  = static_cast<uint8_t>(pkt.hopCount + 1);
+            retainRelayAckForRetry(deferred, false, false, nowMs);
+            emitDiag(PoleDiagEvent::RELAY_ACK_FWD_QUEUE_FULL_RETAINED,
+                     pkt.originId,
+                     0,
+                     deferred.hopCount,
+                     static_cast<int16_t>(pendingRelayAcks_.size()),
+                     static_cast<uint8_t>(regState_));
+        }
         return;
     }
     if (selection_.primaryParentId == pkt.prevHopId) {
-        return;
-    }
-    if (pkt.hopCount + 1 >= pkt.maxHops) {
         return;
     }
     mesh::MeshPacket fwd = pkt;
@@ -1354,6 +1408,15 @@ void PoleMeshNode::forwardUpstream(const mesh::MeshPacket& pkt) {
                            pkt.msgType == mesh::MeshMsgType::SCHEDULE_ACK);
     if (enqueueTx(fwd, highPrio)) {
         ++forwardedCount_;
+    } else if (isRelayAck) {
+        ++relayAckForwardQueueFullCount_;
+        retainRelayAckForRetry(fwd, false, false, nowMs);
+        emitDiag(PoleDiagEvent::RELAY_ACK_FWD_QUEUE_FULL_RETAINED,
+                 pkt.originId,
+                 0,
+                 fwd.hopCount,
+                 static_cast<int16_t>(pendingRelayAcks_.size()),
+                 static_cast<uint8_t>(regState_));
     }
 }
 
@@ -1456,7 +1519,7 @@ void PoleMeshNode::onReceivePacket(const mesh::MeshPacket& pkt,
     }
 
     if (pkt.finalDestId == mesh::kGatewayNodeId) {
-        forwardUpstream(pkt);
+        forwardUpstream(pkt, nowMs);
     } else {
         forwardDownstream(pkt);
     }

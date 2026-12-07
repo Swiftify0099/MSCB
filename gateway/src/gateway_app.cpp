@@ -36,16 +36,31 @@ void GatewayApp::begin() {
             const bool nonceReady = (nonceSt == security::NonceManagerStatus::READY);
             Serial.printf(
                 "[GatewayMeshDiag] %s KEY_FINGERPRINT=%s %s NONCE_FAILURE_REASON=%s "
-                "sec_ready=%s ack_rx=%lu ack_auth_fail=%lu ack_unmatched=%lu cmd_timeout=%lu\n",
+                "sec_ready=%s lora_ready=%s lora=\"%s\" cmd_tx=%lu cmd_retry=%lu cmd_timeout=%lu "
+                "ack_rx=%lu ack_auth_fail=%lu ack_unmatched=%lu\n",
                 cfg.hasMeshKey() ? "KEY_PRESENT" : "KEY_MISSING",
                 self->gatewayMesh_.keyFingerprint().c_str(),
                 nonceReady ? "NONCE_MANAGER_READY" : "NONCE_MANAGER_FAILED",
                 nonceReady ? "NONE" : security::NonceManager::statusToString(nonceSt),
                 self->gatewayMesh_.isSecurityReady() ? "YES" : "NO",
+                self->loraRadio_.isReady() ? "YES" : "NO",
+                self->loraRadio_.statusSummary().c_str(),
+                static_cast<unsigned long>(self->gatewayMesh_.relayCmdTxCount()),
+                static_cast<unsigned long>(self->gatewayMesh_.relayCmdRetryCount()),
+                static_cast<unsigned long>(self->gatewayMesh_.commandTimeoutCount()),
                 static_cast<unsigned long>(self->gatewayMesh_.ackRxCount()),
                 static_cast<unsigned long>(self->gatewayMesh_.ackAuthFailCount()),
-                static_cast<unsigned long>(self->gatewayMesh_.unmatchedAckCount()),
-                static_cast<unsigned long>(self->gatewayMesh_.commandTimeoutCount()));
+                static_cast<unsigned long>(self->gatewayMesh_.unmatchedAckCount()));
+            const auto latestPerPole = self->gatewayMesh_.snapshotLatestCommandsPerPole();
+            for (const auto& cmd : latestPerPole) {
+                Serial.printf("[GatewayCmd] pole=%s cmd=#%lu seq=%lu status=%s attempts=%u/%u\n",
+                              mscb::mesh::formatNodeId(cmd.targetPoleId).c_str(),
+                              static_cast<unsigned long>(cmd.commandId),
+                              static_cast<unsigned long>(cmd.seq),
+                              CommandManager::statusToString(cmd.status),
+                              static_cast<unsigned>(cmd.attemptCount),
+                              static_cast<unsigned>(cmd.maxAttempts));
+            }
         },
         this);
     wifiManager_.begin();
@@ -258,10 +273,10 @@ void GatewayApp::processPendingTelegramActions() {
 
                 EnqueueBatchResult batchRes;
                 if (gatewayMesh_.enqueueRelayCommands(targets, act, scope, batchRes, err)) {
-                    char msg[192];
+                    char msg[224];
                     snprintf(msg, sizeof(msg),
-                             "Command Sent (%s)\nTargets queued: %u (Superseded older pending: %u)\n"
-                             "Awaiting Target Pole ACK(s)...",
+                             "Command Queued (%s)\nTargets queued: %u (Superseded older pending: %u)\n"
+                             "Awaiting destination Pole ACK (physical relay unconfirmed until authenticated ACK arrives)...",
                              act ? "ON" : "OFF",
                              static_cast<unsigned>(batchRes.queuedCount),
                              static_cast<unsigned>(batchRes.supersededCount));
@@ -384,7 +399,7 @@ void GatewayApp::loop() {
             : (loraRadio_.status() == LoraInitStatus::PIN_CONFLICT ? "PIN_CONFLICT" : "INIT_FAILED");
         Serial.printf("[Health] wifi=%s tg_verified=%s lora=%s sec_ready=%s beacon_tx=%lu disc_rx=%lu disc_fail=%lu "
                       "new_pending=%lu reg_persist_fail=%lu tg_notice_ok=%lu tg_notice_fail=%lu "
-                      "ack_rx=%lu ack_auth_fail=%lu ack_unmatched=%lu cmd_timeout=%lu "
+                      "cmd_tx=%lu cmd_retry=%lu ack_rx=%lu ack_auth_fail=%lu ack_unmatched=%lu cmd_timeout=%lu "
                       "mesh_rx=%lu mesh_tx=%lu max_core1_loop=%lu us tg_poll=%lu ms heap=%lu\n",
                       snap.connected ? "UP" : "DOWN",
                       telegramService_.isApiVerified() ? "YES" : "NO",
@@ -397,6 +412,8 @@ void GatewayApp::loop() {
                       static_cast<unsigned long>(poleRegistry_.persistFailureCount()),
                       static_cast<unsigned long>(gatewayMesh_.noticeQueueOkCount()),
                       static_cast<unsigned long>(gatewayMesh_.noticeQueueFailCount()),
+                      static_cast<unsigned long>(gatewayMesh_.relayCmdTxCount()),
+                      static_cast<unsigned long>(gatewayMesh_.relayCmdRetryCount()),
                       static_cast<unsigned long>(gatewayMesh_.ackRxCount()),
                       static_cast<unsigned long>(gatewayMesh_.ackAuthFailCount()),
                       static_cast<unsigned long>(gatewayMesh_.unmatchedAckCount()),

@@ -102,6 +102,7 @@ public:
     bool isPoleOtaRunning() const;
 
     std::vector<PoleCommandRecord> snapshotRecentCommands(size_t maxItems = 32) const;
+    std::vector<PoleCommandRecord> snapshotLatestCommandsPerPole() const;
     bool dequeueAdminNotice(MeshAdminNotice& outNotice);
     bool isSecurityReady() const;
     std::string keyFingerprint() const;
@@ -116,6 +117,8 @@ public:
     uint32_t registryNewPendingCount() const { return registryNewPendingCount_; }
     uint32_t noticeQueueOkCount() const { return noticeQueueOkCount_; }
     uint32_t noticeQueueFailCount() const { return noticeQueueFailCount_; }
+    uint32_t relayCmdTxCount() const { return relayCmdTxCount_; }
+    uint32_t relayCmdRetryCount() const { return relayCmdRetryCount_; }
     uint32_t ackRxCount() const { return ackRxCount_; }
     uint32_t ackAuthFailCount() const { return ackAuthFailCount_; }
     uint32_t unmatchedAckCount() const { return unmatchedAckCount_; }
@@ -156,6 +159,8 @@ private:
     uint32_t registryNewPendingCount_ = 0;
     uint32_t noticeQueueOkCount_ = 0;
     uint32_t noticeQueueFailCount_ = 0;
+    uint32_t relayCmdTxCount_ = 0;
+    uint32_t relayCmdRetryCount_ = 0;
     uint32_t ackRxCount_ = 0;
     uint32_t ackAuthFailCount_ = 0;
     uint32_t unmatchedAckCount_ = 0;

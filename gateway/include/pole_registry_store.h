@@ -49,6 +49,7 @@ public:
     std::vector<PoleRecord> snapshotChildrenOf(uint64_t parentId, bool activeOnly = true) const;
     std::vector<PoleRecord> snapshotDescendantsOf(uint64_t rootParentId, bool activeOnly = true) const;
     bool updateRelayFeedback(uint64_t poleId, uint32_t seq, uint8_t confirmedRelayState);
+    bool recordDispatchedCmdSeq(uint64_t poleId, uint32_t seq);
 
     // Phase 4 heartbeat, offline detection, last-known voltage & schedule persistence
     bool onHeartbeat(const mesh::HeartbeatPayload& hb,

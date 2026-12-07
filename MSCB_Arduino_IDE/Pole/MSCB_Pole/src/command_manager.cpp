@@ -1,8 +1,39 @@
 #include "command_manager.h"
 
 #include <algorithm>
+#include <cstdio>
 
 namespace mscb {
+
+uint32_t CommandManager::calculateAttemptTimeoutMs(uint8_t hopCount,
+                                                   const lora::LoRaRadioConfig& cfg) {
+    const uint8_t hops = (hopCount == 0)
+        ? 1
+        : (hopCount > mesh::kMaxMeshHops ? mesh::kMaxMeshHops : hopCount);
+    const size_t cmdWireBytes = mesh::kPacketHeaderBytes + 3 + static_cast<size_t>(hops) * 8 + 46 + mesh::kPacketCrcBytes;
+    const size_t ackWireBytes = mesh::kPacketHeaderBytes + 48 + mesh::kPacketCrcBytes;
+    const uint32_t cmdAirMs = ota::calculateLoRaAirtimeMs(cmdWireBytes, cfg);
+    const uint32_t ackAirMs = ota::calculateLoRaAirtimeMs(ackWireBytes, cfg);
+    uint32_t timeoutMs = static_cast<uint32_t>(hops) * (cmdAirMs + ackAirMs + 150UL) + 1200UL;
+    if (timeoutMs < 2000UL) timeoutMs = 2000UL;
+    if (timeoutMs > 8000UL) timeoutMs = 8000UL;
+    return timeoutMs;
+}
+
+uint32_t CommandManager::calculateRetryBackoffMs(uint8_t completedAttempts,
+                                                 uint8_t hopCount,
+                                                 const lora::LoRaRadioConfig& cfg) {
+    const uint8_t hops = (hopCount == 0)
+        ? 1
+        : (hopCount > mesh::kMaxMeshHops ? mesh::kMaxMeshHops : hopCount);
+    const uint8_t idx = (completedAttempts == 0) ? 1 : completedAttempts;
+    const size_t ackWireBytes = mesh::kPacketHeaderBytes + 48 + mesh::kPacketCrcBytes;
+    const uint32_t ackAirMs = ota::calculateLoRaAirtimeMs(ackWireBytes, cfg);
+    uint32_t backoffMs = static_cast<uint32_t>(idx) * (ackAirMs + 150UL) + static_cast<uint32_t>(hops) * 100UL;
+    if (backoffMs < 350UL) backoffMs = 350UL;
+    if (backoffMs > 2000UL) backoffMs = 2000UL;
+    return backoffMs;
+}
 
 void CommandManager::seedMinSeqForPole(uint64_t poleId, uint32_t minSeq) {
     for (auto& s : seqTable_) {
@@ -39,7 +70,9 @@ size_t CommandManager::supersedePendingForTarget(uint64_t targetPoleId, uint32_t
     size_t count = 0;
     for (auto& r : records_) {
         if (r.targetPoleId == targetPoleId &&
-            (r.status == CommandStatus::QUEUED || r.status == CommandStatus::SENT_AWAITING_ACK)) {
+            (r.status == CommandStatus::QUEUED ||
+             r.status == CommandStatus::RETRY_PENDING ||
+             r.status == CommandStatus::SENT_AWAITING_ACK)) {
             r.status = CommandStatus::SUPERSEDED;
             r.completedMs = nowMs;
             r.detail = "Superseded by newer command before completion";
@@ -53,7 +86,9 @@ void CommandManager::trimHistoryIfNeeded() {
     while (records_.size() > kMaxHistoryEntries) {
         // Prefer removing oldest completed records first
         auto it = std::find_if(records_.begin(), records_.end(), [](const PoleCommandRecord& r) {
-            return r.status != CommandStatus::QUEUED && r.status != CommandStatus::SENT_AWAITING_ACK;
+            return r.status != CommandStatus::QUEUED &&
+                   r.status != CommandStatus::RETRY_PENDING &&
+                   r.status != CommandStatus::SENT_AWAITING_ACK;
         });
         if (it != records_.end()) {
             records_.erase(it);
@@ -66,9 +101,11 @@ void CommandManager::trimHistoryIfNeeded() {
 EnqueueBatchResult CommandManager::enqueueTargets(const std::vector<CommandTargetSpec>& targets,
                                                   uint8_t action,
                                                   CommandScope scope,
-                                                  uint32_t nowMs) {
+                                                  uint32_t nowMs,
+                                                  uint8_t maxAttempts) {
     EnqueueBatchResult res;
     res.batchId = nextBatchId_++;
+    const uint8_t boundedAttempts = (maxAttempts == 0) ? 1 : maxAttempts;
 
     for (const auto& t : targets) {
         if (t.poleId <= mesh::kGatewayNodeId) {
@@ -82,16 +119,20 @@ EnqueueBatchResult CommandManager::enqueueTargets(const std::vector<CommandTarge
         const uint32_t seq   = allocateNextSeq(t.poleId);
 
         PoleCommandRecord rec;
-        rec.commandId    = cmdId;
-        rec.batchId      = res.batchId;
-        rec.targetPoleId = t.poleId;
-        rec.targetName   = t.name;
-        rec.action       = action ? 1 : 0;
-        rec.scope        = scope;
-        rec.seq          = seq;
-        rec.status       = CommandStatus::QUEUED;
-        rec.createdMs    = nowMs;
-        rec.detail       = "Queued for encrypted LoRa transmission";
+        rec.commandId        = cmdId;
+        rec.batchId          = res.batchId;
+        rec.targetPoleId     = t.poleId;
+        rec.targetName       = t.name;
+        rec.action           = action ? 1 : 0;
+        rec.scope            = scope;
+        rec.seq              = seq;
+        rec.status           = CommandStatus::QUEUED;
+        rec.maxAttempts      = boundedAttempts;
+        rec.attemptCount     = 0;
+        rec.hopCount         = 1;
+        rec.createdMs        = nowMs;
+        rec.attemptTimeoutMs = kDefaultAckTimeoutMs;
+        rec.detail           = "Queued for encrypted LoRa transmission";
 
         records_.push_back(rec);
         res.commandIds.push_back(cmdId);
@@ -102,9 +143,14 @@ EnqueueBatchResult CommandManager::enqueueTargets(const std::vector<CommandTarge
     return res;
 }
 
-bool CommandManager::popNextReadyToSend(PoleCommandRecord& outRecord) {
+bool CommandManager::popNextReadyToSend(PoleCommandRecord& outRecord, uint32_t nowMs) {
     for (const auto& r : records_) {
         if (r.status == CommandStatus::QUEUED) {
+            outRecord = r;
+            return true;
+        }
+        if (r.status == CommandStatus::RETRY_PENDING &&
+            static_cast<int32_t>(nowMs - r.nextRetryAtMs) >= 0) {
             outRecord = r;
             return true;
         }
@@ -112,15 +158,26 @@ bool CommandManager::popNextReadyToSend(PoleCommandRecord& outRecord) {
     return false;
 }
 
-bool CommandManager::markSent(uint32_t commandId, uint32_t nowMs) {
+bool CommandManager::markSent(uint32_t commandId,
+                              uint32_t nowMs,
+                              uint8_t hopCount,
+                              uint32_t attemptTimeoutMs) {
     for (auto& r : records_) {
         if (r.commandId == commandId) {
-            if (r.status != CommandStatus::QUEUED) {
+            if (r.status != CommandStatus::QUEUED && r.status != CommandStatus::RETRY_PENDING) {
                 return false; // Already superseded or failed
             }
-            r.status = CommandStatus::SENT_AWAITING_ACK;
-            r.sentMs = nowMs;
-            r.detail = "Awaiting Target Pole ACK";
+            ++r.attemptCount;
+            r.hopCount         = (hopCount == 0) ? 1 : hopCount;
+            r.attemptTimeoutMs = (attemptTimeoutMs == 0) ? kDefaultAckTimeoutMs : attemptTimeoutMs;
+            r.status           = CommandStatus::SENT_AWAITING_ACK;
+            r.sentMs           = nowMs;
+            if (r.attemptCount <= 1) {
+                r.detail = "Dispatched locally via LoRa; awaiting destination Pole ACK";
+            } else {
+                r.detail = "Retry #" + std::to_string(r.attemptCount - 1) +
+                           " dispatched locally; awaiting destination Pole ACK";
+            }
             return true;
         }
     }
@@ -135,7 +192,40 @@ bool CommandManager::markSendFailed(uint32_t commandId, const std::string& reaso
             }
             r.status = CommandStatus::FAILED;
             r.completedMs = nowMs;
+            r.confirmedRelay = security::RelayOutputState::UNKNOWN;
+            r.gpioReadback = 0xFF;
             r.detail = reason;
+            return true;
+        }
+    }
+    return false;
+}
+
+bool CommandManager::markRetryOrFail(uint32_t commandId,
+                                     const std::string& reason,
+                                     uint32_t nowMs,
+                                     uint8_t hopCount) {
+    for (auto& r : records_) {
+        if (r.commandId == commandId) {
+            if (r.status == CommandStatus::SUPERSEDED) {
+                return false;
+            }
+            if (r.status != CommandStatus::QUEUED && r.status != CommandStatus::RETRY_PENDING) {
+                return false;
+            }
+            ++r.attemptCount;
+            r.hopCount = (hopCount == 0) ? 1 : hopCount;
+            if (r.attemptCount < r.maxAttempts) {
+                r.status        = CommandStatus::RETRY_PENDING;
+                r.nextRetryAtMs = nowMs + calculateRetryBackoffMs(r.attemptCount, r.hopCount);
+                r.detail        = "TX retry scheduled after: " + reason;
+                return true;
+            }
+            r.status         = CommandStatus::FAILED;
+            r.completedMs    = nowMs;
+            r.confirmedRelay = security::RelayOutputState::UNKNOWN;
+            r.gpioReadback   = 0xFF;
+            r.detail         = reason;
             return true;
         }
     }
@@ -172,6 +262,7 @@ bool CommandManager::onAckReceived(const security::RelayAckPlain& ack,
             return false;
         }
         if (r.status != CommandStatus::SENT_AWAITING_ACK &&
+            r.status != CommandStatus::RETRY_PENDING &&
             r.status != CommandStatus::TIMEOUT) {
             outOutcome = AckMatchOutcome::REJECTED_ALREADY_COMPLETED;
             return false;
@@ -185,10 +276,10 @@ bool CommandManager::onAckReceived(const security::RelayAckPlain& ack,
             r.confirmedRelay = static_cast<security::RelayOutputState>(ack.actualRelayState);
             if (ack.actualRelayState == static_cast<uint8_t>(security::RelayOutputState::ON)) {
                 r.status = CommandStatus::CONFIRMED_ON;
-                r.detail = "Confirmed ON by destination Pole";
+                r.detail = "Relay ON confirmed by destination Pole — GPIO26 readback verified.";
             } else if (ack.actualRelayState == static_cast<uint8_t>(security::RelayOutputState::OFF)) {
                 r.status = CommandStatus::CONFIRMED_OFF;
-                r.detail = "Confirmed OFF by destination Pole";
+                r.detail = "Relay OFF confirmed by destination Pole — GPIO26 readback verified.";
             } else {
                 r.status = CommandStatus::FAILED;
                 r.confirmedRelay = security::RelayOutputState::UNKNOWN;
@@ -201,7 +292,7 @@ bool CommandManager::onAckReceived(const security::RelayAckPlain& ack,
         } else if (execSt == security::AckExecStatus::RELAY_UNCONFIGURED) {
             r.status = CommandStatus::FAILED;
             r.confirmedRelay = security::RelayOutputState::UNKNOWN;
-            r.detail = "Relay polarity unconfirmed on Pole hardware";
+            r.detail = "Destination Pole received command; relay polarity unconfirmed; GPIO26 not activated.";
         } else if (execSt == security::AckExecStatus::INVALID_GPIO) {
             r.status = CommandStatus::FAILED;
             r.confirmedRelay = security::RelayOutputState::UNKNOWN;
@@ -209,7 +300,7 @@ bool CommandManager::onAckReceived(const security::RelayAckPlain& ack,
         } else if (execSt == security::AckExecStatus::GPIO_READBACK_MISMATCH) {
             r.status = CommandStatus::FAILED;
             r.confirmedRelay = security::RelayOutputState::UNKNOWN;
-            r.detail = "GPIO26 readback mismatch (physical output unverified)";
+            r.detail = "Destination Pole received command; GPIO26 output could not be verified.";
         } else {
             r.status = CommandStatus::FAILED;
             r.confirmedRelay = security::RelayOutputState::UNKNOWN;
@@ -221,6 +312,37 @@ bool CommandManager::onAckReceived(const security::RelayAckPlain& ack,
         return true;
     }
     return false;
+}
+
+void CommandManager::evaluateRetriesAndTimeouts(uint32_t nowMs,
+                                                std::vector<PoleCommandRecord>& outRetryScheduled,
+                                                std::vector<PoleCommandRecord>& outTimedOut) {
+    outRetryScheduled.clear();
+    outTimedOut.clear();
+    for (auto& r : records_) {
+        if (r.status == CommandStatus::SENT_AWAITING_ACK &&
+            (nowMs - r.sentMs) >= r.attemptTimeoutMs) {
+            if (r.attemptCount < r.maxAttempts) {
+                r.status        = CommandStatus::RETRY_PENDING;
+                r.nextRetryAtMs = nowMs + calculateRetryBackoffMs(r.attemptCount, r.hopCount);
+                r.detail        = "Retry in progress (" + std::to_string(r.attemptCount) +
+                                  "/" + std::to_string(r.maxAttempts) + " attempts sent)";
+                outRetryScheduled.push_back(r);
+            } else {
+                r.status         = CommandStatus::TIMEOUT;
+                r.completedMs    = nowMs;
+                r.confirmedRelay = security::RelayOutputState::UNKNOWN;
+                r.gpioReadback   = 0xFF;
+                char msg[96];
+                std::snprintf(msg,
+                              sizeof(msg),
+                              "Destination ACK not received after %u attempts — physical relay state unknown.",
+                              static_cast<unsigned>(r.attemptCount));
+                r.detail = msg;
+                outTimedOut.push_back(r);
+            }
+        }
+    }
 }
 
 std::vector<PoleCommandRecord> CommandManager::checkTimeouts(uint32_t nowMs, uint32_t ackTimeoutMs) {
@@ -268,10 +390,29 @@ std::vector<PoleCommandRecord> CommandManager::snapshotBatch(uint32_t batchId) c
     return out;
 }
 
+std::vector<PoleCommandRecord> CommandManager::snapshotLatestPerPole() const {
+    std::vector<PoleCommandRecord> out;
+    for (size_t i = records_.size(); i > 0; --i) {
+        const auto& r = records_[i - 1];
+        bool seen = false;
+        for (const auto& existing : out) {
+            if (existing.targetPoleId == r.targetPoleId) {
+                seen = true;
+                break;
+            }
+        }
+        if (!seen) {
+            out.push_back(r);
+        }
+    }
+    return out;
+}
+
 const char* CommandManager::statusToString(CommandStatus st) {
     switch (st) {
         case CommandStatus::QUEUED:            return "Command Queued";
         case CommandStatus::SENT_AWAITING_ACK: return "Awaiting Target Pole ACK";
+        case CommandStatus::RETRY_PENDING:     return "Retry In Progress";
         case CommandStatus::CONFIRMED_ON:      return "Confirmed ON";
         case CommandStatus::CONFIRMED_OFF:     return "Confirmed OFF";
         case CommandStatus::SUPERSEDED:        return "Command Superseded";

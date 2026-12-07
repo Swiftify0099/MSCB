@@ -278,6 +278,13 @@ std::vector<PoleCommandRecord> GatewayMesh::snapshotRecentCommands(size_t maxIte
     return copy;
 }
 
+std::vector<PoleCommandRecord> GatewayMesh::snapshotLatestCommandsPerPole() const {
+    xSemaphoreTake(cmdMutex_, portMAX_DELAY);
+    auto copy = cmdMgr_.snapshotLatestPerPole();
+    xSemaphoreGive(cmdMutex_);
+    return copy;
+}
+
 bool GatewayMesh::startPoleOtaCampaign(const std::vector<PoleRecord>& targets, std::string& outError) {
     syncSecurityKey();
     if (!codec_.isKeyConfigured()) {
@@ -542,7 +549,7 @@ void GatewayMesh::dispatchNextQueuedCommand() {
     PoleCommandRecord cmdRec;
     bool hasCmd = false;
     xSemaphoreTake(cmdMutex_, portMAX_DELAY);
-    hasCmd = cmdMgr_.popNextReadyToSend(cmdRec);
+    hasCmd = cmdMgr_.popNextReadyToSend(cmdRec, nowMs);
     xSemaphoreGive(cmdMutex_);
     if (!hasCmd) {
         return;
@@ -550,20 +557,55 @@ void GatewayMesh::dispatchNextQueuedCommand() {
 
     lastCmdDispatchMs_ = nowMs;
 
+    // Persist monotonic dispatched SEQ before radio TX so Gateway reboot never reuses SEQ
+    registry_.recordDispatchedCmdSeq(cmdRec.targetPoleId, cmdRec.seq);
+
+    auto notifyIfTerminalFailure = [&](uint32_t commandId) {
+        xSemaphoreTake(cmdMutex_, portMAX_DELAY);
+        const PoleCommandRecord* rec = cmdMgr_.findByCommandId(commandId);
+        PoleCommandRecord snap{};
+        bool terminal = (rec != nullptr && rec->status == CommandStatus::FAILED);
+        if (terminal) snap = *rec;
+        xSemaphoreGive(cmdMutex_);
+        if (terminal) {
+            MeshAdminNotice n;
+            n.type             = MeshNoticeType::CMD_ACK_RESULT;
+            n.poleId           = snap.targetPoleId;
+            n.commandId        = snap.commandId;
+            n.seq              = snap.seq;
+            n.cmdStatus        = snap.status;
+            n.actualRelayState = static_cast<uint8_t>(security::RelayOutputState::UNKNOWN);
+            n.gpioReadback     = 0xFF;
+            std::snprintf(n.detail, sizeof(n.detail), "%s", snap.detail.c_str());
+            enqueueNotice(n);
+        }
+    };
+
     if (!radio_.isReady()) {
         xSemaphoreTake(cmdMutex_, portMAX_DELAY);
-        cmdMgr_.markSendFailed(cmdRec.commandId, "LoRa radio not operational", nowMs);
+        cmdMgr_.markRetryOrFail(cmdRec.commandId, "LoRa radio not operational", nowMs, cmdRec.hopCount);
         xSemaphoreGive(cmdMutex_);
+        notifyIfTerminalFailure(cmdRec.commandId);
         return;
     }
 
     std::vector<uint64_t> route;
     if (!registry_.computeRouteTo(cmdRec.targetPoleId, route) || route.empty()) {
-        xSemaphoreTake(cmdMutex_, portMAX_DELAY);
-        cmdMgr_.markSendFailed(cmdRec.commandId, "No active multi-hop route to target Pole", nowMs);
-        xSemaphoreGive(cmdMutex_);
+        if (cmdRec.attemptCount == 0) {
+            xSemaphoreTake(cmdMutex_, portMAX_DELAY);
+            cmdMgr_.markSendFailed(cmdRec.commandId, "No active multi-hop route to target Pole", nowMs);
+            xSemaphoreGive(cmdMutex_);
+        } else {
+            xSemaphoreTake(cmdMutex_, portMAX_DELAY);
+            cmdMgr_.markRetryOrFail(cmdRec.commandId, "No active multi-hop route to target Pole", nowMs, cmdRec.hopCount);
+            xSemaphoreGive(cmdMutex_);
+        }
+        notifyIfTerminalFailure(cmdRec.commandId);
         return;
     }
+
+    const uint8_t hops = static_cast<uint8_t>(route.size());
+    const uint32_t attemptTimeoutMs = CommandManager::calculateAttemptTimeoutMs(hops);
 
     security::RelayCommandPlain plain;
     plain.targetPoleId = cmdRec.targetPoleId;
@@ -572,6 +614,7 @@ void GatewayMesh::dispatchNextQueuedCommand() {
     plain.action       = cmdRec.action;
     plain.scope        = static_cast<uint8_t>(cmdRec.scope);
 
+    // Every transmission/retry allocates a fresh NonceManager IV and fresh outer packetId
     uint8_t sealed[64];
     uint8_t sealedLen = 0;
     if (!codec_.sealRelayCommand(plain,
@@ -583,6 +626,7 @@ void GatewayMesh::dispatchNextQueuedCommand() {
         xSemaphoreTake(cmdMutex_, portMAX_DELAY);
         cmdMgr_.markSendFailed(cmdRec.commandId, "AES-128-GCM sealing failed", nowMs);
         xSemaphoreGive(cmdMutex_);
+        notifyIfTerminalFailure(cmdRec.commandId);
         return;
     }
 
@@ -600,17 +644,32 @@ void GatewayMesh::dispatchNextQueuedCommand() {
         xSemaphoreTake(cmdMutex_, portMAX_DELAY);
         cmdMgr_.markSendFailed(cmdRec.commandId, "Route envelope overflow", nowMs);
         xSemaphoreGive(cmdMutex_);
+        notifyIfTerminalFailure(cmdRec.commandId);
         return;
     }
 
     if (transmitPacket(pkt)) {
+        ++relayCmdTxCount_;
+        if (cmdRec.attemptCount > 0) {
+            ++relayCmdRetryCount_;
+        }
         xSemaphoreTake(cmdMutex_, portMAX_DELAY);
-        cmdMgr_.markSent(cmdRec.commandId, nowMs);
+        cmdMgr_.markSent(cmdRec.commandId, nowMs, hops, attemptTimeoutMs);
         xSemaphoreGive(cmdMutex_);
+        Serial.printf("[Mesh] RELAY_CMD dispatched locally: cmd=#%lu seq=%lu pole=%s attempt=%u/%u hops=%u timeout_ms=%lu pkt_id=%lu\n",
+                      static_cast<unsigned long>(cmdRec.commandId),
+                      static_cast<unsigned long>(cmdRec.seq),
+                      mesh::formatNodeId(cmdRec.targetPoleId).c_str(),
+                      static_cast<unsigned>(cmdRec.attemptCount + 1),
+                      static_cast<unsigned>(cmdRec.maxAttempts),
+                      static_cast<unsigned>(hops),
+                      static_cast<unsigned long>(attemptTimeoutMs),
+                      static_cast<unsigned long>(pkt.packetId));
     } else {
         xSemaphoreTake(cmdMutex_, portMAX_DELAY);
-        cmdMgr_.markSendFailed(cmdRec.commandId, "LoRa TX failed", nowMs);
+        cmdMgr_.markRetryOrFail(cmdRec.commandId, "LoRa TX failed", nowMs, hops);
         xSemaphoreGive(cmdMutex_);
+        notifyIfTerminalFailure(cmdRec.commandId);
     }
 }
 
@@ -999,9 +1058,20 @@ void GatewayMesh::poll() {
     syncSecurityKey();
 
     const uint32_t now = millis();
+    std::vector<PoleCommandRecord> retryScheduled;
+    std::vector<PoleCommandRecord> timedOut;
     xSemaphoreTake(cmdMutex_, portMAX_DELAY);
-    const auto timedOut = cmdMgr_.checkTimeouts(now);
+    cmdMgr_.evaluateRetriesAndTimeouts(now, retryScheduled, timedOut);
     xSemaphoreGive(cmdMutex_);
+
+    for (const auto& r : retryScheduled) {
+        Serial.printf("[Mesh] RELAY_CMD retry scheduled: cmd=#%lu seq=%lu pole=%s attempt=%u/%u\n",
+                      static_cast<unsigned long>(r.commandId),
+                      static_cast<unsigned long>(r.seq),
+                      mesh::formatNodeId(r.targetPoleId).c_str(),
+                      static_cast<unsigned>(r.attemptCount + 1),
+                      static_cast<unsigned>(r.maxAttempts));
+    }
 
     for (const auto& t : timedOut) {
         ++commandTimeoutCount_;

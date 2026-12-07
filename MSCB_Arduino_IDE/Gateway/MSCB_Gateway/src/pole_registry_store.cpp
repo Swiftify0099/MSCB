@@ -339,6 +339,18 @@ bool PoleRegistryStore::updateRelayFeedback(uint64_t poleId, uint32_t seq, uint8
     return ok;
 }
 
+bool PoleRegistryStore::recordDispatchedCmdSeq(uint64_t poleId, uint32_t seq) {
+    xSemaphoreTake(mutex_, portMAX_DELAY);
+    const bool updated = registry_.recordDispatchedCmdSeq(poleId, seq);
+    if (updated && !saveToFlashLocked()) {
+        Serial.printf("[Registry] ERROR: Failed to persist dispatched SEQ %lu for %s to LittleFS.\n",
+                      static_cast<unsigned long>(seq),
+                      mesh::formatNodeId(poleId).c_str());
+    }
+    xSemaphoreGive(mutex_);
+    return updated;
+}
+
 bool PoleRegistryStore::onHeartbeat(const mesh::HeartbeatPayload& hb,
                                     uint32_t nowMs,
                                     uint32_t nowEpochSec,

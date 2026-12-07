@@ -197,6 +197,20 @@ void onPoleDiagEvent(mscb::pole::PoleDiagEvent ev,
                               static_cast<int>(rssi));
             }
             break;
+        case mscb::pole::PoleDiagEvent::RELAY_ACK_TX_FAIL_RETAINED:
+            if (gLastAckDiagLogMs == 0 || (now - gLastAckDiagLogMs >= 2000UL)) {
+                gLastAckDiagLogMs = now;
+                Serial.printf("[PoleAck] Local RF TX failed; retained encrypted RELAY_ACK for retry (pending=%d).\n",
+                              static_cast<int>(rssi));
+            }
+            break;
+        case mscb::pole::PoleDiagEvent::RELAY_ACK_FWD_QUEUE_FULL_RETAINED:
+            if (gLastAckDiagLogMs == 0 || (now - gLastAckDiagLogMs >= 2000UL)) {
+                gLastAckDiagLogMs = now;
+                Serial.printf("[PoleAck] Intermediate TX queue/parent unavailable; retained upstream RELAY_ACK (pending=%d).\n",
+                              static_cast<int>(rssi));
+            }
+            break;
         case mscb::pole::PoleDiagEvent::RELAY_ACK_RETRY_QUEUED:
             Serial.printf("[PoleAck] Retained encrypted RELAY_ACK enqueued on retry (retries=%d).\n",
                           static_cast<int>(rssi));
@@ -573,7 +587,7 @@ void pollSerialProvisioning() {
                     "[PoleSec] %s KEY_FINGERPRINT=%s %s NONCE_FAILURE_REASON=%s\n"
                     "[PoleStats] last_exec_seq=%lu last_cmd_id=%lu tx_q=%u/%u pending_ack_q=%u/%u "
                     "cmd_rx=%lu auth_fail=%lu exec_ok=%lu exec_fail=%lu ack_seal_fail=%lu "
-                    "ack_q_full=%lu ack_q_ok=%lu ack_tx_done=%lu no_parent=%lu "
+                    "ack_q_full=%lu ack_q_ok=%lu ack_tx_done=%lu ack_tx_fail=%lu ack_retry=%lu ack_fwd_q_full=%lu no_parent=%lu "
                     "sec_reject=%lu last_sec_reason=%s stale_seq=%lu zmpt_pin=%d zmpt_cal=%s volt_st=%u time_valid=%s\n",
                     mscb::mesh::formatNodeId(gNode->selfId()).c_str(),
                     static_cast<int>(mscb::pole::kConfigurablePoleLoraPins.dio0),
@@ -602,6 +616,9 @@ void pollSerialProvisioning() {
                     static_cast<unsigned long>(gNode->relayAckQueueFullCount()),
                     static_cast<unsigned long>(gNode->relayAckQueueSuccessCount()),
                     static_cast<unsigned long>(gNode->relayAckTxCompleteCount()),
+                    static_cast<unsigned long>(gNode->relayAckTxFailCount()),
+                    static_cast<unsigned long>(gNode->relayAckRetryCount()),
+                    static_cast<unsigned long>(gNode->relayAckForwardQueueFullCount()),
                     static_cast<unsigned long>(gNode->relayParentUnavailableCount()),
                     static_cast<unsigned long>(gNode->securityRejectCount()),
                     gNode->lastSecurityRejectReason(),
