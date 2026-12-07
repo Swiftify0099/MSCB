@@ -299,6 +299,14 @@ void TelegramService::dispatchMeshNotices(const std::string& adminChatId, const 
 }
 
 void TelegramService::step() {
+    const auto bootSt = otaMgr_.bootValidator().state();
+    if (bootSt == ota::OtaBootState::LOCAL_HEALTH_FAILED ||
+        bootSt == ota::OtaBootState::ROLLBACK_FAILED ||
+        bootSt == ota::OtaBootState::ROLLBACK_REQUESTED) {
+        apiVerified_ = false;
+        return;
+    }
+
     const auto cfg = configStore_.get();
     if (cfg.telegramBotToken != activeToken_) {
         activeToken_ = cfg.telegramBotToken;

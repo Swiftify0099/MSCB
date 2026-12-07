@@ -1,10 +1,14 @@
 #include <unity.h>
 
 #include <cstring>
+#include <fstream>
+#include <sstream>
 #include <string>
 #include <vector>
 
+#include "app_config.h"
 #include "command_manager.h"
+#include "config_store.h"
 #include "mesh_protocol.h"
 #include "nonce_manager.h"
 #include "pole_mesh_node.h"
@@ -435,36 +439,56 @@ void test_duplicate_conflicting_and_stale_command_handling() {
 
 // Scenarios 22, 23:
 // TX queue-full retains the exact original encrypted RELAY_ACK packet (no re-encryption/nonce reuse),
-// and parent unavailable does not fabricate an ACK.
+// and parent unavailable retains the ACK for transmission once a parent attaches.
 void test_ack_queue_full_retention_and_parent_unavailable() {
-    security::MemoryNonceStore gwNonce, p1Nonce, p2Nonce;
+    security::MemoryNonceStore gwNonce, p1Nonce, p2Nonce, p2QFullNonce;
     security::SecureMeshCodec gwCodec;
     gwCodec.setNonceStore(&gwNonce);
     TEST_ASSERT_TRUE(gwCodec.provisionNewKeyHex(kSharedKeyHex, mesh::kGatewayNodeId));
 
     pole::PoleMeshNode p1(kPole1Id);
     pole::PoleMeshNode p2(kPole2Id);
+    pole::PoleMeshNode p2QFull(kPole2Id);
     p1.setNonceStore(&p1Nonce);
     p2.setNonceStore(&p2Nonce);
+    p2QFull.setNonceStore(&p2QFullNonce);
     TEST_ASSERT_TRUE(p1.provisionNewMeshKeyHex(kSharedKeyHex, 1));
     TEST_ASSERT_TRUE(p2.provisionNewMeshKeyHex(kSharedKeyHex, 1));
+    TEST_ASSERT_TRUE(p2QFull.provisionNewMeshKeyHex(kSharedKeyHex, 1));
     p2.relay().setConfig(26, pole::RelayPolarity::ACTIVE_HIGH);
     TEST_ASSERT_TRUE(p2.relay().begin());
+    p2QFull.relay().setConfig(26, pole::RelayPolarity::ACTIVE_HIGH);
+    TEST_ASSERT_TRUE(p2QFull.relay().begin());
 
-    // 23. Parent unavailable: P2 receives command directly without any selected parent
+    // 23. Parent unavailable: P2 retains sealed ACK without queuing until parent returns
     const mesh::MeshPacket noParentCmd = buildRelayCmdPacket(gwCodec, {kPole2Id}, kPole2Id, kPole2Id, 1, 1, 1);
     p2.onReceivePacket(noParentCmd, -65, 9.0f, 500);
     TEST_ASSERT_EQUAL_UINT32(1, p2.relayParentUnavailableCount());
     TEST_ASSERT_EQUAL_UINT32(0, p2.ackSentCount());
     TEST_ASSERT_EQUAL_UINT32(0, static_cast<uint32_t>(p2.txQueueSize()));
+    TEST_ASSERT_EQUAL_UINT32(1, static_cast<uint32_t>(p2.pendingRelayAckCount()));
 
-    // Attach P1->GW, P2->P1
+    // Attach P1->GW, P2->P1 and P2QFull->P1 from P1's broadcast beacon
     attachDirectToGateway(p1, 1000);
-    attachIndirectViaParent(p2, p1, 1000);
-    mesh::MeshPacket discard;
-    while (p2.popTxPacket(discard)) {}
+    p1.tick(1000);
+    mesh::MeshPacket p1BeaconTx;
+    while (p1.popTxPacket(p1BeaconTx)) {
+        if (p1BeaconTx.msgType == mesh::MeshMsgType::POLE_BEACON) {
+            p2.onReceivePacket(p1BeaconTx, -68, 8.0f, 1000);
+            p2QFull.onReceivePacket(p1BeaconTx, -68, 8.0f, 1000);
+        }
+    }
+    p2.tick(1050);
+    TEST_ASSERT_EQUAL_UINT32(0, static_cast<uint32_t>(p2.pendingRelayAckCount()));
+    TEST_ASSERT_EQUAL_UINT32(1, p2.ackSentCount());
+    mesh::MeshPacket flushedNoParentAck;
+    TEST_ASSERT_TRUE(popFirstMsgType(p2, mesh::MeshMsgType::RELAY_ACK, flushedNoParentAck));
+    TEST_ASSERT_EQUAL_UINT64(kPole1Id, flushedNoParentAck.nextHopId);
 
-    // 22. Saturate P2's TX queue (kMaxTxQueueSize = 32) using high-priority packets via neighbor forwarding
+    mesh::MeshPacket discard;
+    while (p2QFull.popTxPacket(discard)) {}
+
+    // 22. Saturate P2QFull's TX queue (kMaxTxQueueSize = 32) using high-priority packets via neighbor forwarding
     for (uint32_t i = 0; i < pole::PoleMeshNode::kMaxTxQueueSize; ++i) {
         mesh::MeshPacket filler{};
         filler.msgType     = mesh::MeshMsgType::RELAY_ACK;
@@ -476,34 +500,34 @@ void test_ack_queue_full_retention_and_parent_unavailable() {
         filler.hopCount    = 0;
         filler.maxHops     = mesh::kMaxMeshHops;
         filler.payloadLen  = 4;
-        p2.onReceivePacket(filler, -65, 9.0f, 1100);
+        p2QFull.onReceivePacket(filler, -65, 9.0f, 1100);
     }
-    TEST_ASSERT_EQUAL_UINT32(pole::PoleMeshNode::kMaxTxQueueSize, static_cast<uint32_t>(p2.txQueueSize()));
+    TEST_ASSERT_EQUAL_UINT32(pole::PoleMeshNode::kMaxTxQueueSize, static_cast<uint32_t>(p2QFull.txQueueSize()));
 
-    const uint64_t nonceBefore = p2.securityCodec().nonceManager().nextCounter();
+    const uint64_t nonceBefore = p2QFull.securityCodec().nonceManager().nextCounter();
     const mesh::MeshPacket fullCmd = buildRelayCmdPacket(gwCodec, {kPole2Id}, kPole2Id, kPole2Id, 2, 2, 1);
-    p2.onReceivePacket(fullCmd, -65, 9.0f, 1200);
+    p2QFull.onReceivePacket(fullCmd, -65, 9.0f, 1200);
 
     // Nonce allocated once for sealing ACK; queue was full -> retained in pendingRelayAcks_
-    TEST_ASSERT_EQUAL_UINT64(nonceBefore + 1, p2.securityCodec().nonceManager().nextCounter());
-    TEST_ASSERT_EQUAL_UINT32(1, p2.relayAckQueueFullCount());
-    TEST_ASSERT_EQUAL_UINT32(1, static_cast<uint32_t>(p2.pendingRelayAckCount()));
-    TEST_ASSERT_EQUAL_UINT32(0, p2.ackSentCount());
+    TEST_ASSERT_EQUAL_UINT64(nonceBefore + 1, p2QFull.securityCodec().nonceManager().nextCounter());
+    TEST_ASSERT_EQUAL_UINT32(1, p2QFull.relayAckQueueFullCount());
+    TEST_ASSERT_EQUAL_UINT32(1, static_cast<uint32_t>(p2QFull.pendingRelayAckCount()));
+    TEST_ASSERT_EQUAL_UINT32(0, p2QFull.ackSentCount());
 
     // Drain 1 filler packet from txQueue_, then tick() -> retries exact same encrypted packet WITHOUT consuming another nonce!
     mesh::MeshPacket drained;
-    TEST_ASSERT_TRUE(p2.popTxPacket(drained));
-    p2.tick(1300);
+    TEST_ASSERT_TRUE(p2QFull.popTxPacket(drained));
+    p2QFull.tick(1300);
 
-    TEST_ASSERT_EQUAL_UINT64(nonceBefore + 1, p2.securityCodec().nonceManager().nextCounter());
-    TEST_ASSERT_EQUAL_UINT32(0, static_cast<uint32_t>(p2.pendingRelayAckCount()));
-    TEST_ASSERT_EQUAL_UINT32(1, p2.ackSentCount());
-    TEST_ASSERT_EQUAL_UINT32(1, p2.relayAckQueueSuccessCount());
+    TEST_ASSERT_EQUAL_UINT64(nonceBefore + 1, p2QFull.securityCodec().nonceManager().nextCounter());
+    TEST_ASSERT_EQUAL_UINT32(0, static_cast<uint32_t>(p2QFull.pendingRelayAckCount()));
+    TEST_ASSERT_EQUAL_UINT32(1, p2QFull.ackSentCount());
+    TEST_ASSERT_EQUAL_UINT32(1, p2QFull.relayAckQueueSuccessCount());
 
     // Drain remaining fillers and inspect our retained ACK packet
     mesh::MeshPacket retainedAck;
     bool foundAck = false;
-    while (p2.popTxPacket(drained)) {
+    while (p2QFull.popTxPacket(drained)) {
         if (drained.msgType == mesh::MeshMsgType::RELAY_ACK && drained.originId == kPole2Id) {
             retainedAck = drained;
             foundAck = true;
@@ -909,6 +933,265 @@ void test_pole_tx_fail_backup_parent_and_intermediate_queue_full_3hop() {
     TEST_ASSERT_EQUAL_UINT8(1, opened.gpioReadback);
 }
 
+static std::string readTextFile(const char* path) {
+    std::ifstream ifs(path);
+    TEST_ASSERT_TRUE_MESSAGE(ifs.is_open(), path);
+    std::ostringstream oss;
+    oss << ifs.rdbuf();
+    return oss.str();
+}
+
+static void assertMacroDefinedEmpty(const std::string& content, const char* macroName) {
+    const std::string needle = std::string("#define ") + macroName;
+    const size_t pos = content.find(needle);
+    TEST_ASSERT_TRUE_MESSAGE(pos != std::string::npos, macroName);
+    const size_t lineEnd = content.find('\n', pos);
+    const std::string line = (lineEnd == std::string::npos)
+        ? content.substr(pos)
+        : content.substr(pos, lineEnd - pos);
+    TEST_ASSERT_TRUE_MESSAGE(line.find("\"\"") != std::string::npos, line.c_str());
+}
+
+// Phase A & B tests (Items 1, 2, 3, 7, 8, 9, 10, 11):
+// No hardcoded secrets in Gateway/Pole/Arduino mirrors; key validation;
+// deterministic SHA-256 fingerprints; reboot persistence; NonceManager failure handling & rotation.
+void test_no_hardcoded_secrets_and_key_provisioning_lifecycle() {
+    // 1. Authoritative Gateway app_config.h defaults are empty
+    TEST_ASSERT_EQUAL_STRING("", MSCB_DEFAULT_WIFI_SSID);
+    TEST_ASSERT_EQUAL_STRING("", MSCB_DEFAULT_WIFI_PASSWORD);
+    TEST_ASSERT_EQUAL_STRING("", MSCB_TELEGRAM_BOT_TOKEN);
+    TEST_ASSERT_EQUAL_STRING("", MSCB_TELEGRAM_ADMIN_CHAT_ID);
+    TEST_ASSERT_EQUAL_STRING("", MSCB_GATEWAY_ID);
+    TEST_ASSERT_EQUAL_STRING("", MSCB_MESH_AES_KEY_HEX);
+
+    // 2. Gateway Arduino mirror app_config.h contains no hardcoded credentials
+    const std::string arduinoGwCfg = readTextFile("MSCB_Arduino_IDE/Gateway/MSCB_Gateway/src/app_config.h");
+    assertMacroDefinedEmpty(arduinoGwCfg, "MSCB_DEFAULT_WIFI_SSID");
+    assertMacroDefinedEmpty(arduinoGwCfg, "MSCB_DEFAULT_WIFI_PASSWORD");
+    assertMacroDefinedEmpty(arduinoGwCfg, "MSCB_TELEGRAM_BOT_TOKEN");
+    assertMacroDefinedEmpty(arduinoGwCfg, "MSCB_TELEGRAM_ADMIN_CHAT_ID");
+    assertMacroDefinedEmpty(arduinoGwCfg, "MSCB_GATEWAY_ID");
+    assertMacroDefinedEmpty(arduinoGwCfg, "MSCB_MESH_AES_KEY_HEX");
+
+    // 3. Authoritative Pole main.cpp & Arduino Pole sketch have no hardcoded mesh key
+    const std::string poleMain = readTextFile("pole/src/main.cpp");
+    assertMacroDefinedEmpty(poleMain, "MSCB_MESH_AES_KEY_HEX");
+    const std::string arduinoPoleIno = readTextFile("MSCB_Arduino_IDE/Pole/MSCB_Pole/MSCB_Pole.ino");
+    assertMacroDefinedEmpty(arduinoPoleIno, "MSCB_MESH_AES_KEY_HEX");
+
+    // Key format validation rejects non-hex 32-char strings
+    TEST_ASSERT_FALSE(validateMeshKeyHex("ZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZ").ok);
+    TEST_ASSERT_TRUE(validateMeshKeyHex(kSharedKeyHex).ok);
+    GatewayConfig cfgCheck;
+    cfgCheck.meshAesKeyHex = "ZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZ";
+    TEST_ASSERT_FALSE(cfgCheck.hasMeshKey());
+    cfgCheck.meshAesKeyHex = kSharedKeyHex;
+    TEST_ASSERT_TRUE(cfgCheck.hasMeshKey());
+
+    // 7, 9, 10: Gateway + two physical Pole IDs provision same key, retain own sender IDs,
+    // produce identical SHA-256 fingerprint, persist across simulated reboot, and rotate safely.
+    constexpr uint64_t kRealPole1 = 0xF8E8E5FE8CE0ULL;
+    constexpr uint64_t kRealPole2 = 0x50D3F8F57630ULL;
+
+    security::MemoryNonceStore gwNonce, p1Nonce, p2Nonce;
+    {
+        security::SecureMeshCodec gwCodec;
+        gwCodec.setNonceStore(&gwNonce);
+        TEST_ASSERT_TRUE(gwCodec.provisionNewKeyHex(kSharedKeyHex, mesh::kGatewayNodeId));
+        TEST_ASSERT_TRUE(gwCodec.isKeyConfigured());
+
+        pole::PoleMeshNode p1(kRealPole1);
+        pole::PoleMeshNode p2(kRealPole2);
+        p1.setNonceStore(&p1Nonce);
+        p2.setNonceStore(&p2Nonce);
+        TEST_ASSERT_TRUE(p1.provisionNewMeshKeyHex(kSharedKeyHex, 1));
+        TEST_ASSERT_TRUE(p2.provisionNewMeshKeyHex(kSharedKeyHex, 1));
+
+        TEST_ASSERT_EQUAL_STRING(gwCodec.keyFingerprint().c_str(), p1.meshKeyFingerprint().c_str());
+        TEST_ASSERT_EQUAL_STRING(gwCodec.keyFingerprint().c_str(), p2.meshKeyFingerprint().c_str());
+        TEST_ASSERT_EQUAL_UINT64(mesh::kGatewayNodeId, gwCodec.nonceManager().senderId());
+        TEST_ASSERT_EQUAL_UINT64(kRealPole1, p1.securityCodec().nonceManager().senderId());
+        TEST_ASSERT_EQUAL_UINT64(kRealPole2, p2.securityCodec().nonceManager().senderId());
+    }
+
+    // Simulated reboot: activateExistingKeyHex preserves monotonic counters & rejects missing state
+    {
+        security::SecureMeshCodec gwReboot;
+        gwReboot.setNonceStore(&gwNonce);
+        TEST_ASSERT_TRUE(gwReboot.activateExistingKeyHex(kSharedKeyHex, mesh::kGatewayNodeId));
+        TEST_ASSERT_EQUAL_UINT64(65, gwReboot.nonceManager().nextCounter());
+
+        pole::PoleMeshNode p1Reboot(kRealPole1);
+        p1Reboot.setNonceStore(&p1Nonce);
+        TEST_ASSERT_TRUE(p1Reboot.setSecurityKeyHex(kSharedKeyHex, 2));
+        TEST_ASSERT_EQUAL_UINT64(65, p1Reboot.securityCodec().nonceManager().nextCounter());
+
+        // Same-key re-provisioning preserves monotonic state (never resets to 1)
+        TEST_ASSERT_TRUE(p1Reboot.provisionNewMeshKeyHex(kSharedKeyHex, 2, kSharedKeyHex));
+        TEST_ASSERT_EQUAL_UINT64(129, p1Reboot.securityCodec().nonceManager().nextCounter());
+
+        // Missing NonceManager state on existing key fails closed while preserving KEY_PRESENT diagnostics
+        security::MemoryNonceStore emptyStore;
+        pole::PoleMeshNode pBroken(kRealPole2);
+        pBroken.setNonceStore(&emptyStore);
+        TEST_ASSERT_FALSE(pBroken.setSecurityKeyHex(kSharedKeyHex, 2));
+        TEST_ASSERT_FALSE(pBroken.isSecurityReady());
+        TEST_ASSERT_TRUE(pBroken.hasSuppliedMeshKey());
+        TEST_ASSERT_EQUAL_STRING(gwReboot.keyFingerprint().c_str(), pBroken.meshKeyFingerprint().c_str());
+        TEST_ASSERT_EQUAL_UINT8(static_cast<uint8_t>(security::NonceManagerStatus::MISSING_STATE_FOR_EXISTING_KEY),
+                                static_cast<uint8_t>(pBroken.securityStatus()));
+
+        // Same-key re-provision blocked; rotation to fresh key K2 succeeds cleanly
+        TEST_ASSERT_FALSE(pBroken.provisionNewMeshKeyHex(kSharedKeyHex, 2, kSharedKeyHex));
+        TEST_ASSERT_EQUAL_UINT8(static_cast<uint8_t>(security::NonceManagerStatus::SAME_KEY_REPROVISION_BLOCKED),
+                                static_cast<uint8_t>(pBroken.securityStatus()));
+        TEST_ASSERT_TRUE(pBroken.provisionNewMeshKeyHex(kWrongKeyHex, 2, kSharedKeyHex));
+        TEST_ASSERT_TRUE(pBroken.isSecurityReady());
+        TEST_ASSERT_NOT_EQUAL(0, std::strcmp(gwReboot.keyFingerprint().c_str(), pBroken.meshKeyFingerprint().c_str()));
+
+        // Failed NVS write rollback helper clears key completely
+        pBroken.clearSecurityState();
+        TEST_ASSERT_FALSE(pBroken.isSecurityReady());
+        TEST_ASSERT_FALSE(pBroken.hasSuppliedMeshKey());
+        TEST_ASSERT_EQUAL_STRING("NONE", pBroken.meshKeyFingerprint().c_str());
+    }
+}
+
+// Phase C, D, E tests (Items 12, 13, 18, 25, plus RelayCmdDiagTrace & bounded RF retries):
+// TX failure attempt counting (no double-count), direct-link ACK delivery, late ACK supersession guard,
+// Pole 15-field diagnostic trace, and bounded RF TX failure ACK retries.
+void test_retry_not_double_counted_direct_ack_bounded_rf_retries_and_diag_trace() {
+    // 12 & 13: Local TX failures increment attemptCount once per attempt (never double-counted)
+    CommandManager cmdMgr;
+    cmdMgr.enqueueTargets({{kPole1Id, "P1"}}, 1, CommandScope::INDIVIDUAL, 1000);
+    PoleCommandRecord rec;
+    TEST_ASSERT_TRUE(cmdMgr.popNextReadyToSend(rec, 1010));
+    TEST_ASSERT_EQUAL_UINT8(0, rec.attemptCount);
+
+    TEST_ASSERT_TRUE(cmdMgr.markRetryOrFail(rec.commandId, "LoRa TX failed", 1010, 1));
+    const PoleCommandRecord* afterFail1 = cmdMgr.findByCommandId(rec.commandId);
+    TEST_ASSERT_NOT_NULL(afterFail1);
+    TEST_ASSERT_EQUAL_UINT8(1, afterFail1->attemptCount);
+    TEST_ASSERT_EQUAL_UINT8(static_cast<uint8_t>(CommandStatus::RETRY_PENDING),
+                            static_cast<uint8_t>(afterFail1->status));
+
+    TEST_ASSERT_TRUE(cmdMgr.popNextReadyToSend(rec, afterFail1->nextRetryAtMs));
+    TEST_ASSERT_TRUE(cmdMgr.markRetryOrFail(rec.commandId, "LoRa TX failed", rec.nextRetryAtMs, 1));
+    const PoleCommandRecord* afterFail2 = cmdMgr.findByCommandId(rec.commandId);
+    TEST_ASSERT_EQUAL_UINT8(2, afterFail2->attemptCount);
+    TEST_ASSERT_EQUAL_UINT8(static_cast<uint8_t>(CommandStatus::RETRY_PENDING),
+                            static_cast<uint8_t>(afterFail2->status));
+
+    TEST_ASSERT_TRUE(cmdMgr.popNextReadyToSend(rec, afterFail2->nextRetryAtMs));
+    TEST_ASSERT_TRUE(cmdMgr.markRetryOrFail(rec.commandId, "LoRa TX failed", rec.nextRetryAtMs, 1));
+    const PoleCommandRecord* afterFail3 = cmdMgr.findByCommandId(rec.commandId);
+    TEST_ASSERT_EQUAL_UINT8(3, afterFail3->attemptCount);
+    TEST_ASSERT_EQUAL_UINT8(static_cast<uint8_t>(CommandStatus::FAILED),
+                            static_cast<uint8_t>(afterFail3->status));
+    TEST_ASSERT_FALSE(cmdMgr.popNextReadyToSend(rec, 999999));
+
+    // Late valid ACK must NOT resurrect a timed-out command if a newer command SEQ was already issued
+    PoleRegistry reg;
+    mesh::DiscoveryReportPayload rpt{};
+    rpt.poleId = kPole1Id; rpt.selectedParentId = mesh::kGatewayNodeId; rpt.hopCount = 1; rpt.parentLinkScore = 90;
+    reg.onDiscoveryReport(rpt, 100);
+    std::string err;
+    TEST_ASSERT_TRUE(reg.registerPendingPole(kPole1Id, "P1", "Loc", mesh::kGatewayNodeId, 10, err));
+
+    const auto bOld = cmdMgr.enqueueTargets({{kPole1Id, "P1"}}, 1, CommandScope::INDIVIDUAL, 2000);
+    TEST_ASSERT_TRUE(cmdMgr.popNextReadyToSend(rec, 2010));
+    TEST_ASSERT_TRUE(reg.recordDispatchedCmdSeq(rec.targetPoleId, rec.seq));
+    TEST_ASSERT_TRUE(cmdMgr.markSent(rec.commandId, 2010, 1, 2000));
+    std::vector<PoleCommandRecord> retrySched, timedOut;
+    cmdMgr.evaluateRetriesAndTimeouts(4010, retrySched, timedOut); // att 1 -> RETRY_PENDING
+    TEST_ASSERT_TRUE(cmdMgr.popNextReadyToSend(rec, retrySched[0].nextRetryAtMs));
+    TEST_ASSERT_TRUE(cmdMgr.markSent(rec.commandId, retrySched[0].nextRetryAtMs, 1, 2000));
+    cmdMgr.evaluateRetriesAndTimeouts(retrySched[0].nextRetryAtMs + 2000, retrySched, timedOut); // att 2 -> RETRY_PENDING
+    TEST_ASSERT_TRUE(cmdMgr.popNextReadyToSend(rec, retrySched[0].nextRetryAtMs));
+    TEST_ASSERT_TRUE(cmdMgr.markSent(rec.commandId, retrySched[0].nextRetryAtMs, 1, 2000));
+    cmdMgr.evaluateRetriesAndTimeouts(retrySched[0].nextRetryAtMs + 2000, retrySched, timedOut); // att 3 -> TIMEOUT
+    TEST_ASSERT_EQUAL_UINT32(1, static_cast<uint32_t>(timedOut.size()));
+
+    // Issue newer command SEQ -> late ACK from older timed-out SEQ must be rejected as superseded
+    cmdMgr.enqueueTargets({{kPole1Id, "P1"}}, 0, CommandScope::INDIVIDUAL, 20000);
+    TEST_ASSERT_TRUE(cmdMgr.popNextReadyToSend(rec, 20010));
+    TEST_ASSERT_TRUE(reg.recordDispatchedCmdSeq(rec.targetPoleId, rec.seq));
+    AckMatchOutcome outcome;
+    PoleCommandRecord updated;
+    security::RelayAckPlain staleLateAck{kPole1Id, bOld.commandIds[0], timedOut[0].seq,
+                                         static_cast<uint8_t>(security::AckExecStatus::OK),
+                                         static_cast<uint8_t>(security::RelayOutputState::ON), 1, 1};
+    TEST_ASSERT_FALSE(cmdMgr.onAckReceived(staleLateAck, 20050, updated, outcome));
+    TEST_ASSERT_EQUAL_UINT8(static_cast<uint8_t>(AckMatchOutcome::REJECTED_SUPERSEDED), static_cast<uint8_t>(outcome));
+    TEST_ASSERT_FALSE(reg.updateRelayFeedback(kPole1Id, timedOut[0].seq, 1));
+
+    // 18 & Phase C Pole 15-field diag trace & bounded RF TX retries
+    security::MemoryNonceStore gwNonce, p1Nonce;
+    security::SecureMeshCodec gwCodec;
+    gwCodec.setNonceStore(&gwNonce);
+    TEST_ASSERT_TRUE(gwCodec.provisionNewKeyHex(kSharedKeyHex, mesh::kGatewayNodeId));
+
+    pole::PoleMeshNode p1(kPole1Id);
+    p1.setNonceStore(&p1Nonce);
+    TEST_ASSERT_TRUE(p1.provisionNewMeshKeyHex(kSharedKeyHex, 1));
+    p1.relay().setConfig(26, pole::RelayPolarity::ACTIVE_HIGH);
+    TEST_ASSERT_TRUE(p1.relay().begin());
+    attachDirectToGateway(p1, 29900);
+    mesh::MeshPacket discard;
+    while (p1.popTxPacket(discard)) {}
+
+    // Direct link GW -> P1 -> GW ACK + full 15-field RelayCmdDiagTrace verification
+    const mesh::MeshPacket directCmd = buildRelayCmdPacket(gwCodec, {kPole1Id}, kPole1Id, kPole1Id, 42, 10, 1);
+    p1.onReceivePacket(directCmd, -60, 9.0f, 30000);
+    {
+        const auto& tr = p1.lastRelayCmdDiag();
+        TEST_ASSERT_EQUAL_UINT32(1, tr.cmdRxSeqNumber);
+        TEST_ASSERT_EQUAL_STRING("OK", tr.originResult);
+        TEST_ASSERT_EQUAL_STRING("OK", tr.destResult);
+        TEST_ASSERT_EQUAL_STRING("OK", tr.routeResult);
+        TEST_ASSERT_TRUE(tr.keyPresent);
+        TEST_ASSERT_EQUAL_UINT8(static_cast<uint8_t>(security::NonceManagerStatus::READY), static_cast<uint8_t>(tr.nonceStatus));
+        TEST_ASSERT_EQUAL_STRING("OK", tr.authResult);
+        TEST_ASSERT_EQUAL_UINT64(kPole1Id, tr.authenticatedTargetId);
+        TEST_ASSERT_EQUAL_UINT32(42, tr.commandId);
+        TEST_ASSERT_EQUAL_UINT32(10, tr.seq);
+        TEST_ASSERT_EQUAL_STRING("NEW", tr.decision);
+        TEST_ASSERT_EQUAL_STRING("OK(ON)", tr.execStatus);
+        TEST_ASSERT_EQUAL_STRING("SEAL_OK", tr.ackSealResult);
+        TEST_ASSERT_EQUAL_STRING("QUEUED", tr.ackQueueResult);
+        TEST_ASSERT_EQUAL_STRING("PENDING", tr.ackTxResult);
+    }
+
+    mesh::MeshPacket directAck;
+    TEST_ASSERT_TRUE(popFirstMsgType(p1, mesh::MeshMsgType::RELAY_ACK, directAck));
+    p1.reportTxPacketCompleted(directAck, true, 30005);
+    TEST_ASSERT_EQUAL_STRING("TX_DONE", p1.lastRelayCmdDiag().ackTxResult);
+    TEST_ASSERT_EQUAL_UINT32(1, p1.relayAckTxCompleteCount());
+    security::RelayAckPlain directOpened;
+    TEST_ASSERT_TRUE(gwCodec.openRelayAck(directAck.payload, directAck.payloadLen,
+                                          directAck.originId, directAck.finalDestId, directOpened));
+    TEST_ASSERT_EQUAL_UINT32(42, directOpened.commandId);
+    TEST_ASSERT_EQUAL_UINT32(10, directOpened.seq);
+    TEST_ASSERT_EQUAL_UINT8(static_cast<uint8_t>(security::RelayOutputState::ON), directOpened.actualRelayState);
+
+    // Bounded RF TX failure retry cap (kMaxPendingRelayAckRetries = 16) prevents infinite loop
+    const mesh::MeshPacket cmdCap = buildRelayCmdPacket(gwCodec, {kPole1Id}, kPole1Id, kPole1Id, 43, 11, 0);
+    p1.onReceivePacket(cmdCap, -60, 9.0f, 30010);
+    uint32_t simMs = 30020;
+    for (uint8_t r = 0; r < pole::PoleMeshNode::kMaxPendingRelayAckRetries; ++r) {
+        mesh::MeshPacket ackPkt;
+        TEST_ASSERT_TRUE(popFirstMsgType(p1, mesh::MeshMsgType::RELAY_ACK, ackPkt));
+        p1.reportTxPacketCompleted(ackPkt, false, simMs);
+        simMs += 100;
+        attachDirectToGateway(p1, simMs);
+        p1.tick(simMs);
+    }
+    TEST_ASSERT_EQUAL_UINT32(pole::PoleMeshNode::kMaxPendingRelayAckRetries, p1.relayAckTxFailCount());
+    TEST_ASSERT_EQUAL_UINT32(0, static_cast<uint32_t>(p1.pendingRelayAckCount()));
+    TEST_ASSERT_EQUAL_STRING("TX_FAILED", p1.lastRelayCmdDiag().ackTxResult);
+    TEST_ASSERT_EQUAL_STRING("DROPPED_MAX_RETRIES", p1.lastRelayCmdDiag().ackRetryStatus);
+}
+
 int main(int argc, char** argv) {
     UNITY_BEGIN();
     RUN_TEST(test_authenticated_on_off_and_fingerprint_match);
@@ -919,5 +1202,7 @@ int main(int argc, char** argv) {
     RUN_TEST(test_multihop_ack_forwarding_and_gateway_validation);
     RUN_TEST(test_gateway_bounded_retry_supersession_and_airtime_timeouts);
     RUN_TEST(test_pole_tx_fail_backup_parent_and_intermediate_queue_full_3hop);
+    RUN_TEST(test_no_hardcoded_secrets_and_key_provisioning_lifecycle);
+    RUN_TEST(test_retry_not_double_counted_direct_ack_bounded_rf_retries_and_diag_trace);
     return UNITY_END();
 }

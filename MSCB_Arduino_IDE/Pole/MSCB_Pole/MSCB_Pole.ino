@@ -3,6 +3,7 @@
 #include <Preferences.h>
 #include <SPI.h>
 #include <Update.h>
+#include <cstring>
 #include <esp_ota_ops.h>
 
 #include "src/lora_radio_config.h"
@@ -25,6 +26,7 @@ namespace {
 constexpr char kPoleNvsNamespace[] = "mscb_pole";
 constexpr char kKeyRegState[]      = "reg_state";
 constexpr char kKeyLastSeq[]       = "last_seq";
+constexpr char kKeyHighSeq[]       = "hi_seq";
 constexpr char kKeyDesiredRelay[]  = "des_relay";
 constexpr char kKeySchedEn[]       = "sch_en";
 constexpr char kKeySchedOnH[]      = "sch_on_h";
@@ -53,6 +55,7 @@ struct PoleBootContext {
 mscb::pole::PoleMeshNode* gNode = nullptr;
 mscb::mesh::RegStateWire gLastSavedState = mscb::mesh::RegStateWire::UNREGISTERED_OR_PENDING;
 uint32_t gLastSavedSeq = 0;
+uint32_t gLastSavedHighSeq = 0;
 int8_t gLastSavedDesiredRelay = -1;
 mscb::PoleSchedule gLastSavedSched{};
 uint32_t gBootEpoch = 1;
@@ -63,9 +66,60 @@ uint32_t gLastGwBeaconLogMs = 0;
 uint32_t gLastDiscDeferLogMs = 0;
 uint32_t gLastSecRejectLogMs = 0;
 uint32_t gLastAckDiagLogMs = 0;
+uint32_t gLastRelayCmdDiagLogMs = 0;
+uint32_t gLastDiagCmdId = 0;
+uint32_t gLastDiagSeq = 0;
+char     gLastDiagAuth[24] = "";
+char     gLastDiagExec[24] = "";
 bool gLoadedMeshKeyPresent = false;
 std::string gLoadedMeshKeyFingerprint = "NONE";
+bool gLoadedMeshKeyCorrupt = false;
 bool gRelayReadyAtBoot = false;
+std::string gSelfPoleIdHex = "UNINIT";
+
+const char* selfIdStr() {
+    return gSelfPoleIdHex.c_str();
+}
+
+void onPoleRelayDiag(const mscb::pole::RelayCmdDiagTrace& tr, void*) {
+    const uint32_t now = millis();
+    const bool sameRepeatFailure =
+        (tr.commandId == gLastDiagCmdId) &&
+        (tr.seq == gLastDiagSeq) &&
+        (std::strcmp(tr.authResult, gLastDiagAuth) == 0) &&
+        (std::strcmp(tr.execStatus, gLastDiagExec) == 0) &&
+        (std::strcmp(tr.authResult, "OK") != 0 || std::strcmp(tr.decision, "SKIPPED") == 0);
+    if (sameRepeatFailure && gLastRelayCmdDiagLogMs != 0 && (now - gLastRelayCmdDiagLogMs < 2000UL)) {
+        return;
+    }
+    gLastRelayCmdDiagLogMs = now;
+    gLastDiagCmdId = tr.commandId;
+    gLastDiagSeq   = tr.seq;
+    std::snprintf(gLastDiagAuth, sizeof(gLastDiagAuth), "%s", tr.authResult);
+    std::snprintf(gLastDiagExec, sizeof(gLastDiagExec), "%s", tr.execStatus);
+
+    Serial.printf(
+        "[PoleCmdDiag] id=%s cmd_rx=%lu pkt_id=%lu origin=%s dest=%s route=%s %s nonce=%s "
+        "auth=%s target=%s cmd=#%lu seq=%lu decision=%s exec=%s ack_seal=%s ack_q=%s ack_tx=%s ack_retry=%s\n",
+        selfIdStr(),
+        static_cast<unsigned long>(tr.cmdRxSeqNumber),
+        static_cast<unsigned long>(tr.packetId),
+        tr.originResult,
+        tr.destResult,
+        tr.routeResult,
+        tr.keyPresent ? "KEY_PRESENT" : "KEY_MISSING",
+        mscb::security::NonceManager::statusToString(tr.nonceStatus),
+        tr.authResult,
+        tr.authenticatedTargetId ? mscb::mesh::formatNodeId(tr.authenticatedTargetId).c_str() : "NONE",
+        static_cast<unsigned long>(tr.commandId),
+        static_cast<unsigned long>(tr.seq),
+        tr.decision,
+        tr.execStatus,
+        tr.ackSealResult,
+        tr.ackQueueResult,
+        tr.ackTxResult,
+        tr.ackRetryStatus);
+}
 
 void onPoleDiagEvent(mscb::pole::PoleDiagEvent ev,
                      uint64_t primaryParentId,
@@ -79,53 +133,64 @@ void onPoleDiagEvent(mscb::pole::PoleDiagEvent ev,
         case mscb::pole::PoleDiagEvent::GATEWAY_BEACON_RX:
             if (gLastGwBeaconLogMs == 0 || (now - gLastGwBeaconLogMs >= 30000UL)) {
                 gLastGwBeaconLogMs = now;
-                Serial.printf("[PoleMesh] GATEWAY_BEACON received (rssi=%d dBm)\n", static_cast<int>(rssi));
+                Serial.printf("[PoleMesh] id=%s GATEWAY_BEACON received (rssi=%d dBm)\n",
+                              selfIdStr(),
+                              static_cast<int>(rssi));
             }
             break;
         case mscb::pole::PoleDiagEvent::PARENT_SELECTED:
-            Serial.printf("[PoleMesh] Parent selected: primary=%s backup=%s hops=%u rssi=%d\n",
+            Serial.printf("[PoleMesh] id=%s Parent selected: primary=%s backup=%s hops=%u rssi=%d\n",
+                          selfIdStr(),
                           mscb::mesh::formatNodeId(primaryParentId).c_str(),
                           backupParentId ? mscb::mesh::formatNodeId(backupParentId).c_str() : "NONE",
                           static_cast<unsigned>(hopCount),
                           static_cast<int>(rssi));
             break;
         case mscb::pole::PoleDiagEvent::PARENT_CHANGED:
-            Serial.printf("[PoleMesh] Parent changed: primary=%s backup=%s hops=%u rssi=%d\n",
+            Serial.printf("[PoleMesh] id=%s Parent changed: primary=%s backup=%s hops=%u rssi=%d\n",
+                          selfIdStr(),
                           mscb::mesh::formatNodeId(primaryParentId).c_str(),
                           backupParentId ? mscb::mesh::formatNodeId(backupParentId).c_str() : "NONE",
                           static_cast<unsigned>(hopCount),
                           static_cast<int>(rssi));
             break;
         case mscb::pole::PoleDiagEvent::PARENT_LOST:
-            Serial.printf("[PoleMesh] Parent lost (previous=%s); waiting for new beacons.\n",
+            Serial.printf("[PoleMesh] id=%s Parent lost (previous=%s); waiting for new beacons.\n",
+                          selfIdStr(),
                           mscb::mesh::formatNodeId(primaryParentId).c_str());
             break;
         case mscb::pole::PoleDiagEvent::DISCOVERY_QUEUED:
-            Serial.printf("[PoleMesh] Discovery report queued (next_hop=%s hops=%u)\n",
+            Serial.printf("[PoleMesh] id=%s Discovery report queued (next_hop=%s hops=%u)\n",
+                          selfIdStr(),
                           mscb::mesh::formatNodeId(primaryParentId).c_str(),
                           static_cast<unsigned>(hopCount));
             break;
         case mscb::pole::PoleDiagEvent::DISCOVERY_RETRY_QUEUED:
-            Serial.printf("[PoleMesh] Discovery report retry queued (next_hop=%s hops=%u)\n",
+            Serial.printf("[PoleMesh] id=%s Discovery report retry queued (next_hop=%s hops=%u)\n",
+                          selfIdStr(),
                           mscb::mesh::formatNodeId(primaryParentId).c_str(),
                           static_cast<unsigned>(hopCount));
             break;
         case mscb::pole::PoleDiagEvent::DISCOVERY_TX_DEFERRED:
             if (gLastDiscDeferLogMs == 0 || (now - gLastDiscDeferLogMs >= 5000UL)) {
                 gLastDiscDeferLogMs = now;
-                Serial.println("[PoleMesh] Discovery report deferred (TX queue full); will retry.");
+                Serial.printf("[PoleMesh] id=%s Discovery report deferred (TX queue full); will retry.\n",
+                              selfIdStr());
             }
             break;
         case mscb::pole::PoleDiagEvent::ROUTE_ASSIGN_RX:
-            Serial.printf("[PoleMesh] Route assignment received: regState=%u assignedParent=%s\n",
+            Serial.printf("[PoleMesh] id=%s Route assignment received: regState=%u assignedParent=%s\n",
+                          selfIdStr(),
                           static_cast<unsigned>(regState),
                           mscb::mesh::formatNodeId(primaryParentId).c_str());
             break;
         case mscb::pole::PoleDiagEvent::RELAY_CMD_REJECTED_NO_KEY:
             if (gLastSecRejectLogMs == 0 || (now - gLastSecRejectLogMs >= 5000UL)) {
                 gLastSecRejectLogMs = now;
-                Serial.printf("[PoleSec] Rejected RELAY_CMD: %s (NONCE_STATUS=%s)\n",
-                              gLoadedMeshKeyPresent ? "KEY_PRESENT/NONCE_NOT_READY" : "KEY_MISSING",
+                const bool keyPresent = gNode ? gNode->hasSuppliedMeshKey() : gLoadedMeshKeyPresent;
+                Serial.printf("[PoleSec] id=%s Rejected RELAY_CMD: %s (NONCE_STATUS=%s)\n",
+                              selfIdStr(),
+                              keyPresent ? "KEY_PRESENT/NONCE_NOT_READY" : "KEY_MISSING",
                               mscb::security::NonceManager::statusToString(
                                   static_cast<mscb::security::NonceManagerStatus>(rssi)));
             }
@@ -133,59 +198,67 @@ void onPoleDiagEvent(mscb::pole::PoleDiagEvent ev,
         case mscb::pole::PoleDiagEvent::RELAY_CMD_REJECTED_AUTH_FAIL:
             if (gLastSecRejectLogMs == 0 || (now - gLastSecRejectLogMs >= 5000UL)) {
                 gLastSecRejectLogMs = now;
-                Serial.printf("[PoleSec] Rejected RELAY_CMD: AES-GCM authentication failed (KEY_FINGERPRINT=%s).\n",
-                              gLoadedMeshKeyFingerprint.c_str());
+                const std::string fp = gNode ? gNode->meshKeyFingerprint() : gLoadedMeshKeyFingerprint;
+                Serial.printf("[PoleSec] id=%s Rejected RELAY_CMD: AES-GCM authentication failed (KEY_FINGERPRINT=%s).\n",
+                              selfIdStr(),
+                              fp.c_str());
             }
             break;
         case mscb::pole::PoleDiagEvent::RELAY_CMD_REJECTED_ROUTE:
             if (gLastSecRejectLogMs == 0 || (now - gLastSecRejectLogMs >= 5000UL)) {
                 gLastSecRejectLogMs = now;
-                Serial.println("[PoleSec] Rejected RELAY_CMD: invalid route envelope.");
+                Serial.printf("[PoleSec] id=%s Rejected RELAY_CMD: invalid route envelope.\n", selfIdStr());
             }
             break;
         case mscb::pole::PoleDiagEvent::RELAY_CMD_REJECTED_TARGET:
             if (gLastSecRejectLogMs == 0 || (now - gLastSecRejectLogMs >= 5000UL)) {
                 gLastSecRejectLogMs = now;
-                Serial.printf("[PoleSec] Rejected RELAY_CMD: target/origin validation failed (node=%s).\n",
+                Serial.printf("[PoleSec] id=%s Rejected RELAY_CMD: target/origin validation failed (node=%s).\n",
+                              selfIdStr(),
                               mscb::mesh::formatNodeId(primaryParentId).c_str());
             }
             break;
         case mscb::pole::PoleDiagEvent::RELAY_CMD_REJECTED_STALE_SEQ:
             if (gLastSecRejectLogMs == 0 || (now - gLastSecRejectLogMs >= 5000UL)) {
                 gLastSecRejectLogMs = now;
-                Serial.println("[PoleRelay] Rejected RELAY_CMD: stale or conflicting SEQ.");
+                Serial.printf("[PoleRelay] id=%s Rejected RELAY_CMD: stale or conflicting SEQ.\n", selfIdStr());
             }
             break;
         case mscb::pole::PoleDiagEvent::RELAY_CMD_DUPLICATE_RESEND:
             if (gLastAckDiagLogMs == 0 || (now - gLastAckDiagLogMs >= 2000UL)) {
                 gLastAckDiagLogMs = now;
-                Serial.println("[PoleRelay] Identical duplicate RELAY_CMD received; resending stored ACK without re-toggling.");
+                Serial.printf("[PoleRelay] id=%s Identical duplicate RELAY_CMD received; resending stored ACK without re-toggling.\n",
+                              selfIdStr());
             }
             break;
         case mscb::pole::PoleDiagEvent::RELAY_CMD_UNCONFIGURED:
-            Serial.printf("[PoleRelay] RELAY_CMD authenticated but polarity UNCONFIRMED — GPIO %d not driven; sent RELAY_UNCONFIGURED ACK.\n",
+            Serial.printf("[PoleRelay] id=%s RELAY_CMD authenticated but polarity UNCONFIRMED — GPIO %d not driven; sent RELAY_UNCONFIGURED ACK.\n",
+                          selfIdStr(),
                           gNode ? gNode->relay().pin() : POLE_RELAY_PIN);
             break;
         case mscb::pole::PoleDiagEvent::RELAY_CMD_EXEC_OK:
-            Serial.printf("[PoleRelay] Executed RELAY_CMD: state=%s gpio_readback=%d\n",
+            Serial.printf("[PoleRelay] id=%s Executed RELAY_CMD: state=%s gpio_readback=%d\n",
+                          selfIdStr(),
                           regState == static_cast<uint8_t>(mscb::security::RelayOutputState::ON) ? "ON" : "OFF",
                           static_cast<int>(rssi));
             break;
         case mscb::pole::PoleDiagEvent::RELAY_CMD_EXEC_FAILED:
-            Serial.printf("[PoleRelay] ERROR: Relay execution failed (execStatus=%u, gpio_readback=%d); state remains UNKNOWN.\n",
+            Serial.printf("[PoleRelay] id=%s ERROR: Relay execution failed (execStatus=%u, gpio_readback=%d); state remains UNKNOWN.\n",
+                          selfIdStr(),
                           static_cast<unsigned>(regState),
                           static_cast<int>(rssi));
             break;
         case mscb::pole::PoleDiagEvent::RELAY_ACK_NO_PARENT:
             if (gLastAckDiagLogMs == 0 || (now - gLastAckDiagLogMs >= 5000UL)) {
                 gLastAckDiagLogMs = now;
-                Serial.println("[PoleAck] Cannot send RELAY_ACK: parent unavailable.");
+                Serial.printf("[PoleAck] id=%s Cannot send RELAY_ACK: parent unavailable.\n", selfIdStr());
             }
             break;
         case mscb::pole::PoleDiagEvent::RELAY_ACK_SEAL_FAILED:
             if (gLastAckDiagLogMs == 0 || (now - gLastAckDiagLogMs >= 5000UL)) {
                 gLastAckDiagLogMs = now;
-                Serial.printf("[PoleAck] ERROR: RELAY_ACK AES-GCM seal failed (NONCE_STATUS=%s).\n",
+                Serial.printf("[PoleAck] id=%s ERROR: RELAY_ACK AES-GCM seal failed (NONCE_STATUS=%s).\n",
+                              selfIdStr(),
                               mscb::security::NonceManager::statusToString(
                                   static_cast<mscb::security::NonceManagerStatus>(rssi)));
             }
@@ -193,30 +266,41 @@ void onPoleDiagEvent(mscb::pole::PoleDiagEvent ev,
         case mscb::pole::PoleDiagEvent::RELAY_ACK_QUEUE_FULL_RETAINED:
             if (gLastAckDiagLogMs == 0 || (now - gLastAckDiagLogMs >= 2000UL)) {
                 gLastAckDiagLogMs = now;
-                Serial.printf("[PoleAck] TX queue full; retained encrypted RELAY_ACK packet for retry (pending=%d).\n",
+                Serial.printf("[PoleAck] id=%s TX queue full; retained encrypted RELAY_ACK packet for retry (pending=%d).\n",
+                              selfIdStr(),
                               static_cast<int>(rssi));
             }
+            break;
+        case mscb::pole::PoleDiagEvent::RELAY_ACK_TX_DONE:
+            Serial.printf("[PoleAck] id=%s Local RF TX completed (next_hop=%s, ack_tx_done=%d; Gateway RX unconfirmed until verified).\n",
+                          selfIdStr(),
+                          mscb::mesh::formatNodeId(primaryParentId).c_str(),
+                          static_cast<int>(rssi));
             break;
         case mscb::pole::PoleDiagEvent::RELAY_ACK_TX_FAIL_RETAINED:
             if (gLastAckDiagLogMs == 0 || (now - gLastAckDiagLogMs >= 2000UL)) {
                 gLastAckDiagLogMs = now;
-                Serial.printf("[PoleAck] Local RF TX failed; retained encrypted RELAY_ACK for retry (pending=%d).\n",
+                Serial.printf("[PoleAck] id=%s Local RF TX failed; retained encrypted RELAY_ACK for retry (pending=%d).\n",
+                              selfIdStr(),
                               static_cast<int>(rssi));
             }
             break;
         case mscb::pole::PoleDiagEvent::RELAY_ACK_FWD_QUEUE_FULL_RETAINED:
             if (gLastAckDiagLogMs == 0 || (now - gLastAckDiagLogMs >= 2000UL)) {
                 gLastAckDiagLogMs = now;
-                Serial.printf("[PoleAck] Intermediate TX queue/parent unavailable; retained upstream RELAY_ACK (pending=%d).\n",
+                Serial.printf("[PoleAck] id=%s Intermediate TX queue/parent unavailable; retained upstream RELAY_ACK (pending=%d).\n",
+                              selfIdStr(),
                               static_cast<int>(rssi));
             }
             break;
         case mscb::pole::PoleDiagEvent::RELAY_ACK_RETRY_QUEUED:
-            Serial.printf("[PoleAck] Retained encrypted RELAY_ACK enqueued on retry (retries=%d).\n",
+            Serial.printf("[PoleAck] id=%s Retained encrypted RELAY_ACK enqueued on retry (retries=%d).\n",
+                          selfIdStr(),
                           static_cast<int>(rssi));
             break;
         case mscb::pole::PoleDiagEvent::RELAY_ACK_DROPPED_MAX_RETRIES:
-            Serial.printf("[PoleAck] ERROR: Pending RELAY_ACK dropped after max retries (%d).\n",
+            Serial.printf("[PoleAck] id=%s ERROR: Pending RELAY_ACK dropped after max retries (%d).\n",
+                          selfIdStr(),
                           static_cast<int>(rssi));
             break;
     }
@@ -335,14 +419,15 @@ void loadSavedConfig(mscb::pole::PoleMeshNode& node, PoleBootContext& outCtx) {
     outCtx = PoleBootContext{};
     Preferences prefs;
     if (!prefs.begin(kPoleNvsNamespace, false)) {
-        Serial.println("[Pole] ERROR: Failed to open NVS Preferences namespace.");
+        Serial.printf("Pole %s | [Pole] ERROR: Failed to open NVS Preferences namespace.\n", selfIdStr());
         return;
     }
     outCtx.nvsOpened = true;
 
-    const uint8_t st   = prefs.getUChar(kKeyRegState, 0);
-    const uint32_t seq = prefs.getUInt(kKeyLastSeq, 0);
-    const int8_t desR  = prefs.getChar(kKeyDesiredRelay, -1);
+    const uint8_t st     = prefs.getUChar(kKeyRegState, 0);
+    const uint32_t seq   = prefs.getUInt(kKeyLastSeq, 0);
+    const uint32_t hiSeq = prefs.getUInt(kKeyHighSeq, seq);
+    const int8_t desR    = prefs.getChar(kKeyDesiredRelay, -1);
     const uint8_t savedPolRaw = prefs.getUChar(kKeyRelayPolarity, POLE_RELAY_POLARITY);
     const auto effectivePol =
         (savedPolRaw == MSCB_RELAY_POLARITY_ACTIVE_HIGH)
@@ -368,24 +453,31 @@ void loadSavedConfig(mscb::pole::PoleMeshNode& node, PoleBootContext& outCtx) {
     String meshKey = prefs.getString(kKeyMeshKey, "");
     bool bootstrapKey = false;
     bool meshKeyCorrupt = false;
-    if (meshKey.isEmpty() && strlen(MSCB_MESH_AES_KEY_HEX) == 32) {
-        if (node.provisionNewMeshKeyHex(MSCB_MESH_AES_KEY_HEX, gBootEpoch)) {
+    if (!meshKey.isEmpty() &&
+        mscb::security::computeKeyFingerprintFromHex(meshKey.c_str()) == "NONE") {
+        meshKeyCorrupt = true;
+        meshKey = "";
+    } else if (meshKey.isEmpty() && strlen(MSCB_MESH_AES_KEY_HEX) > 0) {
+        if (mscb::security::computeKeyFingerprintFromHex(MSCB_MESH_AES_KEY_HEX) == "NONE") {
+            Serial.printf("Pole %s | [PoleSec] ERROR: Build-time MSCB_MESH_AES_KEY_HEX is invalid; ignored.\n",
+                          selfIdStr());
+        } else if (node.provisionNewMeshKeyHex(MSCB_MESH_AES_KEY_HEX, gBootEpoch)) {
             meshKey = MSCB_MESH_AES_KEY_HEX;
             const size_t kw = prefs.putString(kKeyMeshKey, meshKey);
             const String rb = prefs.getString(kKeyMeshKey, "");
             if (kw == 0 || rb != meshKey) {
                 meshKey = "";
-                node.setSecurityKeyHex("", gBootEpoch);
-                Serial.println("[PoleSec] ERROR: Failed to persist bootstrapped mesh key.");
+                node.clearSecurityState();
+                Serial.printf("Pole %s | [PoleSec] ERROR: Failed to persist bootstrapped mesh key.\n",
+                              selfIdStr());
             } else {
                 bootstrapKey = true;
             }
         } else {
-            Serial.printf("[PoleSec] ERROR: Initial nonce provisioning failed (%s); mesh key disabled.\n",
+            Serial.printf("Pole %s | [PoleSec] ERROR: Initial nonce provisioning failed (%s); mesh key disabled.\n",
+                          selfIdStr(),
                           mscb::security::NonceManager::statusToString(node.securityStatus()));
         }
-    } else if (!meshKey.isEmpty() && meshKey.length() != 32) {
-        meshKeyCorrupt = true;
     }
 
     const uint32_t pendingOtaSess   = prefs.getUInt(kKeyOtaPendingSess, 0);
@@ -398,32 +490,38 @@ void loadSavedConfig(mscb::pole::PoleMeshNode& node, PoleBootContext& outCtx) {
     const bool desValid = (desR >= -1 && desR <= 1);
     const bool schedValid = !sched.enabled || mscb::validatePoleSchedule(sched, schedErr);
     outCtx.configValid = (epochWritten == sizeof(uint32_t)) && regValid && desValid && schedValid && !meshKeyCorrupt;
-    outCtx.meshKeyPresentInNvs = (meshKey.length() == 32) || (strlen(MSCB_MESH_AES_KEY_HEX) == 32);
+    outCtx.meshKeyPresentInNvs = (meshKey.length() == 32) &&
+                                 (mscb::security::computeKeyFingerprintFromHex(meshKey.c_str()) != "NONE");
     outCtx.pendingOtaSess = pendingOtaSess;
     outCtx.pendingOtaTargetPart = pendingOtaTarget;
     outCtx.rolledBackOtaSess = rolledBackSess;
 
     gLastSavedState        = static_cast<mscb::mesh::RegStateWire>(st);
     gLastSavedSeq          = seq;
+    gLastSavedHighSeq      = (hiSeq >= seq) ? hiSeq : seq;
     gLastSavedDesiredRelay = desR;
     gLastSavedSched        = sched;
+    gLoadedMeshKeyCorrupt  = meshKeyCorrupt;
 
     node.setBootEpoch(gBootEpoch);
     if (bootstrapKey) {
         gLastProvisionedMeshKeyHex = meshKey.c_str();
         gLoadedMeshKeyPresent      = true;
         gLoadedMeshKeyFingerprint  = mscb::security::computeKeyFingerprintFromHex(gLastProvisionedMeshKeyHex);
-        Serial.printf("[PoleSec] KEY_PRESENT KEY_FINGERPRINT=%s NONCE_MANAGER_READY NONCE_FAILURE_REASON=NONE (bootstrapped)\n",
+        Serial.printf("Pole %s | [PoleSec] KEY_PRESENT KEY_FINGERPRINT=%s NONCE_MANAGER_READY NONCE_FAILURE_REASON=NONE (bootstrapped)\n",
+                      selfIdStr(),
                       gLoadedMeshKeyFingerprint.c_str());
-    } else if (meshKey.length() == 32) {
+    } else if (outCtx.meshKeyPresentInNvs) {
         gLastProvisionedMeshKeyHex = meshKey.c_str();
         gLoadedMeshKeyFingerprint  = mscb::security::computeKeyFingerprintFromHex(gLastProvisionedMeshKeyHex);
         gLoadedMeshKeyPresent      = (gLoadedMeshKeyFingerprint != "NONE");
         if (node.setSecurityKeyHex(meshKey.c_str(), gBootEpoch)) {
-            Serial.printf("[PoleSec] KEY_PRESENT KEY_FINGERPRINT=%s NONCE_MANAGER_READY NONCE_FAILURE_REASON=NONE\n",
+            Serial.printf("Pole %s | [PoleSec] KEY_PRESENT KEY_FINGERPRINT=%s NONCE_MANAGER_READY NONCE_FAILURE_REASON=NONE\n",
+                          selfIdStr(),
                           gLoadedMeshKeyFingerprint.c_str());
         } else {
-            Serial.printf("[PoleSec] %s KEY_FINGERPRINT=%s NONCE_MANAGER_FAILED NONCE_FAILURE_REASON=%s\n",
+            Serial.printf("Pole %s | [PoleSec] %s KEY_FINGERPRINT=%s NONCE_MANAGER_FAILED NONCE_FAILURE_REASON=%s\n",
+                          selfIdStr(),
                           gLoadedMeshKeyPresent ? "KEY_PRESENT" : "KEY_MISSING",
                           gLoadedMeshKeyFingerprint.c_str(),
                           mscb::security::NonceManager::statusToString(node.securityStatus()));
@@ -431,23 +529,30 @@ void loadSavedConfig(mscb::pole::PoleMeshNode& node, PoleBootContext& outCtx) {
     } else if (meshKeyCorrupt) {
         gLoadedMeshKeyPresent     = false;
         gLoadedMeshKeyFingerprint = "NONE";
-        Serial.println("[PoleSec] KEY_MISSING KEY_FINGERPRINT=NONE NONCE_MANAGER_FAILED NONCE_FAILURE_REASON=CORRUPT_KEY_IN_NVS");
-        Serial.println("[PoleSec] Provision matching key via Serial: SET_MESH_KEY <32hex>");
+        node.clearSecurityState();
+        Serial.printf("Pole %s | [PoleSec] KEY_MISSING KEY_FINGERPRINT=NONE NONCE_MANAGER_FAILED NONCE_FAILURE_REASON=CORRUPT_KEY_IN_NVS\n",
+                      selfIdStr());
+        Serial.printf("Pole %s | [PoleSec] Provision matching key via Serial: SET_MESH_KEY <32hex>\n",
+                      selfIdStr());
     } else {
         gLoadedMeshKeyPresent     = false;
         gLoadedMeshKeyFingerprint = "NONE";
-        Serial.println("[PoleSec] KEY_MISSING KEY_FINGERPRINT=NONE NONCE_MANAGER_FAILED NONCE_FAILURE_REASON=KEY_MISSING");
-        Serial.println("[PoleSec] Provision matching key via Serial: SET_MESH_KEY <32hex>");
+        node.clearSecurityState();
+        Serial.printf("Pole %s | [PoleSec] KEY_MISSING KEY_FINGERPRINT=NONE NONCE_MANAGER_FAILED NONCE_FAILURE_REASON=KEY_MISSING\n",
+                      selfIdStr());
+        Serial.printf("Pole %s | [PoleSec] Provision matching key via Serial: SET_MESH_KEY <32hex>\n",
+                      selfIdStr());
     }
 
     // Power-failure recovery: restore persisted registration, SEQ guard,
     // desired relay operating state, and independent schedule.
-    node.restorePersistedState(gLastSavedState, seq, desR, sched);
+    node.restorePersistedState(gLastSavedState, seq, desR, sched, gLastSavedHighSeq);
 }
 
 void persistRuntimeState(const mscb::pole::PoleMeshNode& node) {
     const auto currentState = node.regState();
     const uint32_t currentSeq = node.lastExecutedSeq();
+    const uint32_t currentHighSeq = node.highestProcessedSeq();
     const int8_t currentDesired = node.desiredRelayOn();
     const auto& currentSched = node.scheduler().schedule();
 
@@ -461,6 +566,7 @@ void persistRuntimeState(const mscb::pole::PoleMeshNode& node) {
 
     if (currentState == gLastSavedState &&
         currentSeq == gLastSavedSeq &&
+        currentHighSeq == gLastSavedHighSeq &&
         currentDesired == gLastSavedDesiredRelay &&
         !schedChanged) {
         return;
@@ -475,6 +581,10 @@ void persistRuntimeState(const mscb::pole::PoleMeshNode& node) {
         if (currentSeq != gLastSavedSeq) {
             prefs.putUInt(kKeyLastSeq, currentSeq);
             gLastSavedSeq = currentSeq;
+        }
+        if (currentHighSeq != gLastSavedHighSeq) {
+            prefs.putUInt(kKeyHighSeq, currentHighSeq);
+            gLastSavedHighSeq = currentHighSeq;
         }
         if (currentDesired != gLastSavedDesiredRelay) {
             prefs.putChar(kKeyDesiredRelay, currentDesired);
@@ -504,29 +614,54 @@ void pollSerialProvisioning() {
                 hexKey.trim();
                 const std::string fp = mscb::security::computeKeyFingerprintFromHex(hexKey.c_str());
                 if (fp == "NONE") {
-                    Serial.println("[PoleSec] Mesh key rejected: must be 32 hexadecimal characters.");
-                } else if (gNode && gNode->provisionNewMeshKeyHex(hexKey.c_str(), gBootEpoch, gLastProvisionedMeshKeyHex)) {
-                    Preferences prefs;
-                    bool savedOk = false;
-                    if (prefs.begin(kPoleNvsNamespace, false)) {
-                        const size_t kw = prefs.putString(kKeyMeshKey, hexKey);
-                        const String rb = prefs.getString(kKeyMeshKey, "");
-                        prefs.end();
-                        savedOk = (kw > 0 && rb == hexKey);
-                    }
-                    if (savedOk) {
-                        gLastProvisionedMeshKeyHex = hexKey.c_str();
-                        gLoadedMeshKeyPresent      = true;
-                        gLoadedMeshKeyFingerprint  = fp;
-                        Serial.printf("[PoleSec] KEY_PRESENT KEY_FINGERPRINT=%s NONCE_MANAGER_READY NONCE_FAILURE_REASON=NONE (saved to NVS, key redacted)\n",
+                    Serial.printf("[PoleSec] id=%s Mesh key rejected: must be 32 hexadecimal characters.\n", selfIdStr());
+                } else {
+                    Preferences prefsCheck;
+                    if (!prefsCheck.begin(kPoleNvsNamespace, false)) {
+                        Serial.printf("[PoleSec] id=%s ERROR: %s KEY_FINGERPRINT=%s NONCE_MANAGER_FAILED NONCE_FAILURE_REASON=NVS_UNAVAILABLE\n",
+                                      selfIdStr(),
+                                      gLoadedMeshKeyPresent ? "KEY_PRESENT" : "KEY_MISSING",
                                       gLoadedMeshKeyFingerprint.c_str());
                     } else {
-                        Serial.println("[PoleSec] ERROR: Failed to persist mesh key in NVS; reboot or retry SET_MESH_KEY.");
+                        prefsCheck.end();
+                        if (gNode && gNode->provisionNewMeshKeyHex(hexKey.c_str(), gBootEpoch, gLastProvisionedMeshKeyHex)) {
+                            Preferences prefs;
+                            bool savedOk = false;
+                            if (prefs.begin(kPoleNvsNamespace, false)) {
+                                const size_t kw = prefs.putString(kKeyMeshKey, hexKey);
+                                const String rb = prefs.getString(kKeyMeshKey, "");
+                                prefs.end();
+                                savedOk = (kw > 0 && rb == hexKey);
+                            }
+                            if (savedOk && gNode->isSecurityReady()) {
+                                gLastProvisionedMeshKeyHex = hexKey.c_str();
+                                gLoadedMeshKeyPresent      = true;
+                                gLoadedMeshKeyFingerprint  = fp;
+                                gLoadedMeshKeyCorrupt      = false;
+                                Serial.printf("[PoleSec] id=%s KEY_PRESENT KEY_FINGERPRINT=%s NONCE_MANAGER_READY NONCE_FAILURE_REASON=NONE (saved to NVS, key redacted)\n",
+                                              selfIdStr(),
+                                              gLoadedMeshKeyFingerprint.c_str());
+                            } else {
+                                gNode->clearSecurityState();
+                                gLastProvisionedMeshKeyHex.clear();
+                                gLoadedMeshKeyPresent     = false;
+                                gLoadedMeshKeyFingerprint = "NONE";
+                                Serial.printf("[PoleSec] id=%s ERROR: KEY_MISSING KEY_FINGERPRINT=NONE NONCE_MANAGER_FAILED NONCE_FAILURE_REASON=NVS_WRITE_FAILED (readback verification failed)\n",
+                                              selfIdStr());
+                            }
+                        } else {
+                            const bool keyPres = gNode ? gNode->hasSuppliedMeshKey() : gLoadedMeshKeyPresent;
+                            const std::string errFp = gNode ? gNode->meshKeyFingerprint() : gLoadedMeshKeyFingerprint;
+                            const char* reason = gNode
+                                ? mscb::security::NonceManager::statusToString(gNode->securityStatus())
+                                : "UNINITIALIZED";
+                            Serial.printf("[PoleSec] id=%s Mesh key rejected: %s KEY_FINGERPRINT=%s NONCE_MANAGER_FAILED NONCE_FAILURE_REASON=%s\n",
+                                          selfIdStr(),
+                                          keyPres ? "KEY_PRESENT" : "KEY_MISSING",
+                                          errFp.c_str(),
+                                          reason);
+                        }
                     }
-                } else {
-                    Serial.printf("[PoleSec] Mesh key rejected: NONCE_MANAGER_FAILED NONCE_FAILURE_REASON=%s\n",
-                                  gNode ? mscb::security::NonceManager::statusToString(gNode->securityStatus())
-                                        : "UNINITIALIZED");
                 }
             } else if (gSerialBuf.startsWith("SET_RELAY_POLARITY ")) {
                 String polStr = gSerialBuf.substring(19);
@@ -541,7 +676,7 @@ void pollSerialProvisioning() {
                     polCode = MSCB_RELAY_POLARITY_ACTIVE_HIGH;
                     polEnum = mscb::pole::RelayPolarity::ACTIVE_HIGH;
                 } else {
-                    Serial.println("[PoleRelay] Usage: SET_RELAY_POLARITY ACTIVE_LOW | ACTIVE_HIGH");
+                    Serial.printf("[PoleRelay] id=%s Usage: SET_RELAY_POLARITY ACTIVE_LOW | ACTIVE_HIGH\n", selfIdStr());
                     gSerialBuf.clear();
                     continue;
                 }
@@ -559,15 +694,16 @@ void pollSerialProvisioning() {
                     gRelayReadyAtBoot = gNode->relay().begin();
                     gBootCtx.relayPinValid = gNode->relay().isPinValid();
                     const uint8_t level = gNode->relay().readbackLevel();
-                    Serial.printf("[PoleRelay] Saved polarity=%s for GPIO %d (init=%s, readback=%s).\n",
+                    Serial.printf("[PoleRelay] id=%s Saved polarity=%s for GPIO %d (init=%s, readback=%s).\n",
+                                  selfIdStr(),
                                   mscb::pole::RelayDriver::polarityToString(polEnum),
                                   gNode->relay().pin(),
                                   gRelayReadyAtBoot ? "READY" : "FAILED",
                                   level == 0xFF ? "N/A" : (level ? "HIGH" : "LOW"));
                 } else {
-                    Serial.println("[PoleRelay] ERROR: Failed to persist relay polarity to NVS.");
+                    Serial.printf("[PoleRelay] id=%s ERROR: Failed to persist relay polarity to NVS.\n", selfIdStr());
                 }
-            } else if (gSerialBuf == "SHOW_CONFIG" && gNode) {
+            } else if ((gSerialBuf == "SHOW_CONFIG" || gSerialBuf == "SHOW_RELAY_DIAG") && gNode) {
                 const auto& vm = gNode->voltageSensor().latest();
                 const uint8_t rb = gNode->relay().readbackLevel();
                 const char* rbStr = (rb == 0xFF) ? "N/A" : (rb ? "HIGH" : "LOW");
@@ -575,17 +711,24 @@ void pollSerialProvisioning() {
                     ? "READY"
                     : (gNode->relay().isPolarityConfirmed() ? "INIT_FAILED" : "UNCONFIRMED_DISABLED");
                 const auto nonceSt = gNode->securityStatus();
-                const bool nonceReady = (nonceSt == mscb::security::NonceManagerStatus::READY);
-                const bool keyPresent = gNode->isSecurityReady() || gLoadedMeshKeyPresent;
-                const std::string keyFp = gNode->isSecurityReady()
-                    ? gNode->securityCodec().keyFingerprint()
+                const bool nonceReady = gNode->isSecurityReady() && (nonceSt == mscb::security::NonceManagerStatus::READY);
+                const bool keyPresent = gNode->hasSuppliedMeshKey() || gLoadedMeshKeyPresent;
+                const std::string keyFp = gNode->hasSuppliedMeshKey()
+                    ? gNode->meshKeyFingerprint()
                     : gLoadedMeshKeyFingerprint;
+                const char* nonceFailReason = nonceReady
+                    ? "NONE"
+                    : (gLoadedMeshKeyCorrupt && nonceSt == mscb::security::NonceManagerStatus::UNINITIALIZED
+                           ? "CORRUPT_KEY_IN_NVS"
+                           : (!keyPresent && nonceSt == mscb::security::NonceManagerStatus::UNINITIALIZED
+                                  ? "KEY_MISSING"
+                                  : mscb::security::NonceManager::statusToString(nonceSt)));
 
                 Serial.printf(
                     "[PoleConfig] id=%s dio0_gpio=%d relay_gpio=%d relay_polarity=%s relay_init=%s "
                     "relay_readback=%s parent=%s backup=%s hops=%u\n"
-                    "[PoleSec] %s KEY_FINGERPRINT=%s %s NONCE_FAILURE_REASON=%s\n"
-                    "[PoleStats] last_exec_seq=%lu last_cmd_id=%lu tx_q=%u/%u pending_ack_q=%u/%u "
+                    "[PoleSec] id=%s %s KEY_FINGERPRINT=%s %s NONCE_FAILURE_REASON=%s\n"
+                    "[PoleStats] id=%s last_exec_seq=%lu last_cmd_id=%lu tx_q=%u/%u pending_ack_q=%u/%u "
                     "cmd_rx=%lu auth_fail=%lu exec_ok=%lu exec_fail=%lu ack_seal_fail=%lu "
                     "ack_q_full=%lu ack_q_ok=%lu ack_tx_done=%lu ack_tx_fail=%lu ack_retry=%lu ack_fwd_q_full=%lu no_parent=%lu "
                     "sec_reject=%lu last_sec_reason=%s stale_seq=%lu zmpt_pin=%d zmpt_cal=%s volt_st=%u time_valid=%s\n",
@@ -598,10 +741,12 @@ void pollSerialProvisioning() {
                     gNode->hasParent() ? mscb::mesh::formatNodeId(gNode->primaryParentId()).c_str() : "NONE",
                     gNode->backupParentId() ? mscb::mesh::formatNodeId(gNode->backupParentId()).c_str() : "NONE",
                     static_cast<unsigned>(gNode->hopCount()),
+                    mscb::mesh::formatNodeId(gNode->selfId()).c_str(),
                     keyPresent ? "KEY_PRESENT" : "KEY_MISSING",
                     keyFp.c_str(),
                     nonceReady ? "NONCE_MANAGER_READY" : "NONCE_MANAGER_FAILED",
-                    nonceReady ? "NONE" : mscb::security::NonceManager::statusToString(nonceSt),
+                    nonceFailReason,
+                    mscb::mesh::formatNodeId(gNode->selfId()).c_str(),
                     static_cast<unsigned long>(gNode->lastExecutedSeq()),
                     static_cast<unsigned long>(gNode->lastRelayCommandId()),
                     static_cast<unsigned>(gNode->txQueueSize()),
@@ -627,9 +772,54 @@ void pollSerialProvisioning() {
                     gNode->voltageSensor().isCalibrationVerified() ? "YES" : "NO",
                     static_cast<unsigned>(vm.status),
                     gNode->isTimeValid() ? "YES" : "NO");
+
+                if (gSerialBuf == "SHOW_RELAY_DIAG") {
+                    const auto& tr = gNode->lastRelayCmdDiag();
+                    Serial.printf(
+                        "[PoleLastCmdDiag] id=%s cmd_rx_seq=%lu pkt_id=%lu origin=%s dest=%s route=%s %s nonce=%s "
+                        "auth=%s target=%s cmd=#%lu seq=%lu decision=%s exec=%s ack_seal=%s ack_q=%s ack_tx=%s ack_retry=%s\n",
+                        mscb::mesh::formatNodeId(gNode->selfId()).c_str(),
+                        static_cast<unsigned long>(tr.cmdRxSeqNumber),
+                        static_cast<unsigned long>(tr.packetId),
+                        tr.originResult,
+                        tr.destResult,
+                        tr.routeResult,
+                        tr.keyPresent ? "KEY_PRESENT" : "KEY_MISSING",
+                        mscb::security::NonceManager::statusToString(tr.nonceStatus),
+                        tr.authResult,
+                        tr.authenticatedTargetId ? mscb::mesh::formatNodeId(tr.authenticatedTargetId).c_str() : "NONE",
+                        static_cast<unsigned long>(tr.commandId),
+                        static_cast<unsigned long>(tr.seq),
+                        tr.decision,
+                        tr.execStatus,
+                        tr.ackSealResult,
+                        tr.ackQueueResult,
+                        tr.ackTxResult,
+                        tr.ackRetryStatus);
+                    const char* hint = "READY_OR_IDLE";
+                    if (!keyPresent) {
+                        hint = "KEY_MISSING: run SET_MESH_KEY <32hex> matching Gateway";
+                    } else if (!nonceReady) {
+                        hint = "NONCE_MANAGER_FAILED: check NONCE_FAILURE_REASON; rotate to fresh 32-hex key if state missing/corrupt";
+                    } else if (gNode->relayCmdRxCount() == 0) {
+                        hint = "NO_RELAY_CMD_RX: command never reached this Pole (check LoRa DIO0=2, RF link, parent/route)";
+                    } else if (gNode->relayCmdAuthFailCount() > 0 && std::strcmp(gNode->lastSecurityRejectReason(), "AES_GCM_AUTH_FAILED") == 0) {
+                        hint = "AES_GCM_AUTH_FAILED: compare KEY_FINGERPRINT with Gateway";
+                    } else if (!gNode->relay().isPolarityConfirmed()) {
+                        hint = "RELAY_POLARITY_UNCONFIRMED: GPIO26 safely disabled until owner verifies hardware polarity";
+                    } else if (gNode->relayAckTxFailCount() > 0) {
+                        hint = "ACK_TX_FAIL: check RA-02 antenna/power and parent failover";
+                    }
+                    Serial.printf("[PoleDiagHint] id=%s %s\n",
+                                  mscb::mesh::formatNodeId(gNode->selfId()).c_str(),
+                                  hint);
+                }
+            } else if (!gSerialBuf.isEmpty()) {
+                Serial.printf("[Pole] id=%s Commands: SET_MESH_KEY <32hex>, SET_RELAY_POLARITY ACTIVE_LOW|ACTIVE_HIGH, SHOW_CONFIG, SHOW_RELAY_DIAG\n",
+                              selfIdStr());
             }
             gSerialBuf.clear();
-        } else if (gSerialBuf.length() < 96) {
+        } else if (gSerialBuf.length() < 160) {
             gSerialBuf += ch;
         }
     }
@@ -637,23 +827,26 @@ void pollSerialProvisioning() {
 
 bool initPoleLora() {
     const auto& pins = mscb::pole::kConfigurablePoleLoraPins;
-    Serial.printf("[PoleLoRa] Resolved RA-02 pin map: NSS=%d RST=%d DIO0=%d SCK=%d MISO=%d MOSI=%d (VCC=3.3V)\n",
+    Serial.printf("Pole %s | [PoleLoRa] Resolved RA-02 pin map: NSS=%d RST=%d DIO0=%d SCK=%d MISO=%d MOSI=%d (VCC=3.3V)\n",
+                  selfIdStr(),
                   pins.nss, pins.rst, pins.dio0, pins.sck, pins.miso, pins.mosi);
 
     if (!mscb::pole::validatePoleLoraPins(pins)) {
-        Serial.println("[PoleLoRa] ERROR: Invalid Pole RA-02 GPIO configuration; SPI/LoRa init skipped.");
+        Serial.printf("Pole %s | [PoleLoRa] ERROR: Invalid Pole RA-02 GPIO configuration; SPI/LoRa init skipped.\n",
+                      selfIdStr());
         return false;
     }
 
     if (!SPI.begin(pins.sck, pins.miso, pins.mosi, pins.nss)) {
-        Serial.println("[PoleLoRa] ERROR: SPI.begin() failed for Pole RA-02.");
+        Serial.printf("Pole %s | [PoleLoRa] ERROR: SPI.begin() failed for Pole RA-02.\n", selfIdStr());
         return false;
     }
     LoRa.setPins(pins.nss, pins.rst, pins.dio0);
 
     const auto& rf = mscb::lora::kActiveRadioConfig;
     if (!LoRa.begin(rf.frequencyHz)) {
-        Serial.println("[PoleLoRa] ERROR: LoRa.begin(433E6) failed. Check RA-02 wiring & 3.3V power.");
+        Serial.printf("Pole %s | [PoleLoRa] ERROR: LoRa.begin(433E6) failed. Check RA-02 wiring & 3.3V power.\n",
+                      selfIdStr());
         return false;
     }
 
@@ -670,7 +863,8 @@ bool initPoleLora() {
     }
     LoRa.receive();
 
-    Serial.printf("[PoleLoRa] Ready: freq=%ld Hz SF%u BW=%ld Hz CR=4/%u Preamble=%u CRC=%s TX=%u dBm Sync=0x%02X\n",
+    Serial.printf("Pole %s | [PoleLoRa] Ready: freq=%ld Hz SF%u BW=%ld Hz CR=4/%u Preamble=%u CRC=%s TX=%u dBm Sync=0x%02X\n",
+                  selfIdStr(),
                   rf.frequencyHz,
                   rf.spreadingFactor,
                   rf.signalBandwidth,
@@ -727,11 +921,13 @@ void evaluatePoleBootValidation() {
     const auto nextState = gBootValidator.evaluate(checks, millis());
     if (nextState == mscb::ota::OtaBootState::APP_MARKED_VALID ||
         nextState == mscb::ota::OtaBootState::GW_CONFIRM_PENDING) {
-        Serial.printf("[PoleOTA] Trial firmware passed local health checks -> marked VALID (%s).\n",
+        Serial.printf("Pole %s | [PoleOTA] Trial firmware passed local health checks -> marked VALID (%s).\n",
+                      selfIdStr(),
                       mscb::ota::OtaBootValidator::stateToString(nextState));
     } else if (nextState == mscb::ota::OtaBootState::ROLLBACK_FAILED ||
                nextState == mscb::ota::OtaBootState::LOCAL_HEALTH_FAILED) {
-        Serial.printf("[PoleOTA] CRITICAL: Trial boot health check failed (%s), state=%s err=%ld.\n",
+        Serial.printf("Pole %s | [PoleOTA] CRITICAL: Trial boot health check failed (%s), state=%s err=%ld.\n",
+                      selfIdStr(),
                       gBootValidator.failureReason().c_str(),
                       mscb::ota::OtaBootValidator::stateToString(nextState),
                       static_cast<long>(gBootValidator.lastApiError()));
@@ -743,9 +939,13 @@ void setup() {
     delay(200);
 
     const uint64_t poleId = mscb::mesh::normalizePoleIdFromMac(ESP.getEfuseMac());
+    gSelfPoleIdHex = mscb::mesh::formatNodeId(poleId);
     gNode = new mscb::pole::PoleMeshNode(poleId);
     gNode->setNonceStore(&gPoleNonceStore);
     gNode->setOtaSessionStore(&gOtaSessionStore);
+
+    Serial.printf("Pole %s | ====================================================\n", selfIdStr());
+    Serial.printf("Pole %s | MSCB Smart Street Light Pole (%s)\n", selfIdStr(), MSCB_FW_VERSION);
 
     const bool zmptOk = gNode->voltageSensor().begin();
     loadSavedConfig(*gNode, gBootCtx);
@@ -771,30 +971,33 @@ void setup() {
         gOtaSessionStore.clearPendingSession();
         gOtaSessionStore.clearPendingTargetPartition();
         gNode->setRolledBackOtaSession(rbSess);
-        Serial.printf("[PoleOTA] WARNING: Rollback detected for OTA session=%lu; reporting ROLLBACK_DETECTED.\n",
+        Serial.printf("Pole %s | [PoleOTA] WARNING: Rollback detected for OTA session=%lu; reporting ROLLBACK_DETECTED.\n",
+                      selfIdStr(),
                       static_cast<unsigned long>(rbSess));
     } else if (gBootCtx.pendingOtaSess != 0) {
         gNode->setPendingOtaVerifySession(gBootCtx.pendingOtaSess);
-        Serial.printf("[PoleOTA] Restored pending post-OTA verification session=%lu (retained in NVS until Gateway ACK).\n",
+        Serial.printf("Pole %s | [PoleOTA] Restored pending post-OTA verification session=%lu (retained in NVS until Gateway ACK).\n",
+                      selfIdStr(),
                       static_cast<unsigned long>(gBootCtx.pendingOtaSess));
     }
     gNode->setOtaBootValidator(&gBootValidator);
     gNode->setDiagCallback(&onPoleDiagEvent, nullptr);
+    gNode->setRelayDiagCallback(&onPoleRelayDiag, nullptr);
 
     gRadioReady = initPoleLora();
 
-    Serial.println("====================================================");
-    Serial.printf("MSCB Smart Street Light Pole (%s)\n", MSCB_FW_VERSION);
-    Serial.printf("Pole Hardware ID: %s | BootState=%s (%s)\n",
-                  mscb::mesh::formatNodeId(poleId).c_str(),
+    Serial.printf("Pole %s | BootState=%s (%s)\n",
+                  selfIdStr(),
                   mscb::ota::OtaBootValidator::stateToString(bootState),
                   mscb::ota::OtaBootValidator::imageStateToString(gBootValidator.initialImageState()));
-    Serial.printf("LoRa Radio Status: %s | Parent=%s | Backup=%s | Hops=%u\n",
+    Serial.printf("Pole %s | LoRa Radio Status: %s | Parent=%s | Backup=%s | Hops=%u\n",
+                  selfIdStr(),
                   gRadioReady ? "READY" : "FAILED",
                   gNode->hasParent() ? mscb::mesh::formatNodeId(gNode->primaryParentId()).c_str() : "NONE",
                   gNode->backupParentId() ? mscb::mesh::formatNodeId(gNode->backupParentId()).c_str() : "NONE",
                   static_cast<unsigned>(gNode->hopCount()));
-    Serial.printf("Relay GPIO: %d (Polarity=%s, Init=%s) | ZMPT101B ADC GPIO: %d (PinOK=%s, Cal=%s)\n",
+    Serial.printf("Pole %s | Relay GPIO: %d (Polarity=%s, Init=%s) | ZMPT101B ADC GPIO: %d (PinOK=%s, Cal=%s)\n",
+                  selfIdStr(),
                   gNode->relay().pin(),
                   mscb::pole::RelayDriver::polarityToString(gNode->relay().polarity()),
                   relayOk ? "READY" : "UNCONFIRMED/BLOCKED",
@@ -802,13 +1005,15 @@ void setup() {
                   zmptOk ? "YES" : "INVALID",
                   gNode->voltageSensor().isCalibrationVerified() ? "YES" : "UNCALIBRATED");
     if (!gNode->relay().isPolarityConfirmed()) {
-        Serial.println("[PoleRelay] Relay polarity UNCONFIRMED — GPIO 26 kept disabled. After inspecting hardware, set via Serial: SET_RELAY_POLARITY ACTIVE_LOW | ACTIVE_HIGH");
+        Serial.printf("Pole %s | [PoleRelay] Relay polarity UNCONFIRMED — GPIO 26 kept disabled. After inspecting hardware, set via Serial: SET_RELAY_POLARITY ACTIVE_LOW | ACTIVE_HIGH\n",
+                      selfIdStr());
     }
-    Serial.printf("Restored: DesiredRelay=%d | SchedEnabled=%s | LastSEQ=%lu\n",
+    Serial.printf("Pole %s | Restored: DesiredRelay=%d | SchedEnabled=%s | LastSEQ=%lu\n",
+                  selfIdStr(),
                   gNode->desiredRelayOn(),
                   gNode->scheduler().schedule().enabled ? "YES" : "NO",
                   static_cast<unsigned long>(gNode->lastExecutedSeq()));
-    Serial.println("====================================================");
+    Serial.printf("Pole %s | ====================================================\n", selfIdStr());
 }
 
 void loop() {
@@ -821,7 +1026,8 @@ void loop() {
             (gBootValidator.state() == mscb::ota::OtaBootState::ROLLBACK_FAILED ||
              gBootValidator.state() == mscb::ota::OtaBootState::LOCAL_HEALTH_FAILED)) {
             gBootFailureLogged = true;
-            Serial.printf("[PoleOTA] Boot halted in %s: %s\n",
+            Serial.printf("Pole %s | [PoleOTA] Boot halted in %s: %s\n",
+                          selfIdStr(),
                           mscb::ota::OtaBootValidator::stateToString(gBootValidator.state()),
                           gBootValidator.failureReason().c_str());
         }
@@ -877,14 +1083,18 @@ void loop() {
                     LoRa.receive();
                     gTxPacer.onRadioTxComplete(wireLen, millis());
                     if (txPkt.msgType == mscb::mesh::MeshMsgType::DISCOVERY_REPORT) {
-                        Serial.printf("[PoleLoRa] Discovery report local TX %s (next_hop=%s; Gateway RX unconfirmed until ROUTE_ASSIGN).\n",
+                        Serial.printf("[PoleLoRa] id=%s Discovery report local TX %s (next_hop=%s; Gateway RX unconfirmed until ROUTE_ASSIGN).\n",
+                                      selfIdStr(),
                                       ok ? "OK" : "FAILED",
                                       mscb::mesh::formatNodeId(txPkt.nextHopId).c_str());
                     }
                     gNode->reportTxPacketCompleted(txPkt, ok, now);
                 } else {
                     LoRa.receive();
+                    gNode->reportTxPacketCompleted(txPkt, false, now);
                 }
+            } else {
+                gNode->reportTxPacketCompleted(txPkt, false, now);
             }
         }
     }
@@ -894,7 +1104,8 @@ void loop() {
         if (running) {
             esp_ota_set_boot_partition(running);
         }
-        Serial.println("[PoleOTA] ERROR: Failed to persist ota_psess in NVS; aborted OTA reboot.");
+        Serial.printf("Pole %s | [PoleOTA] ERROR: Failed to persist ota_psess in NVS; aborted OTA reboot.\n",
+                      selfIdStr());
     }
 
     if (gNode->shouldRebootForOta()) {
@@ -915,9 +1126,11 @@ void loop() {
             gOtaSessionStore.clearPendingTargetPartition();
             gNode->cancelPendingOtaReboot();
             gNode->clearPendingOtaVerify();
-            Serial.println("[PoleOTA] ERROR: NVS verification of ota_psess/ota_tpart failed; reboot aborted.");
+            Serial.printf("Pole %s | [PoleOTA] ERROR: NVS verification of ota_psess/ota_tpart failed; reboot aborted.\n",
+                          selfIdStr());
         } else {
-            Serial.println("[PoleOTA] Verified SHA-256, image header & NVS ota_psess. Rebooting to activate new firmware...");
+            Serial.printf("Pole %s | [PoleOTA] Verified SHA-256, image header & NVS ota_psess. Rebooting to activate new firmware...\n",
+                          selfIdStr());
             delay(300);
             ESP.restart();
         }

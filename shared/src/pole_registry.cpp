@@ -80,6 +80,9 @@ std::vector<PoleRecord> PoleRegistry::getDescendantsOf(uint64_t rootParentId, bo
 bool PoleRegistry::updateRelayFeedback(uint64_t poleId, uint32_t seq, uint8_t confirmedRelayState) {
     PoleRecord* rec = findMutable(poleId);
     if (!rec) return false;
+    if (seq < rec->lastCmdSeq) {
+        return false;
+    }
     if (seq > rec->lastCmdSeq) {
         rec->lastCmdSeq = seq;
     }

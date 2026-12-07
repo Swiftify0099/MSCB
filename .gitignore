@@ -6,7 +6,14 @@
 
 # Sensitive credentials - NEVER commit real secrets
 gateway/include/secrets.h
+pole/include/pole_secrets.h
+pole/src/pole_secrets.h
+MSCB_Arduino_IDE/Gateway/MSCB_Gateway/secrets.h
+MSCB_Arduino_IDE/Gateway/MSCB_Gateway/src/secrets.h
+MSCB_Arduino_IDE/Pole/MSCB_Pole/pole_secrets.h
+MSCB_Arduino_IDE/Pole/MSCB_Pole/src/pole_secrets.h
 secrets.h
+pole_secrets.h
 *.env
 *.key
 *.pem

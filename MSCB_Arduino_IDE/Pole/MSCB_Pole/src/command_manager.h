@@ -85,11 +85,59 @@ struct EnqueueBatchResult {
     std::vector<uint32_t> commandIds;
 };
 
+class ICommandIdStore {
+public:
+    virtual ~ICommandIdStore() = default;
+    virtual uint32_t loadCommandIdWatermark() = 0;
+    virtual bool saveCommandIdWatermark(uint32_t watermark) = 0;
+};
+
+#if defined(MSCB_NATIVE_TEST)
+class MemoryCommandIdStore final : public ICommandIdStore {
+public:
+    uint32_t storedWatermark = 0;
+    bool     failSave        = false;
+    uint32_t loadCount       = 0;
+    uint32_t saveCount       = 0;
+
+    uint32_t loadCommandIdWatermark() override {
+        ++loadCount;
+        return storedWatermark;
+    }
+    bool saveCommandIdWatermark(uint32_t watermark) override {
+        if (failSave) {
+            return false;
+        }
+        storedWatermark = watermark;
+        ++saveCount;
+        return true;
+    }
+};
+#else
+class Esp32CommandIdStore final : public ICommandIdStore {
+public:
+    explicit Esp32CommandIdStore(const char* nvsNamespace, const char* key = "cmd_id_wm");
+
+    uint32_t loadCommandIdWatermark() override;
+    bool saveCommandIdWatermark(uint32_t watermark) override;
+
+private:
+    const char* nvsNamespace_;
+    const char* key_;
+};
+#endif
+
 class CommandManager {
 public:
     static constexpr size_t   kMaxHistoryEntries   = 64;
     static constexpr uint32_t kDefaultAckTimeoutMs = 8000;
     static constexpr uint8_t  kDefaultMaxAttempts  = 3;
+    static constexpr uint32_t kCommandIdBlockSize  = 64;
+
+    void setCommandIdStore(ICommandIdStore* store);
+    uint32_t nextCommandId() const { return nextCommandId_; }
+    uint32_t reservedCommandIdWatermark() const { return reservedCommandIdWatermark_; }
+    uint32_t commandIdSaveFailCount() const { return commandIdSaveFailCount_; }
 
     static uint32_t calculateAttemptTimeoutMs(uint8_t hopCount,
                                               const lora::LoRaRadioConfig& cfg = lora::kActiveRadioConfig);
@@ -150,11 +198,15 @@ private:
         uint32_t lastSeq = 0;
     };
 
-    uint32_t nextCommandId_ = 1;
-    uint32_t nextBatchId_   = 1;
+    uint32_t nextCommandId_              = 1;
+    uint32_t nextBatchId_                = 1;
+    uint32_t reservedCommandIdWatermark_ = 0;
+    uint32_t commandIdSaveFailCount_     = 0;
+    ICommandIdStore* cmdIdStore_         = nullptr;
     std::vector<SeqEntry> seqTable_;
     std::vector<PoleCommandRecord> records_;
 
+    void ensureCommandIdBlockReserved();
     uint32_t allocateNextSeq(uint64_t poleId);
     size_t supersedePendingForTarget(uint64_t targetPoleId, uint32_t nowMs);
     void trimHistoryIfNeeded();
