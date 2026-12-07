@@ -42,6 +42,7 @@ struct RelayAckPlain {
     uint8_t  actualRelayState = 2; // 0=OFF, 1=ON, 2=UNKNOWN
     uint8_t  gpioReadback     = 0xFF;
     uint8_t  hopCount         = 0;
+    uint32_t lastExecSeq      = 0; // Pole highestProcessedSeq_ for STALE_SEQ resync
 };
 
 struct ScheduleSetPlain {

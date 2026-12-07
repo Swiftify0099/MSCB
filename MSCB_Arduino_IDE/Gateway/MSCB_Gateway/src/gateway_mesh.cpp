@@ -1,6 +1,7 @@
 #include "gateway_mesh.h"
 
 #include <cstdio>
+#include <cstring>
 #include <time.h>
 #include "app_config.h"
 
@@ -36,9 +37,11 @@ void GatewayMesh::syncSecurityKey() {
     if (cfg.meshAesKeyHex != activeKeyHex_ || cfg.meshKeyRevision != activeKeyRevision_) {
         activeKeyHex_      = cfg.meshAesKeyHex;
         activeKeyRevision_ = cfg.meshKeyRevision;
-        if (activeKeyHex_.empty()) {
+        if (!cfg.hasMeshKey()) {
             codec_.clearKey();
-            Serial.println("[MeshSec] KEY_MISSING KEY_FINGERPRINT=NONE NONCE_MANAGER_FAILED NONCE_FAILURE_REASON=KEY_MISSING");
+            const char* reason = cfg.hasCorruptMeshKey ? "CORRUPT_KEY_IN_NVS" : "KEY_MISSING";
+            Serial.printf("[MeshSec] KEY_MISSING KEY_FINGERPRINT=NONE NONCE_MANAGER_FAILED NONCE_FAILURE_REASON=%s\n",
+                          reason);
         } else {
             const std::string fp = security::computeKeyFingerprintFromHex(activeKeyHex_);
             if (codec_.activateExistingKeyHex(activeKeyHex_, mesh::kGatewayNodeId)) {
@@ -54,6 +57,16 @@ void GatewayMesh::syncSecurityKey() {
     }
 }
 
+void GatewayMesh::setCommandIdStore(ICommandIdStore* store) {
+    if (cmdMutex_) {
+        xSemaphoreTake(cmdMutex_, portMAX_DELAY);
+        cmdMgr_.setCommandIdStore(store);
+        xSemaphoreGive(cmdMutex_);
+    } else {
+        cmdMgr_.setCommandIdStore(store);
+    }
+}
+
 void GatewayMesh::begin() {
     noticeQueue_ = xQueueCreate(16, sizeof(MeshAdminNotice));
     lastBeaconMs_ = 0;
@@ -61,8 +74,10 @@ void GatewayMesh::begin() {
 
     syncSecurityKey();
 
-    // Seed OTA session counter monotonically across Gateway reboots
-    const uint32_t epochSeed = ((configStore_.get().meshBootEpoch & 0xFFFFUL) << 12) + 100UL;
+    // Seed outer packetId & OTA session counter monotonically across Gateway reboots
+    const uint32_t bootEpoch = configStore_.get().meshBootEpoch;
+    nextPacketId_ = mesh::seedPacketIdForBootEpoch(bootEpoch);
+    const uint32_t epochSeed = ((bootEpoch & 0xFFFFUL) << 12) + 100UL;
     xSemaphoreTake(cmdMutex_, portMAX_DELAY);
     otaCampaign_.seedSessionBase(epochSeed);
     xSemaphoreGive(cmdMutex_);
@@ -86,7 +101,31 @@ std::string GatewayMesh::keyFingerprint() const {
     if (codec_.hasRawKey()) {
         return codec_.keyFingerprint();
     }
-    return activeKeyHex_.empty() ? "NONE" : security::computeKeyFingerprintFromHex(activeKeyHex_);
+    return validateMeshKeyHex(activeKeyHex_).ok
+        ? security::computeKeyFingerprintFromHex(activeKeyHex_)
+        : "NONE";
+}
+
+GatewayPoleCmdDiag& GatewayMesh::findOrAddPoleDiagLocked(uint64_t poleId) {
+    for (auto& d : poleCmdDiags_) {
+        if (d.poleId == poleId) {
+            return d;
+        }
+    }
+    GatewayPoleCmdDiag entry;
+    entry.poleId = poleId;
+    poleCmdDiags_.push_back(entry);
+    return poleCmdDiags_.back();
+}
+
+std::vector<GatewayPoleCmdDiag> GatewayMesh::snapshotPoleCmdDiags() const {
+    if (!cmdMutex_) {
+        return {};
+    }
+    xSemaphoreTake(cmdMutex_, portMAX_DELAY);
+    auto copy = poleCmdDiags_;
+    xSemaphoreGive(cmdMutex_);
+    return copy;
 }
 
 bool GatewayMesh::enqueueNotice(const MeshAdminNotice& notice) {
@@ -272,6 +311,9 @@ bool GatewayMesh::enqueueRelayCommands(const std::vector<CommandTargetSpec>& tar
 }
 
 std::vector<PoleCommandRecord> GatewayMesh::snapshotRecentCommands(size_t maxItems) const {
+    if (!cmdMutex_) {
+        return {};
+    }
     xSemaphoreTake(cmdMutex_, portMAX_DELAY);
     auto copy = cmdMgr_.snapshotRecent(maxItems);
     xSemaphoreGive(cmdMutex_);
@@ -279,6 +321,9 @@ std::vector<PoleCommandRecord> GatewayMesh::snapshotRecentCommands(size_t maxIte
 }
 
 std::vector<PoleCommandRecord> GatewayMesh::snapshotLatestCommandsPerPole() const {
+    if (!cmdMutex_) {
+        return {};
+    }
     xSemaphoreTake(cmdMutex_, portMAX_DELAY);
     auto copy = cmdMgr_.snapshotLatestPerPole();
     xSemaphoreGive(cmdMutex_);
@@ -581,25 +626,96 @@ void GatewayMesh::dispatchNextQueuedCommand() {
         }
     };
 
+    const uint8_t attemptNum = static_cast<uint8_t>(cmdRec.attemptCount + 1);
+    const uint8_t maxAttempts = cmdRec.maxAttempts;
+
+    auto recordAttemptDiag = [&](uint8_t hopsUsed,
+                                 uint32_t pktId,
+                                 const char* txResult,
+                                 uint32_t timeoutMs,
+                                 const char* retrySched,
+                                 bool countTxSuccess) {
+        xSemaphoreTake(cmdMutex_, portMAX_DELAY);
+        GatewayPoleCmdDiag& d = findOrAddPoleDiagLocked(cmdRec.targetPoleId);
+        if (countTxSuccess) {
+            ++d.cmdTxCount;
+            if (cmdRec.attemptCount > 0) {
+                ++d.cmdRetryCount;
+            }
+        }
+        d.lastCommandId   = cmdRec.commandId;
+        d.lastSeq         = cmdRec.seq;
+        d.lastAttempt     = attemptNum;
+        d.lastMaxAttempts = maxAttempts;
+        d.lastHopCount    = hopsUsed;
+        d.lastPacketId    = pktId;
+        d.lastTimeoutMs   = timeoutMs;
+        std::snprintf(d.lastTxResult, sizeof(d.lastTxResult), "%s", txResult);
+        std::snprintf(d.lastRetrySched, sizeof(d.lastRetrySched), "%s", retrySched);
+        xSemaphoreGive(cmdMutex_);
+    };
+
     if (!radio_.isReady()) {
+        bool retryScheduled = false;
+        uint32_t backoffMs = 0;
         xSemaphoreTake(cmdMutex_, portMAX_DELAY);
         cmdMgr_.markRetryOrFail(cmdRec.commandId, "LoRa radio not operational", nowMs, cmdRec.hopCount);
+        const PoleCommandRecord* after = cmdMgr_.findByCommandId(cmdRec.commandId);
+        if (after && after->status == CommandStatus::RETRY_PENDING) {
+            retryScheduled = true;
+            backoffMs = (after->nextRetryAtMs >= nowMs) ? (after->nextRetryAtMs - nowMs) : 0;
+        }
         xSemaphoreGive(cmdMutex_);
+        char schedBuf[28];
+        std::snprintf(schedBuf, sizeof(schedBuf),
+                      retryScheduled ? "RETRY_IN_%luMS" : "EXHAUSTED_FAIL",
+                      static_cast<unsigned long>(backoffMs));
+        recordAttemptDiag(cmdRec.hopCount, 0, "SKIP_RADIO_OFF", 0, schedBuf, false);
+        Serial.printf("[Mesh] RELAY_CMD attempt: cmd=#%lu seq=%lu pole=%s attempt=%u/%u hops=%u pkt_id=0 tx=SKIP_RADIO_OFF timeout_ms=0 retry_sched=%s\n",
+                      static_cast<unsigned long>(cmdRec.commandId),
+                      static_cast<unsigned long>(cmdRec.seq),
+                      mesh::formatNodeId(cmdRec.targetPoleId).c_str(),
+                      static_cast<unsigned>(attemptNum),
+                      static_cast<unsigned>(maxAttempts),
+                      static_cast<unsigned>(cmdRec.hopCount),
+                      schedBuf);
         notifyIfTerminalFailure(cmdRec.commandId);
         return;
     }
 
     std::vector<uint64_t> route;
     if (!registry_.computeRouteTo(cmdRec.targetPoleId, route) || route.empty()) {
+        bool retryScheduled = false;
+        uint32_t backoffMs = 0;
+        xSemaphoreTake(cmdMutex_, portMAX_DELAY);
         if (cmdRec.attemptCount == 0) {
-            xSemaphoreTake(cmdMutex_, portMAX_DELAY);
             cmdMgr_.markSendFailed(cmdRec.commandId, "No active multi-hop route to target Pole", nowMs);
-            xSemaphoreGive(cmdMutex_);
         } else {
-            xSemaphoreTake(cmdMutex_, portMAX_DELAY);
             cmdMgr_.markRetryOrFail(cmdRec.commandId, "No active multi-hop route to target Pole", nowMs, cmdRec.hopCount);
-            xSemaphoreGive(cmdMutex_);
         }
+        const PoleCommandRecord* after = cmdMgr_.findByCommandId(cmdRec.commandId);
+        if (after && after->status == CommandStatus::RETRY_PENDING) {
+            retryScheduled = true;
+            backoffMs = (after->nextRetryAtMs >= nowMs) ? (after->nextRetryAtMs - nowMs) : 0;
+        }
+        xSemaphoreGive(cmdMutex_);
+        char schedBuf[28];
+        if (cmdRec.attemptCount == 0) {
+            std::snprintf(schedBuf, sizeof(schedBuf), "ABORT_NO_ROUTE");
+        } else {
+            std::snprintf(schedBuf, sizeof(schedBuf),
+                          retryScheduled ? "RETRY_IN_%luMS" : "EXHAUSTED_FAIL",
+                          static_cast<unsigned long>(backoffMs));
+        }
+        recordAttemptDiag(cmdRec.hopCount, 0, "SKIP_NO_ROUTE", 0, schedBuf, false);
+        Serial.printf("[Mesh] RELAY_CMD attempt: cmd=#%lu seq=%lu pole=%s attempt=%u/%u hops=%u pkt_id=0 tx=SKIP_NO_ROUTE timeout_ms=0 retry_sched=%s\n",
+                      static_cast<unsigned long>(cmdRec.commandId),
+                      static_cast<unsigned long>(cmdRec.seq),
+                      mesh::formatNodeId(cmdRec.targetPoleId).c_str(),
+                      static_cast<unsigned>(attemptNum),
+                      static_cast<unsigned>(maxAttempts),
+                      static_cast<unsigned>(cmdRec.hopCount),
+                      schedBuf);
         notifyIfTerminalFailure(cmdRec.commandId);
         return;
     }
@@ -626,6 +742,16 @@ void GatewayMesh::dispatchNextQueuedCommand() {
         xSemaphoreTake(cmdMutex_, portMAX_DELAY);
         cmdMgr_.markSendFailed(cmdRec.commandId, "AES-128-GCM sealing failed", nowMs);
         xSemaphoreGive(cmdMutex_);
+        recordAttemptDiag(hops, 0, "SKIP_SEAL_FAIL", attemptTimeoutMs, "ABORT_SECURITY", false);
+        Serial.printf("[Mesh] RELAY_CMD attempt: cmd=#%lu seq=%lu pole=%s attempt=%u/%u hops=%u pkt_id=0 tx=SKIP_SEAL_FAIL timeout_ms=%lu retry_sched=ABORT_SECURITY nonce=%s\n",
+                      static_cast<unsigned long>(cmdRec.commandId),
+                      static_cast<unsigned long>(cmdRec.seq),
+                      mesh::formatNodeId(cmdRec.targetPoleId).c_str(),
+                      static_cast<unsigned>(attemptNum),
+                      static_cast<unsigned>(maxAttempts),
+                      static_cast<unsigned>(hops),
+                      static_cast<unsigned long>(attemptTimeoutMs),
+                      security::NonceManager::statusToString(codec_.nonceStatus()));
         notifyIfTerminalFailure(cmdRec.commandId);
         return;
     }
@@ -644,6 +770,16 @@ void GatewayMesh::dispatchNextQueuedCommand() {
         xSemaphoreTake(cmdMutex_, portMAX_DELAY);
         cmdMgr_.markSendFailed(cmdRec.commandId, "Route envelope overflow", nowMs);
         xSemaphoreGive(cmdMutex_);
+        recordAttemptDiag(hops, pkt.packetId, "SKIP_WRAP_FAIL", attemptTimeoutMs, "ABORT_ROUTE_OVF", false);
+        Serial.printf("[Mesh] RELAY_CMD attempt: cmd=#%lu seq=%lu pole=%s attempt=%u/%u hops=%u pkt_id=%lu tx=SKIP_WRAP_FAIL timeout_ms=%lu retry_sched=ABORT_ROUTE_OVF\n",
+                      static_cast<unsigned long>(cmdRec.commandId),
+                      static_cast<unsigned long>(cmdRec.seq),
+                      mesh::formatNodeId(cmdRec.targetPoleId).c_str(),
+                      static_cast<unsigned>(attemptNum),
+                      static_cast<unsigned>(maxAttempts),
+                      static_cast<unsigned>(hops),
+                      static_cast<unsigned long>(pkt.packetId),
+                      static_cast<unsigned long>(attemptTimeoutMs));
         notifyIfTerminalFailure(cmdRec.commandId);
         return;
     }
@@ -656,19 +792,42 @@ void GatewayMesh::dispatchNextQueuedCommand() {
         xSemaphoreTake(cmdMutex_, portMAX_DELAY);
         cmdMgr_.markSent(cmdRec.commandId, nowMs, hops, attemptTimeoutMs);
         xSemaphoreGive(cmdMutex_);
-        Serial.printf("[Mesh] RELAY_CMD dispatched locally: cmd=#%lu seq=%lu pole=%s attempt=%u/%u hops=%u timeout_ms=%lu pkt_id=%lu\n",
+        recordAttemptDiag(hops, pkt.packetId, "OK", attemptTimeoutMs, "WAIT_ACK", true);
+        Serial.printf("[Mesh] RELAY_CMD attempt: cmd=#%lu seq=%lu pole=%s attempt=%u/%u hops=%u pkt_id=%lu tx=OK timeout_ms=%lu retry_sched=WAIT_ACK\n",
                       static_cast<unsigned long>(cmdRec.commandId),
                       static_cast<unsigned long>(cmdRec.seq),
                       mesh::formatNodeId(cmdRec.targetPoleId).c_str(),
-                      static_cast<unsigned>(cmdRec.attemptCount + 1),
-                      static_cast<unsigned>(cmdRec.maxAttempts),
+                      static_cast<unsigned>(attemptNum),
+                      static_cast<unsigned>(maxAttempts),
                       static_cast<unsigned>(hops),
-                      static_cast<unsigned long>(attemptTimeoutMs),
-                      static_cast<unsigned long>(pkt.packetId));
+                      static_cast<unsigned long>(pkt.packetId),
+                      static_cast<unsigned long>(attemptTimeoutMs));
     } else {
+        bool retryScheduled = false;
+        uint32_t backoffMs = 0;
         xSemaphoreTake(cmdMutex_, portMAX_DELAY);
         cmdMgr_.markRetryOrFail(cmdRec.commandId, "LoRa TX failed", nowMs, hops);
+        const PoleCommandRecord* after = cmdMgr_.findByCommandId(cmdRec.commandId);
+        if (after && after->status == CommandStatus::RETRY_PENDING) {
+            retryScheduled = true;
+            backoffMs = (after->nextRetryAtMs >= nowMs) ? (after->nextRetryAtMs - nowMs) : 0;
+        }
         xSemaphoreGive(cmdMutex_);
+        char schedBuf[28];
+        std::snprintf(schedBuf, sizeof(schedBuf),
+                      retryScheduled ? "RETRY_IN_%luMS" : "EXHAUSTED_FAIL",
+                      static_cast<unsigned long>(backoffMs));
+        recordAttemptDiag(hops, pkt.packetId, "FAILED", attemptTimeoutMs, schedBuf, false);
+        Serial.printf("[Mesh] RELAY_CMD attempt: cmd=#%lu seq=%lu pole=%s attempt=%u/%u hops=%u pkt_id=%lu tx=FAILED timeout_ms=%lu retry_sched=%s\n",
+                      static_cast<unsigned long>(cmdRec.commandId),
+                      static_cast<unsigned long>(cmdRec.seq),
+                      mesh::formatNodeId(cmdRec.targetPoleId).c_str(),
+                      static_cast<unsigned>(attemptNum),
+                      static_cast<unsigned>(maxAttempts),
+                      static_cast<unsigned>(hops),
+                      static_cast<unsigned long>(pkt.packetId),
+                      static_cast<unsigned long>(attemptTimeoutMs),
+                      schedBuf);
         notifyIfTerminalFailure(cmdRec.commandId);
     }
 }
@@ -826,9 +985,14 @@ void GatewayMesh::handleIncomingPacket(const mesh::MeshPacket& pkt, int rxRssi, 
     if (pkt.msgType == mesh::MeshMsgType::RELAY_ACK) {
         if (pkt.finalDestId != mesh::kGatewayNodeId || pkt.originId <= mesh::kGatewayNodeId) {
             ++ackAuthFailCount_;
-            Serial.printf("[MeshSec] Rejected RELAY_ACK with invalid origin=%s dest=%s\n",
-                          mesh::formatNodeId(pkt.originId).c_str(),
-                          mesh::formatNodeId(pkt.finalDestId).c_str());
+            const uint32_t nowMs = millis();
+            if (lastAckAuthFailLogMs_ == 0 || (nowMs - lastAckAuthFailLogMs_ >= 5000UL)) {
+                lastAckAuthFailLogMs_ = nowMs;
+                Serial.printf("[MeshSec] RELAY_ACK rx=1 origin=%s dest=%s pkt_id=%lu auth=FAILED(INVALID_ENVELOPE) pole_match=N/A cmd_match=N/A seq_match=N/A result=REJECTED\n",
+                              mesh::formatNodeId(pkt.originId).c_str(),
+                              mesh::formatNodeId(pkt.finalDestId).c_str(),
+                              static_cast<unsigned long>(pkt.packetId));
+            }
             return;
         }
         security::RelayAckPlain ack;
@@ -838,16 +1002,24 @@ void GatewayMesh::handleIncomingPacket(const mesh::MeshPacket& pkt, int rxRssi, 
                                  pkt.finalDestId,
                                  ack)) {
             ++ackAuthFailCount_;
+            const char* reason = codec_.isKeyConfigured()
+                ? "AES_GCM_AUTH_FAILED"
+                : (!configStore_.get().hasMeshKey()
+                       ? (configStore_.get().hasCorruptMeshKey ? "CORRUPT_KEY_IN_NVS" : "KEY_MISSING")
+                       : security::NonceManager::statusToString(codec_.nonceStatus()));
+            xSemaphoreTake(cmdMutex_, portMAX_DELAY);
+            GatewayPoleCmdDiag& d = findOrAddPoleDiagLocked(pkt.originId);
+            ++d.ackAuthFailCount;
+            std::snprintf(d.lastAckAuth, sizeof(d.lastAckAuth), "%s", reason);
+            std::snprintf(d.lastAckMatch, sizeof(d.lastAckMatch), "N/A");
+            std::snprintf(d.lastFinalResult, sizeof(d.lastFinalResult), "AUTH_REJECTED");
+            xSemaphoreGive(cmdMutex_);
             const uint32_t nowMs = millis();
             if (lastAckAuthFailLogMs_ == 0 || (nowMs - lastAckAuthFailLogMs_ >= 5000UL)) {
                 lastAckAuthFailLogMs_ = nowMs;
-                const char* reason = codec_.isKeyConfigured()
-                    ? "AES_GCM_AUTH_FAILED"
-                    : (activeKeyHex_.empty()
-                           ? "KEY_MISSING"
-                           : security::NonceManager::statusToString(codec_.nonceStatus()));
-                Serial.printf("[MeshSec] RELAY_ACK AES-GCM authentication failed from %s (reason=%s, ack_auth_fail=%lu)\n",
+                Serial.printf("[MeshSec] RELAY_ACK rx=1 origin=%s pkt_id=%lu auth=FAILED(%s) pole_match=N/A cmd_match=N/A seq_match=N/A result=AUTH_REJECTED (ack_auth_fail=%lu)\n",
                               mesh::formatNodeId(pkt.originId).c_str(),
+                              static_cast<unsigned long>(pkt.packetId),
                               reason,
                               static_cast<unsigned long>(ackAuthFailCount_));
             }
@@ -858,36 +1030,80 @@ void GatewayMesh::handleIncomingPacket(const mesh::MeshPacket& pkt, int rxRssi, 
         // Originator identity must match authenticated payload poleId
         if (ack.poleId != pkt.originId) {
             ++ackAuthFailCount_;
-            Serial.printf("[MeshSec] RELAY_ACK Pole ID mismatch: pkt_origin=%s ack_pole=%s\n",
-                          mesh::formatNodeId(pkt.originId).c_str(),
-                          mesh::formatNodeId(ack.poleId).c_str());
+            xSemaphoreTake(cmdMutex_, portMAX_DELAY);
+            GatewayPoleCmdDiag& d = findOrAddPoleDiagLocked(pkt.originId);
+            ++d.ackAuthFailCount;
+            std::snprintf(d.lastAckAuth, sizeof(d.lastAckAuth), "OK");
+            std::snprintf(d.lastAckMatch, sizeof(d.lastAckMatch), "POLE_ID_MISMATCH");
+            std::snprintf(d.lastFinalResult, sizeof(d.lastFinalResult), "REJECTED_POLE_MISMATCH");
+            xSemaphoreGive(cmdMutex_);
+            const uint32_t nowMs = millis();
+            if (lastAckAuthFailLogMs_ == 0 || (nowMs - lastAckAuthFailLogMs_ >= 2000UL)) {
+                lastAckAuthFailLogMs_ = nowMs;
+                Serial.printf("[MeshSec] RELAY_ACK rx=1 origin=%s pkt_id=%lu auth=OK pole_match=MISMATCH(ack=%s) cmd_match=N/A seq_match=N/A result=REJECTED_POLE_MISMATCH\n",
+                              mesh::formatNodeId(pkt.originId).c_str(),
+                              static_cast<unsigned long>(pkt.packetId),
+                              mesh::formatNodeId(ack.poleId).c_str());
+            }
             return;
         }
 
-        Serial.printf("[Mesh] RELAY_ACK received: pole=%s cmd=#%lu seq=%lu exec=%u relay=%u readback=%u hops=%u\n",
-                      mesh::formatNodeId(ack.poleId).c_str(),
-                      static_cast<unsigned long>(ack.commandId),
-                      static_cast<unsigned long>(ack.seq),
-                      static_cast<unsigned>(ack.execStatus),
-                      static_cast<unsigned>(ack.actualRelayState),
-                      static_cast<unsigned>(ack.gpioReadback),
-                      static_cast<unsigned>(ack.hopCount));
+        const char* execName = "UNKNOWN";
+        switch (static_cast<security::AckExecStatus>(ack.execStatus)) {
+            case security::AckExecStatus::OK:                     execName = "OK"; break;
+            case security::AckExecStatus::REJECTED_STALE_SEQ:     execName = "REJECTED_STALE_SEQ"; break;
+            case security::AckExecStatus::REJECTED_TARGET:        execName = "REJECTED_TARGET"; break;
+            case security::AckExecStatus::RELAY_UNCONFIGURED:     execName = "RELAY_UNCONFIGURED"; break;
+            case security::AckExecStatus::INVALID_GPIO:           execName = "INVALID_GPIO"; break;
+            case security::AckExecStatus::GPIO_READBACK_MISMATCH: execName = "GPIO_READBACK_MISMATCH"; break;
+        }
 
         PoleCommandRecord updated;
         bool matched = false;
         AckMatchOutcome outcome = AckMatchOutcome::UNKNOWN_COMMAND_ID;
         xSemaphoreTake(cmdMutex_, portMAX_DELAY);
         matched = cmdMgr_.onAckReceived(ack, millis(), updated, outcome);
+        GatewayPoleCmdDiag& d = findOrAddPoleDiagLocked(ack.poleId);
+        std::snprintf(d.lastAckAuth, sizeof(d.lastAckAuth), "OK");
+        if (matched) {
+            ++d.ackRxCount;
+            std::snprintf(d.lastAckMatch, sizeof(d.lastAckMatch), "MATCHED");
+            const char* finalTag = (updated.status == CommandStatus::CONFIRMED_ON)
+                ? "CONFIRMED_ON"
+                : ((updated.status == CommandStatus::CONFIRMED_OFF)
+                       ? "CONFIRMED_OFF"
+                       : execName);
+            std::snprintf(d.lastFinalResult, sizeof(d.lastFinalResult), "%s", finalTag);
+            std::snprintf(d.lastRetrySched, sizeof(d.lastRetrySched), "CANCELLED_ACKED");
+        } else {
+            ++d.ackUnmatchedCount;
+        }
         xSemaphoreGive(cmdMutex_);
 
         if (matched) {
-            Serial.printf("[Mesh] RELAY_ACK command matched and completed: cmd=#%lu seq=%lu status=%s\n",
+            const char* finalTag = (updated.status == CommandStatus::CONFIRMED_ON)
+                ? "CONFIRMED_ON"
+                : ((updated.status == CommandStatus::CONFIRMED_OFF)
+                       ? "CONFIRMED_OFF"
+                       : execName);
+            Serial.printf("[Mesh] RELAY_ACK rx=1 pole=%s origin=%s pkt_id=%lu cmd=#%lu seq=%lu hops=%u auth=OK pole_match=OK cmd_match=OK seq_match=OK exec=%s relay=%u readback=%u result=%s\n",
+                          mesh::formatNodeId(ack.poleId).c_str(),
+                          mesh::formatNodeId(pkt.originId).c_str(),
+                          static_cast<unsigned long>(pkt.packetId),
                           static_cast<unsigned long>(updated.commandId),
                           static_cast<unsigned long>(updated.seq),
-                          CommandManager::statusToString(updated.status));
+                          static_cast<unsigned>(ack.hopCount),
+                          execName,
+                          static_cast<unsigned>(ack.actualRelayState),
+                          static_cast<unsigned>(ack.gpioReadback),
+                          finalTag);
             if (updated.status == CommandStatus::CONFIRMED_ON ||
                 updated.status == CommandStatus::CONFIRMED_OFF) {
                 registry_.updateRelayFeedback(ack.poleId, ack.seq, ack.actualRelayState);
+            } else if (static_cast<security::AckExecStatus>(ack.execStatus) ==
+                           security::AckExecStatus::REJECTED_STALE_SEQ &&
+                       ack.lastExecSeq > 0) {
+                registry_.recordDispatchedCmdSeq(ack.poleId, ack.lastExecSeq);
             }
             MeshAdminNotice n;
             n.type             = MeshNoticeType::CMD_ACK_RESULT;
@@ -902,21 +1118,68 @@ void GatewayMesh::handleIncomingPacket(const mesh::MeshPacket& pkt, int rxRssi, 
             enqueueNotice(n);
         } else {
             ++unmatchedAckCount_;
-            const char* reasonStr = "Unknown";
+            const char* poleMatchStr = (outcome == AckMatchOutcome::POLE_ID_MISMATCH) ? "MISMATCH" : "OK";
+            const char* cmdMatchStr  = (outcome == AckMatchOutcome::UNKNOWN_COMMAND_ID) ? "UNKNOWN" : "OK";
+            const char* seqMatchStr  = "OK";
+            const char* reasonStr    = "Unknown";
             switch (outcome) {
-                case AckMatchOutcome::UNKNOWN_COMMAND_ID:        reasonStr = "Unknown command ID"; break;
-                case AckMatchOutcome::POLE_ID_MISMATCH:          reasonStr = "ACK Pole ID mismatch"; break;
-                case AckMatchOutcome::SEQ_MISMATCH:              reasonStr = "SEQ mismatch"; break;
-                case AckMatchOutcome::REJECTED_SUPERSEDED:       reasonStr = "ACK rejected as stale/superseded"; break;
-                case AckMatchOutcome::REJECTED_ALREADY_COMPLETED: reasonStr = "Command already completed"; break;
-                case AckMatchOutcome::MATCHED:                   reasonStr = "Matched"; break;
+                case AckMatchOutcome::UNKNOWN_COMMAND_ID:
+                    seqMatchStr = "N/A";
+                    reasonStr   = "UNKNOWN_COMMAND_ID";
+                    break;
+                case AckMatchOutcome::POLE_ID_MISMATCH:
+                    cmdMatchStr = "OK";
+                    seqMatchStr = "N/A";
+                    reasonStr   = "POLE_ID_MISMATCH";
+                    break;
+                case AckMatchOutcome::SEQ_MISMATCH:
+                    seqMatchStr = "MISMATCH";
+                    reasonStr   = "SEQ_MISMATCH";
+                    break;
+                case AckMatchOutcome::REJECTED_SUPERSEDED:
+                    seqMatchStr = "SUPERSEDED";
+                    reasonStr   = "REJECTED_SUPERSEDED";
+                    break;
+                case AckMatchOutcome::REJECTED_ALREADY_COMPLETED:
+                    seqMatchStr = "ALREADY_COMPLETED";
+                    reasonStr   = "ALREADY_COMPLETED";
+                    break;
+                case AckMatchOutcome::MATCHED:
+                    reasonStr   = "MATCHED";
+                    break;
             }
-            Serial.printf("[Mesh] RELAY_ACK unmatched (%s): pole=%s cmd=#%lu seq=%lu unmatched_cnt=%lu\n",
-                          reasonStr,
-                          mesh::formatNodeId(ack.poleId).c_str(),
-                          static_cast<unsigned long>(ack.commandId),
-                          static_cast<unsigned long>(ack.seq),
-                          static_cast<unsigned long>(unmatchedAckCount_));
+            xSemaphoreTake(cmdMutex_, portMAX_DELAY);
+            if (outcome != AckMatchOutcome::POLE_ID_MISMATCH &&
+                static_cast<security::AckExecStatus>(ack.execStatus) ==
+                    security::AckExecStatus::REJECTED_STALE_SEQ &&
+                ack.lastExecSeq > 0) {
+                cmdMgr_.seedMinSeqForPole(ack.poleId, ack.lastExecSeq);
+            }
+            GatewayPoleCmdDiag& du = findOrAddPoleDiagLocked(ack.poleId);
+            std::snprintf(du.lastAckMatch, sizeof(du.lastAckMatch), "%s", reasonStr);
+            std::snprintf(du.lastFinalResult, sizeof(du.lastFinalResult), "UNMATCHED");
+            xSemaphoreGive(cmdMutex_);
+            if (outcome != AckMatchOutcome::POLE_ID_MISMATCH &&
+                static_cast<security::AckExecStatus>(ack.execStatus) ==
+                    security::AckExecStatus::REJECTED_STALE_SEQ &&
+                ack.lastExecSeq > 0) {
+                registry_.recordDispatchedCmdSeq(ack.poleId, ack.lastExecSeq);
+            }
+
+            const uint32_t nowMs = millis();
+            if (lastUnmatchedAckLogMs_ == 0 || (nowMs - lastUnmatchedAckLogMs_ >= 2000UL)) {
+                lastUnmatchedAckLogMs_ = nowMs;
+                Serial.printf("[Mesh] RELAY_ACK rx=1 origin=%s pkt_id=%lu cmd=#%lu seq=%lu auth=OK pole_match=%s cmd_match=%s seq_match=%s result=UNMATCHED(%s) unmatched_cnt=%lu\n",
+                              mesh::formatNodeId(ack.poleId).c_str(),
+                              static_cast<unsigned long>(pkt.packetId),
+                              static_cast<unsigned long>(ack.commandId),
+                              static_cast<unsigned long>(ack.seq),
+                              poleMatchStr,
+                              cmdMatchStr,
+                              seqMatchStr,
+                              reasonStr,
+                              static_cast<unsigned long>(unmatchedAckCount_));
+            }
         }
         return;
     }
@@ -1065,16 +1328,40 @@ void GatewayMesh::poll() {
     xSemaphoreGive(cmdMutex_);
 
     for (const auto& r : retryScheduled) {
-        Serial.printf("[Mesh] RELAY_CMD retry scheduled: cmd=#%lu seq=%lu pole=%s attempt=%u/%u\n",
+        const uint32_t backoffMs = (r.nextRetryAtMs >= now) ? (r.nextRetryAtMs - now) : 0;
+        xSemaphoreTake(cmdMutex_, portMAX_DELAY);
+        GatewayPoleCmdDiag& d = findOrAddPoleDiagLocked(r.targetPoleId);
+        std::snprintf(d.lastRetrySched, sizeof(d.lastRetrySched),
+                      "RETRY_%u_IN_%luMS",
+                      static_cast<unsigned>(r.attemptCount + 1),
+                      static_cast<unsigned long>(backoffMs));
+        xSemaphoreGive(cmdMutex_);
+        Serial.printf("[Mesh] RELAY_CMD retry_sched=SCHEDULED: cmd=#%lu seq=%lu pole=%s next_attempt=%u/%u hops=%u backoff_ms=%lu timeout_ms=%lu\n",
                       static_cast<unsigned long>(r.commandId),
                       static_cast<unsigned long>(r.seq),
                       mesh::formatNodeId(r.targetPoleId).c_str(),
                       static_cast<unsigned>(r.attemptCount + 1),
-                      static_cast<unsigned>(r.maxAttempts));
+                      static_cast<unsigned>(r.maxAttempts),
+                      static_cast<unsigned>(r.hopCount),
+                      static_cast<unsigned long>(backoffMs),
+                      static_cast<unsigned long>(r.attemptTimeoutMs));
     }
 
     for (const auto& t : timedOut) {
         ++commandTimeoutCount_;
+        xSemaphoreTake(cmdMutex_, portMAX_DELAY);
+        GatewayPoleCmdDiag& d = findOrAddPoleDiagLocked(t.targetPoleId);
+        ++d.cmdTimeoutCount;
+        std::snprintf(d.lastRetrySched, sizeof(d.lastRetrySched), "EXHAUSTED_TIMEOUT");
+        std::snprintf(d.lastFinalResult, sizeof(d.lastFinalResult), "TIMEOUT");
+        xSemaphoreGive(cmdMutex_);
+        Serial.printf("[Mesh] RELAY_CMD retry_sched=EXHAUSTED_TIMEOUT: cmd=#%lu seq=%lu pole=%s attempts=%u/%u hops=%u result=TIMEOUT\n",
+                      static_cast<unsigned long>(t.commandId),
+                      static_cast<unsigned long>(t.seq),
+                      mesh::formatNodeId(t.targetPoleId).c_str(),
+                      static_cast<unsigned>(t.attemptCount),
+                      static_cast<unsigned>(t.maxAttempts),
+                      static_cast<unsigned>(t.hopCount));
         MeshAdminNotice n;
         n.type             = MeshNoticeType::CMD_TIMEOUT_RESULT;
         n.poleId           = t.targetPoleId;

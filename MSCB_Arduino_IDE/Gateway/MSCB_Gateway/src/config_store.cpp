@@ -146,7 +146,293 @@ std::string redactSecret(const std::string& secret) {
     return "<configured>";
 }
 
+namespace {
+std::string trimAsciiWhitespace(const std::string& s) {
+    size_t start = 0;
+    while (start < s.size() &&
+           (s[start] == ' ' || s[start] == '\t' || s[start] == '\v' || s[start] == '\f' || s[start] == '\r')) {
+        ++start;
+    }
+    size_t end = s.size();
+    while (end > start &&
+           (s[end - 1] == ' ' || s[end - 1] == '\t' || s[end - 1] == '\v' || s[end - 1] == '\f' || s[end - 1] == '\r')) {
+        --end;
+    }
+    return s.substr(start, end - start);
+}
+
+bool startsWithPrefix(const std::string& s, const char* prefix) {
+    const size_t n = std::strlen(prefix);
+    return s.size() >= n && s.compare(0, n, prefix) == 0;
+}
+} // namespace
+
+#if __cplusplus < 201703L
+constexpr size_t SerialLineParser::kMaxLineBytes;
+#endif
+
+SerialParseEvent SerialLineParser::feedChar(char ch, std::string& outLine) {
+    outLine.clear();
+    if (ch == '\0') {
+        return SerialParseEvent::NONE;
+    }
+    if (ch == '\r') {
+        return SerialParseEvent::NONE;
+    }
+    if (ch == '\n') {
+        if (overflowed_) {
+            buffer_.clear();
+            overflowed_ = false;
+            return SerialParseEvent::LINE_OVERFLOW;
+        }
+        const std::string trimmed = trimAsciiWhitespace(buffer_);
+        buffer_.clear();
+        if (trimmed.empty()) {
+            return SerialParseEvent::NONE;
+        }
+        outLine = trimmed;
+        return SerialParseEvent::COMMAND_READY;
+    }
+    if (!overflowed_ && buffer_.size() < kMaxLineBytes) {
+        buffer_.push_back(ch);
+    } else {
+        overflowed_ = true;
+    }
+    return SerialParseEvent::NONE;
+}
+
+void SerialLineParser::reset() {
+    buffer_.clear();
+    overflowed_ = false;
+}
+
+std::string classifySerialCommandVerb(const std::string& trimmedLine) {
+    if (trimmedLine == "SHOW_CONFIG") return "SHOW_CONFIG";
+    if (trimmedLine == "SHOW_RELAY_DIAG") return "SHOW_RELAY_DIAG";
+    if (startsWithPrefix(trimmedLine, "SET_WIFI ") || trimmedLine == "SET_WIFI") return "SET_WIFI";
+    if (startsWithPrefix(trimmedLine, "SET_TOKEN ") || trimmedLine == "SET_TOKEN") return "SET_TOKEN";
+    if (startsWithPrefix(trimmedLine, "SET_ADMIN ") || trimmedLine == "SET_ADMIN") return "SET_ADMIN";
+    if (startsWithPrefix(trimmedLine, "SET_GWID ") || trimmedLine == "SET_GWID") return "SET_GWID";
+    if (startsWithPrefix(trimmedLine, "SET_MESH_KEY ") || trimmedLine == "SET_MESH_KEY") return "SET_MESH_KEY";
+    if (startsWithPrefix(trimmedLine, "SET_TZ ") || trimmedLine == "SET_TZ") return "SET_TZ";
+    if (startsWithPrefix(trimmedLine, "SET_GW_OTA_URL ") || trimmedLine == "SET_GW_OTA_URL") return "SET_GW_OTA_URL";
+    if (startsWithPrefix(trimmedLine, "SET_POLE_OTA_URL ") || trimmedLine == "SET_POLE_OTA_URL") return "SET_POLE_OTA_URL";
+    return "<UNRECOGNIZED>";
+}
+
+std::string formatSerialParserDiagnostic(const std::string& trimmedLine) {
+    char buf[160];
+    const std::string verb = classifySerialCommandVerb(trimmedLine);
+    std::snprintf(buf,
+                  sizeof(buf),
+                  "[SerialParser] Complete command received: cmd=%s bytes=%lu (args redacted)",
+                  verb.c_str(),
+                  static_cast<unsigned long>(trimmedLine.size()));
+    return std::string(buf);
+}
+
+std::string formatSerialOverflowDiagnostic(size_t maxLen) {
+    char buf[128];
+    std::snprintf(buf,
+                  sizeof(buf),
+                  "[SerialParser] ERROR: Serial command exceeded max buffer (%lu bytes); line discarded.",
+                  static_cast<unsigned long>(maxLen));
+    return std::string(buf);
+}
+
+std::string formatProvisionConfigLine(const GatewayConfig& cfg) {
+    const std::string fp = cfg.hasMeshKey()
+        ? security::computeKeyFingerprintFromHex(cfg.meshAesKeyHex)
+        : "NONE";
+    char buf[384];
+    std::snprintf(buf,
+                  sizeof(buf),
+                  "[Provision] gw_id=%s ssid=%s pass=%s tg_token=%s tg_admin=%s mesh_key=%s %s KEY_FINGERPRINT=%s",
+                  cfg.gatewayId.empty() ? "<unset>" : cfg.gatewayId.c_str(),
+                  cfg.wifiSsid.empty() ? "<unset>" : cfg.wifiSsid.c_str(),
+                  redactSecret(cfg.wifiPassword).c_str(),
+                  redactSecret(cfg.telegramBotToken).c_str(),
+                  cfg.telegramAdminChatId.empty() ? "<unset>" : cfg.telegramAdminChatId.c_str(),
+                  redactSecret(cfg.meshAesKeyHex).c_str(),
+                  cfg.hasMeshKey() ? "KEY_PRESENT" : "KEY_MISSING",
+                  fp.c_str());
+    return std::string(buf);
+}
+
+std::string formatGatewayConfigLine(const GatewayRuntimeDiagSnapshot& snap) {
+    char buf[640];
+    std::snprintf(buf,
+                  sizeof(buf),
+                  "[GatewayConfig] gw_id=%s fw=%s config_store=%s "
+                  "pole_registry=%s(active=%lu,pending=%lu,deleted=%lu) "
+                  "lora=%s lora_detail=\"%s\" %s KEY_FINGERPRINT=%s %s NONCE_FAILURE_REASON=%s "
+                  "ota_boot_state=%s(%s) ota_failure_reason=\"%s\" gw_health=%s",
+                  snap.gatewayId.empty() ? "<unset>" : snap.gatewayId.c_str(),
+                  snap.firmwareVersion.empty() ? "<unset>" : snap.firmwareVersion.c_str(),
+                  snap.configStoreOk ? "OK" : "FAILED",
+                  snap.poleRegistryOk ? "OK" : "FAILED",
+                  static_cast<unsigned long>(snap.registryActiveCount),
+                  static_cast<unsigned long>(snap.registryPendingCount),
+                  static_cast<unsigned long>(snap.registryDeletedCount),
+                  snap.loraState.empty() ? "INIT_FAILED" : snap.loraState.c_str(),
+                  snap.loraDetail.empty() ? "NONE" : snap.loraDetail.c_str(),
+                  snap.keyPresent ? "KEY_PRESENT" : "KEY_MISSING",
+                  snap.keyFingerprint.empty() ? "NONE" : snap.keyFingerprint.c_str(),
+                  snap.nonceManagerReady ? "NONCE_MANAGER_READY" : "NONCE_MANAGER_FAILED",
+                  snap.nonceFailureReason.empty() ? "NONE" : snap.nonceFailureReason.c_str(),
+                  snap.otaBootState.empty() ? "UNINITIALIZED" : snap.otaBootState.c_str(),
+                  snap.otaImageState.empty() ? "UNKNOWN" : snap.otaImageState.c_str(),
+                  snap.otaFailureReason.empty() ? "NONE" : snap.otaFailureReason.c_str(),
+                  snap.localHealthState.empty() ? "DEGRADED" : snap.localHealthState.c_str());
+    return std::string(buf);
+}
+
+std::string formatGatewayMeshDiagLine(const GatewayRuntimeDiagSnapshot& snap) {
+    char buf[640];
+    std::snprintf(buf,
+                  sizeof(buf),
+                  "[GatewayMeshDiag] %s KEY_FINGERPRINT=%s %s NONCE_FAILURE_REASON=%s "
+                  "sec_ready=%s lora_ready=%s lora=\"%s\" "
+                  "beacon_tx=%lu discovery_rx=%lu discovery_fail=%lu new_pending=%lu "
+                  "reg_persist_fail=%lu tg_notice_ok=%lu tg_notice_fail=%lu "
+                  "cmd_tx=%lu cmd_retry=%lu cmd_timeout=%lu ack_rx=%lu ack_auth_fail=%lu ack_unmatched=%lu",
+                  snap.keyPresent ? "KEY_PRESENT" : "KEY_MISSING",
+                  snap.keyFingerprint.empty() ? "NONE" : snap.keyFingerprint.c_str(),
+                  snap.nonceManagerReady ? "NONCE_MANAGER_READY" : "NONCE_MANAGER_FAILED",
+                  snap.nonceFailureReason.empty() ? "NONE" : snap.nonceFailureReason.c_str(),
+                  snap.secReady ? "YES" : "NO",
+                  snap.loraReady ? "YES" : "NO",
+                  snap.loraDetail.empty() ? "NONE" : snap.loraDetail.c_str(),
+                  static_cast<unsigned long>(snap.beaconTxCount),
+                  static_cast<unsigned long>(snap.discoveryRxCount),
+                  static_cast<unsigned long>(snap.discoveryFailCount),
+                  static_cast<unsigned long>(snap.newPendingCount),
+                  static_cast<unsigned long>(snap.registryPersistFailCount),
+                  static_cast<unsigned long>(snap.tgNoticeOkCount),
+                  static_cast<unsigned long>(snap.tgNoticeFailCount),
+                  static_cast<unsigned long>(snap.cmdTxCount),
+                  static_cast<unsigned long>(snap.cmdRetryCount),
+                  static_cast<unsigned long>(snap.cmdTimeoutCount),
+                  static_cast<unsigned long>(snap.ackRxCount),
+                  static_cast<unsigned long>(snap.ackAuthFailCount),
+                  static_cast<unsigned long>(snap.ackUnmatchedCount));
+    return std::string(buf);
+}
+
+std::string formatGatewayCmdLine(uint64_t targetPoleId,
+                                 uint32_t commandId,
+                                 uint32_t seq,
+                                 const std::string& statusStr,
+                                 uint8_t attemptCount,
+                                 uint8_t maxAttempts,
+                                 uint32_t poleTxCount,
+                                 uint32_t poleAckCount,
+                                 uint32_t poleTimeoutCount,
+                                 const std::string& detail) {
+    char buf[384];
+    std::snprintf(buf,
+                  sizeof(buf),
+                  "[GatewayCmd] pole=%s cmd=#%lu seq=%lu status=%s attempts=%u/%u "
+                  "pole_tx=%lu pole_ack=%lu pole_timeout=%lu detail=\"%s\"",
+                  mesh::formatNodeId(targetPoleId).c_str(),
+                  static_cast<unsigned long>(commandId),
+                  static_cast<unsigned long>(seq),
+                  statusStr.empty() ? "UNKNOWN" : statusStr.c_str(),
+                  static_cast<unsigned>(attemptCount),
+                  static_cast<unsigned>(maxAttempts),
+                  static_cast<unsigned long>(poleTxCount),
+                  static_cast<unsigned long>(poleAckCount),
+                  static_cast<unsigned long>(poleTimeoutCount),
+                  detail.empty() ? "NONE" : detail.c_str());
+    return std::string(buf);
+}
+
+void GatewaySerialConsole::emitLine(const std::string& line) const {
+    if (outCb_) {
+        outCb_(line, outCtx_);
+    }
+}
+
+bool GatewaySerialConsole::pollChar(char ch) {
+    std::string line;
+    const SerialParseEvent ev = parser_.feedChar(ch, line);
+    if (ev == SerialParseEvent::LINE_OVERFLOW) {
+        ++overflowCount_;
+        emitLine(formatSerialOverflowDiagnostic(SerialLineParser::kMaxLineBytes));
+        return false;
+    }
+    if (ev == SerialParseEvent::COMMAND_READY) {
+        dispatchLine(line);
+        return true;
+    }
+    return false;
+}
+
+size_t GatewaySerialConsole::pollBytes(const char* data, size_t len) {
+    if (!data || len == 0) {
+        return 0;
+    }
+    size_t executed = 0;
+    for (size_t i = 0; i < len; ++i) {
+        if (pollChar(data[i])) {
+            ++executed;
+        }
+    }
+    return executed;
+}
+
+void GatewaySerialConsole::dispatchLine(const std::string& trimmedLine) {
+    const std::string trimmed = trimAsciiWhitespace(trimmedLine);
+    if (trimmed.empty()) {
+        return;
+    }
+    ++commandsProcessed_;
+    emitLine(formatSerialParserDiagnostic(trimmed));
+
+    if (trimmed == "SHOW_CONFIG") {
+        ++showConfigCount_;
+        const GatewayConfig emptyCfg{};
+        emitLine(formatProvisionConfigLine(config_ ? *config_ : emptyCfg));
+        if (showConfigDiagCb_) {
+            showConfigDiagCb_(showConfigDiagCtx_);
+        }
+        return;
+    }
+
+    if (trimmed == "SHOW_RELAY_DIAG") {
+        if (showRelayDiagCb_) {
+            showRelayDiagCb_(showRelayDiagCtx_);
+        } else {
+            emitLine("[GatewayRelayDiag] Diagnostic callback unavailable.");
+        }
+        return;
+    }
+
+    if (extraHandler_ && extraHandler_(trimmed, extraHandlerCtx_)) {
+        return;
+    }
+
+    emitLine("[Provision] Commands: SET_WIFI <ssid>|<pass>, SET_TOKEN <token>, SET_ADMIN <chat_id>, SET_MESH_KEY <32hex>, SET_GWID <id>, SHOW_CONFIG, SHOW_RELAY_DIAG");
+}
+
 #if !defined(MSCB_NATIVE_TEST)
+
+ConfigStore::ConfigStore() {
+    serialConsole_.setConfig(&config_);
+    serialConsole_.setOutputCallback(&ConfigStore::serialPrintSink, this);
+    serialConsole_.setExtraCommandHandler(&ConfigStore::handleSerialMutationThunk, this);
+}
+
+void ConfigStore::serialPrintSink(const std::string& line, void*) {
+    Serial.println(line.c_str());
+}
+
+bool ConfigStore::handleSerialMutationThunk(const std::string& line, void* ctx) {
+    if (!ctx) {
+        return false;
+    }
+    return static_cast<ConfigStore*>(ctx)->handleSerialMutation(line);
+}
 
 namespace {
 constexpr char kKeyGatewayId[]   = "gw_id";
@@ -187,6 +473,13 @@ bool ConfigStore::begin() {
     uint32_t epoch = prefs.getUInt(kKeyBootEpoch, 0) + 1;
     prefs.putUInt(kKeyBootEpoch, epoch);
 
+    bool corruptMeshKeyInNvs = false;
+    if (!meshK.isEmpty() && !validateMeshKeyHex(meshK.c_str()).ok) {
+        corruptMeshKeyInNvs = true;
+        meshK = "";
+        Serial.println("[Config] ERROR: Stored mesh_key in NVS is malformed/corrupt; ignoring.");
+    }
+
     // Optional build-time bootstrap (only when NVS has no stored entry yet)
     if (gwId.isEmpty()) {
         gwId = strlen(MSCB_GATEWAY_ID) > 0 ? String(MSCB_GATEWAY_ID) : String(deriveDefaultGatewayId().c_str());
@@ -206,27 +499,45 @@ bool ConfigStore::begin() {
         admin = MSCB_TELEGRAM_ADMIN_CHAT_ID;
         prefs.putString(kKeyTgAdmin, admin);
     }
-    if (meshK.isEmpty() && strlen(MSCB_MESH_AES_KEY_HEX) == 32) {
+    if (!corruptMeshKeyInNvs && meshK.isEmpty() && strlen(MSCB_MESH_AES_KEY_HEX) > 0) {
         uint8_t bootKey[security::kAes128KeyBytes]{};
-        bool provisioned = security::parseHexKey128(MSCB_MESH_AES_KEY_HEX, bootKey);
+        bool provisioned = validateMeshKeyHex(MSCB_MESH_AES_KEY_HEX).ok &&
+                           security::parseHexKey128(MSCB_MESH_AES_KEY_HEX, bootKey);
         if (provisioned) {
             if (!nonceStore_) {
                 provisioned = false;
+                lastMeshKeyNonceStatus_ = security::NonceManagerStatus::NVS_UNAVAILABLE;
+                lastMeshKeyError_ = "NVS_UNAVAILABLE";
                 Serial.println("[Config] ERROR: Nonce store unavailable; initial mesh key bootstrap blocked.");
             } else {
                 security::NonceManager nm;
                 nm.setStore(nonceStore_);
                 provisioned = nm.provisionNewKey(mesh::kGatewayNodeId, bootKey, nullptr);
+                lastMeshKeyNonceStatus_ = nm.status();
+                lastMeshKeyError_ = security::NonceManager::statusToString(nm.status());
                 if (!provisioned) {
                     Serial.printf("[Config] ERROR: Initial mesh nonce setup failed (%s); key not saved.\n",
-                                  security::NonceManager::statusToString(nm.status()));
+                                  lastMeshKeyError_);
                 }
             }
         }
         std::memset(bootKey, 0, sizeof(bootKey));
         if (provisioned) {
-            meshK = MSCB_MESH_AES_KEY_HEX;
-            prefs.putString(kKeyMeshKey, meshK);
+            const size_t kw = prefs.putString(kKeyMeshKey, MSCB_MESH_AES_KEY_HEX);
+            const String rb = prefs.getString(kKeyMeshKey, "");
+            if (kw > 0 && rb == MSCB_MESH_AES_KEY_HEX) {
+                meshK = rb;
+                lastMeshKeyNonceStatus_ = security::NonceManagerStatus::READY;
+                lastMeshKeyError_ = "NONE";
+            } else {
+                meshK = "";
+                lastMeshKeyNonceStatus_ = (kw == 0)
+                    ? security::NonceManagerStatus::WRITE_FAILED
+                    : security::NonceManagerStatus::READBACK_MISMATCH;
+                lastMeshKeyError_ = (kw == 0) ? "NVS_WRITE_FAILED" : "NVS_READBACK_MISMATCH";
+                Serial.printf("[Config] ERROR: Failed to persist/verify bootstrapped mesh key in NVS (%s).\n",
+                              lastMeshKeyError_);
+            }
         }
     }
 
@@ -245,6 +556,7 @@ bool ConfigStore::begin() {
     config_.telegramBotToken    = token.c_str();
     config_.telegramAdminChatId = admin.c_str();
     config_.meshAesKeyHex       = meshK.c_str();
+    config_.hasCorruptMeshKey   = corruptMeshKeyInNvs;
     config_.meshBootEpoch       = epoch;
     config_.tzOffsetSec         = tzOffsetSec;
     config_.gwOtaUrl            = gwOtaUrl.c_str();
@@ -344,15 +656,31 @@ bool ConfigStore::saveGatewayId(const std::string& gatewayId) {
 }
 
 bool ConfigStore::saveMeshKeyHex(const std::string& hexKey) {
+    lastMeshKeyNonceStatus_ = security::NonceManagerStatus::UNINITIALIZED;
+    lastMeshKeyError_ = "INVALID_KEY_FORMAT";
+
     uint8_t newKey[security::kAes128KeyBytes]{};
     if (!security::parseHexKey128(hexKey, newKey)) {
         return false;
     }
     if (!nonceStore_) {
         std::memset(newKey, 0, sizeof(newKey));
+        lastMeshKeyNonceStatus_ = security::NonceManagerStatus::NVS_UNAVAILABLE;
+        lastMeshKeyError_ = "NVS_UNAVAILABLE";
         Serial.println("[Config] ERROR: Nonce store unavailable; refusing mesh key update.");
         return false;
     }
+
+    Preferences prefs;
+    if (!prefs.begin(config::kNvsNamespace, false)) {
+        std::memset(newKey, 0, sizeof(newKey));
+        lastMeshKeyNonceStatus_ = security::NonceManagerStatus::NVS_UNAVAILABLE;
+        lastMeshKeyError_ = "NVS_UNAVAILABLE";
+        Serial.println("[Config] ERROR: Gateway NVS config namespace unavailable; refusing mesh key update.");
+        return false;
+    }
+    prefs.end();
+
     uint8_t prevKey[security::kAes128KeyBytes]{};
     const bool hasPrev = !config_.meshAesKeyHex.empty() &&
                          security::parseHexKey128(config_.meshAesKeyHex, prevKey);
@@ -361,26 +689,40 @@ bool ConfigStore::saveMeshKeyHex(const std::string& hexKey) {
     const bool nonceOk = nm.provisionNewKey(mesh::kGatewayNodeId,
                                             newKey,
                                             hasPrev ? prevKey : nullptr);
+    lastMeshKeyNonceStatus_ = nm.status();
+    lastMeshKeyError_ = security::NonceManager::statusToString(nm.status());
     std::memset(newKey, 0, sizeof(newKey));
     std::memset(prevKey, 0, sizeof(prevKey));
     if (!nonceOk) {
         Serial.printf("[Config] ERROR: Mesh key nonce provisioning failed (%s).\n",
-                      security::NonceManager::statusToString(nm.status()));
+                      lastMeshKeyError_);
         return false;
     }
 
-    Preferences prefs;
     if (!prefs.begin(config::kNvsNamespace, false)) {
+        lastMeshKeyNonceStatus_ = security::NonceManagerStatus::NVS_UNAVAILABLE;
+        lastMeshKeyError_ = "NVS_UNAVAILABLE";
         return false;
     }
     const size_t written = prefs.putString(kKeyMeshKey, hexKey.c_str());
     const String readback = prefs.getString(kKeyMeshKey, "");
     prefs.end();
-    if ((written == 0 && !hexKey.empty()) || std::string(readback.c_str()) != hexKey) {
+    if (written == 0) {
+        lastMeshKeyNonceStatus_ = security::NonceManagerStatus::WRITE_FAILED;
+        lastMeshKeyError_ = "NVS_WRITE_FAILED";
         return false;
     }
+    if (std::string(readback.c_str()) != hexKey) {
+        lastMeshKeyNonceStatus_ = security::NonceManagerStatus::READBACK_MISMATCH;
+        lastMeshKeyError_ = "NVS_READBACK_MISMATCH";
+        return false;
+    }
+
     config_.meshAesKeyHex = hexKey;
+    config_.hasCorruptMeshKey = false;
     ++config_.meshKeyRevision;
+    lastMeshKeyNonceStatus_ = security::NonceManagerStatus::READY;
+    lastMeshKeyError_ = "NONE";
     return true;
 }
 
@@ -457,25 +799,15 @@ bool ConfigStore::saveGwOtaRolledBack(bool rolledBack) {
 void ConfigStore::pollSerialProvisioning() {
     while (Serial.available() > 0) {
         const char ch = static_cast<char>(Serial.read());
-        if (ch == '\r') {
-            continue;
-        }
-        if (ch == '\n') {
-            if (!serialBuf_.isEmpty()) {
-                handleSerialLine(serialBuf_);
-                serialBuf_.clear();
-            }
-        } else if (serialBuf_.length() < 200) {
-            serialBuf_ += ch;
-        }
+        serialConsole_.pollChar(ch);
     }
 }
 
-void ConfigStore::handleSerialLine(const String& line) {
-    String trimmed = line;
+bool ConfigStore::handleSerialMutation(const std::string& trimmedLine) {
+    String trimmed(trimmedLine.c_str());
     trimmed.trim();
     if (trimmed.isEmpty()) {
-        return;
+        return true;
     }
 
     if (trimmed.startsWith("SET_WIFI ")) {
@@ -483,7 +815,7 @@ void ConfigStore::handleSerialLine(const String& line) {
         int sep = payload.indexOf('|');
         if (sep < 0) {
             Serial.println("[Provision] Usage: SET_WIFI <ssid>|<password>");
-            return;
+            return true;
         }
         std::string ssid = payload.substring(0, sep).c_str();
         std::string pass = payload.substring(sep + 1).c_str();
@@ -491,11 +823,11 @@ void ConfigStore::handleSerialLine(const String& line) {
         auto vPass = validateWifiPassword(pass);
         if (!vSsid.ok) {
             Serial.printf("[Provision] Invalid SSID: %s\n", vSsid.error);
-            return;
+            return true;
         }
         if (!vPass.ok) {
             Serial.printf("[Provision] Invalid Password: %s\n", vPass.error);
-            return;
+            return true;
         }
         if (saveWifiCredentials(ssid, pass)) {
             Serial.printf("[Provision] Wi-Fi saved for SSID '%s'. Reboot or reconnect to apply.\n",
@@ -503,7 +835,7 @@ void ConfigStore::handleSerialLine(const String& line) {
         } else {
             Serial.println("[Provision] ERROR: Failed to write Wi-Fi NVS.");
         }
-        return;
+        return true;
     }
 
     if (trimmed.startsWith("SET_TOKEN ")) {
@@ -511,14 +843,14 @@ void ConfigStore::handleSerialLine(const String& line) {
         auto v = validateBotToken(token);
         if (!v.ok) {
             Serial.printf("[Provision] Invalid Bot Token: %s\n", v.error);
-            return;
+            return true;
         }
         if (saveTelegramBotToken(token)) {
             Serial.println("[Provision] Telegram Bot Token saved to NVS (redacted). Reboot to apply.");
         } else {
             Serial.println("[Provision] ERROR: Failed to save Bot Token.");
         }
-        return;
+        return true;
     }
 
     if (trimmed.startsWith("SET_ADMIN ")) {
@@ -526,55 +858,79 @@ void ConfigStore::handleSerialLine(const String& line) {
         auto v = validateAdminChatId(admin);
         if (!v.ok) {
             Serial.printf("[Provision] Invalid Admin Chat ID: %s\n", v.error);
-            return;
+            return true;
         }
         if (saveTelegramAdminChatId(admin)) {
             Serial.printf("[Provision] Authorized Admin Chat ID '%s' saved to NVS.\n", admin.c_str());
         } else {
             Serial.println("[Provision] ERROR: Failed to save Admin Chat ID.");
         }
-        return;
+        return true;
     }
 
     if (trimmed.startsWith("SET_GWID ")) {
         std::string gwId = trimmed.substring(9).c_str();
         if (gwId.empty() || gwId.size() > config::kMaxGatewayIdLen) {
             Serial.println("[Provision] Invalid Gateway ID length.");
-            return;
+            return true;
         }
         if (saveGatewayId(gwId)) {
             Serial.printf("[Provision] Gateway ID saved: %s\n", gwId.c_str());
         }
-        return;
+        return true;
     }
 
     if (trimmed.startsWith("SET_MESH_KEY ")) {
-        std::string hexKey = trimmed.substring(13).c_str();
+        String arg = trimmed.substring(13);
+        arg.trim();
+        std::string hexKey = arg.c_str();
         auto v = validateMeshKeyHex(hexKey);
         if (!v.ok) {
             Serial.printf("[Provision] Invalid Mesh Key: %s\n", v.error);
-            return;
+            return true;
         }
         if (saveMeshKeyHex(hexKey)) {
             const std::string fp = security::computeKeyFingerprintFromHex(hexKey);
-            Serial.printf("[Provision] AES-128 Mesh Key saved to NVS (redacted): KEY_PRESENT KEY_FINGERPRINT=%s NONCE_MANAGER_READY NONCE_FAILURE_REASON=NONE\n",
-                          fp.c_str());
+            bool liveReady = false;
+            security::NonceManagerStatus liveStatus = lastMeshKeyNonceStatus_;
+            std::string liveFp = fp;
+            if (meshKeySyncCb_) {
+                meshKeySyncCb_(meshKeySyncCtx_, liveReady, liveStatus, liveFp);
+            } else {
+                liveReady = true;
+                liveStatus = security::NonceManagerStatus::READY;
+            }
+            if (liveReady && liveStatus == security::NonceManagerStatus::READY) {
+                Serial.printf("[Provision] AES-128 Mesh Key saved to NVS (redacted): KEY_PRESENT KEY_FINGERPRINT=%s NONCE_MANAGER_READY NONCE_FAILURE_REASON=NONE\n",
+                              liveFp.c_str());
+            } else {
+                Serial.printf("[Provision] ERROR: Mesh Key saved to NVS, but NonceManager activation failed: %s KEY_FINGERPRINT=%s NONCE_MANAGER_FAILED NONCE_FAILURE_REASON=%s\n",
+                              config_.hasMeshKey() ? "KEY_PRESENT" : "KEY_MISSING",
+                              liveFp.c_str(),
+                              security::NonceManager::statusToString(liveStatus));
+            }
         } else {
-            Serial.println("[Provision] ERROR: Failed to save Mesh Key.");
+            const std::string existingFp = config_.hasMeshKey()
+                ? security::computeKeyFingerprintFromHex(config_.meshAesKeyHex)
+                : "NONE";
+            Serial.printf("[Provision] ERROR: Mesh Key rejected/not saved: %s KEY_FINGERPRINT=%s NONCE_MANAGER_FAILED NONCE_FAILURE_REASON=%s\n",
+                          config_.hasMeshKey() ? "KEY_PRESENT" : "KEY_MISSING",
+                          existingFp.c_str(),
+                          lastMeshKeyError_);
         }
-        return;
+        return true;
     }
 
     if (trimmed.startsWith("SET_TZ ")) {
         const long off = strtol(trimmed.substring(7).c_str(), nullptr, 10);
         if (off < -43200 || off > 50400) {
             Serial.println("[Provision] TZ offset must be between -43200 and +50400 seconds.");
-            return;
+            return true;
         }
         if (saveTzOffsetSec(static_cast<int32_t>(off))) {
             Serial.printf("[Provision] Timezone offset saved: %ld s\n", off);
         }
-        return;
+        return true;
     }
 
     if (trimmed.startsWith("SET_GW_OTA_URL ")) {
@@ -582,7 +938,7 @@ void ConfigStore::handleSerialLine(const String& line) {
         if (saveGwOtaUrl(url)) {
             Serial.println("[Provision] Gateway OTA URL saved.");
         }
-        return;
+        return true;
     }
 
     if (trimmed.startsWith("SET_POLE_OTA_URL ")) {
@@ -590,29 +946,10 @@ void ConfigStore::handleSerialLine(const String& line) {
         if (savePoleOtaUrl(url)) {
             Serial.println("[Provision] Pole OTA URL saved.");
         }
-        return;
+        return true;
     }
 
-    if (trimmed == "SHOW_CONFIG") {
-        const std::string fp = config_.hasMeshKey()
-            ? security::computeKeyFingerprintFromHex(config_.meshAesKeyHex)
-            : "NONE";
-        Serial.printf("[Provision] gw_id=%s ssid=%s pass=%s tg_token=%s tg_admin=%s mesh_key=%s %s KEY_FINGERPRINT=%s\n",
-                      config_.gatewayId.c_str(),
-                      config_.wifiSsid.empty() ? "<unset>" : config_.wifiSsid.c_str(),
-                      redactSecret(config_.wifiPassword).c_str(),
-                      redactSecret(config_.telegramBotToken).c_str(),
-                      config_.telegramAdminChatId.empty() ? "<unset>" : config_.telegramAdminChatId.c_str(),
-                      redactSecret(config_.meshAesKeyHex).c_str(),
-                      config_.hasMeshKey() ? "KEY_PRESENT" : "KEY_MISSING",
-                      fp.c_str());
-        if (showConfigDiagCb_) {
-            showConfigDiagCb_(showConfigDiagCtx_);
-        }
-        return;
-    }
-
-    Serial.println("[Provision] Commands: SET_WIFI <ssid>|<pass>, SET_TOKEN <token>, SET_ADMIN <chat_id>, SET_MESH_KEY <32hex>, SET_GWID <id>, SHOW_CONFIG");
+    return false;
 }
 
 #endif // !MSCB_NATIVE_TEST

@@ -9,33 +9,35 @@
 #include <stdint.h>
 
 #if defined(__has_include)
-#if __has_include("secrets.h")
+#if __has_include("../secrets.h")
+#include "../secrets.h"
+#elif __has_include("secrets.h")
 #include "secrets.h"
 #endif
 #endif
 
 #ifndef MSCB_DEFAULT_WIFI_SSID
-#define MSCB_DEFAULT_WIFI_SSID "Saaj"
+#define MSCB_DEFAULT_WIFI_SSID ""
 #endif
 
 #ifndef MSCB_DEFAULT_WIFI_PASSWORD
-#define MSCB_DEFAULT_WIFI_PASSWORD "Saaj_7550"
+#define MSCB_DEFAULT_WIFI_PASSWORD ""
 #endif
 
 #ifndef MSCB_TELEGRAM_BOT_TOKEN
-#define MSCB_TELEGRAM_BOT_TOKEN "9230778570:AAELjiwHtanAUJDM09dIiNnlPPF-7BluZxA"
+#define MSCB_TELEGRAM_BOT_TOKEN ""
 #endif
 
 #ifndef MSCB_TELEGRAM_ADMIN_CHAT_ID
-#define MSCB_TELEGRAM_ADMIN_CHAT_ID "6199506285"
+#define MSCB_TELEGRAM_ADMIN_CHAT_ID ""
 #endif
 
 #ifndef MSCB_GATEWAY_ID
-#define MSCB_GATEWAY_ID "GW_001"
+#define MSCB_GATEWAY_ID ""
 #endif
 
 #ifndef MSCB_MESH_AES_KEY_HEX
-#define MSCB_MESH_AES_KEY_HEX "b839900f8387a34966ed18d605f15915"
+#define MSCB_MESH_AES_KEY_HEX ""
 #endif
 
 #ifndef MSCB_FW_VERSION

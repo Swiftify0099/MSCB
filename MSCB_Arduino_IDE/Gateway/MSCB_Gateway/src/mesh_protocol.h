@@ -187,6 +187,12 @@ uint64_t normalizePoleIdFromMac(uint64_t efuseMac);
 std::string formatNodeId(uint64_t nodeId);
 bool parseNodeId(const std::string& hexStr, uint64_t& outId);
 
+inline uint32_t seedPacketIdForBootEpoch(uint32_t bootEpoch) {
+    // Partition outer LoRa packet IDs per boot epoch so live PacketDeduplicator
+    // caches (48 entries) do not drop post-reboot packets as duplicates.
+    return ((bootEpoch & 0xFFFFUL) << 16) + 1UL;
+}
+
 // Packet encode/decode (little-endian, bounds & CRC16 checked)
 bool encodePacket(const MeshPacket& pkt, uint8_t* outBuf, size_t maxOutLen, size_t& outLen);
 bool decodePacket(const uint8_t* buf, size_t len, MeshPacket& outPkt);

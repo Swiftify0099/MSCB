@@ -3,7 +3,50 @@
 #include <algorithm>
 #include <cstdio>
 
+#if !defined(MSCB_NATIVE_TEST)
+#include <Preferences.h>
+#endif
+
 namespace mscb {
+
+#if __cplusplus < 201703L
+constexpr size_t   CommandManager::kMaxHistoryEntries;
+constexpr uint32_t CommandManager::kDefaultAckTimeoutMs;
+constexpr uint8_t  CommandManager::kDefaultMaxAttempts;
+constexpr uint32_t CommandManager::kCommandIdBlockSize;
+#endif
+
+#if !defined(MSCB_NATIVE_TEST)
+Esp32CommandIdStore::Esp32CommandIdStore(const char* nvsNamespace, const char* key)
+    : nvsNamespace_(nvsNamespace), key_(key) {}
+
+uint32_t Esp32CommandIdStore::loadCommandIdWatermark() {
+    if (!nvsNamespace_ || !key_) {
+        return 0;
+    }
+    Preferences prefs;
+    if (!prefs.begin(nvsNamespace_, true)) {
+        return 0;
+    }
+    const uint32_t wm = prefs.getUInt(key_, 0);
+    prefs.end();
+    return wm;
+}
+
+bool Esp32CommandIdStore::saveCommandIdWatermark(uint32_t watermark) {
+    if (!nvsNamespace_ || !key_) {
+        return false;
+    }
+    Preferences prefs;
+    if (!prefs.begin(nvsNamespace_, false)) {
+        return false;
+    }
+    const size_t written = prefs.putUInt(key_, watermark);
+    const uint32_t readback = prefs.getUInt(key_, 0);
+    prefs.end();
+    return (written == sizeof(uint32_t)) && (readback == watermark);
+}
+#endif
 
 uint32_t CommandManager::calculateAttemptTimeoutMs(uint8_t hopCount,
                                                    const lora::LoRaRadioConfig& cfg) {
@@ -11,7 +54,7 @@ uint32_t CommandManager::calculateAttemptTimeoutMs(uint8_t hopCount,
         ? 1
         : (hopCount > mesh::kMaxMeshHops ? mesh::kMaxMeshHops : hopCount);
     const size_t cmdWireBytes = mesh::kPacketHeaderBytes + 3 + static_cast<size_t>(hops) * 8 + 46 + mesh::kPacketCrcBytes;
-    const size_t ackWireBytes = mesh::kPacketHeaderBytes + 48 + mesh::kPacketCrcBytes;
+    const size_t ackWireBytes = mesh::kPacketHeaderBytes + 52 + mesh::kPacketCrcBytes;
     const uint32_t cmdAirMs = ota::calculateLoRaAirtimeMs(cmdWireBytes, cfg);
     const uint32_t ackAirMs = ota::calculateLoRaAirtimeMs(ackWireBytes, cfg);
     uint32_t timeoutMs = static_cast<uint32_t>(hops) * (cmdAirMs + ackAirMs + 150UL) + 1200UL;
@@ -27,12 +70,47 @@ uint32_t CommandManager::calculateRetryBackoffMs(uint8_t completedAttempts,
         ? 1
         : (hopCount > mesh::kMaxMeshHops ? mesh::kMaxMeshHops : hopCount);
     const uint8_t idx = (completedAttempts == 0) ? 1 : completedAttempts;
-    const size_t ackWireBytes = mesh::kPacketHeaderBytes + 48 + mesh::kPacketCrcBytes;
+    const size_t ackWireBytes = mesh::kPacketHeaderBytes + 52 + mesh::kPacketCrcBytes;
     const uint32_t ackAirMs = ota::calculateLoRaAirtimeMs(ackWireBytes, cfg);
     uint32_t backoffMs = static_cast<uint32_t>(idx) * (ackAirMs + 150UL) + static_cast<uint32_t>(hops) * 100UL;
     if (backoffMs < 350UL) backoffMs = 350UL;
     if (backoffMs > 2000UL) backoffMs = 2000UL;
     return backoffMs;
+}
+
+void CommandManager::setCommandIdStore(ICommandIdStore* store) {
+    cmdIdStore_ = store;
+    if (!cmdIdStore_) {
+        reservedCommandIdWatermark_ = 0;
+        return;
+    }
+    const uint32_t stored = cmdIdStore_->loadCommandIdWatermark();
+    if (stored > nextCommandId_) {
+        nextCommandId_ = stored;
+    }
+    if (stored > nextBatchId_) {
+        nextBatchId_ = stored;
+    }
+    reservedCommandIdWatermark_ = stored;
+}
+
+void CommandManager::ensureCommandIdBlockReserved() {
+    if (!cmdIdStore_) {
+        return;
+    }
+    if (nextCommandId_ == 0) {
+        nextCommandId_ = 1;
+    }
+    if (nextCommandId_ >= reservedCommandIdWatermark_) {
+        // Reserve a block of kCommandIdBlockSize IDs (next + 64) to prevent NVS wear
+        // on every command while guaranteeing no commandId reuse across reboots.
+        const uint32_t nextWatermark = nextCommandId_ + kCommandIdBlockSize;
+        if (cmdIdStore_->saveCommandIdWatermark(nextWatermark)) {
+            reservedCommandIdWatermark_ = nextWatermark;
+        } else {
+            ++commandIdSaveFailCount_;
+        }
+    }
 }
 
 void CommandManager::seedMinSeqForPole(uint64_t poleId, uint32_t minSeq) {
@@ -115,6 +193,7 @@ EnqueueBatchResult CommandManager::enqueueTargets(const std::vector<CommandTarge
         res.supersededCount += supersedePendingForTarget(t.poleId, nowMs);
 
         // 3 & 4. Assign new strictly increasing SEQ ONLY to the latest command
+        ensureCommandIdBlockReserved();
         const uint32_t cmdId = nextCommandId_++;
         const uint32_t seq   = allocateNextSeq(t.poleId);
 
@@ -257,7 +336,17 @@ bool CommandManager::onAckReceived(const security::RelayAckPlain& ack,
             return false;
         }
         // Reject stale/outdated ACKs if this command was already superseded
+        const auto rawExecSt = static_cast<security::AckExecStatus>(ack.execStatus);
+        if (rawExecSt == security::AckExecStatus::REJECTED_STALE_SEQ && ack.lastExecSeq > 0) {
+            seedMinSeqForPole(ack.poleId, ack.lastExecSeq);
+        }
         if (r.status == CommandStatus::SUPERSEDED) {
+            outOutcome = AckMatchOutcome::REJECTED_SUPERSEDED;
+            return false;
+        }
+        if (r.status == CommandStatus::TIMEOUT && r.seq < currentSeqForPole(r.targetPoleId)) {
+            r.status = CommandStatus::SUPERSEDED;
+            r.detail = "Timed-out command superseded by newer command before late ACK";
             outOutcome = AckMatchOutcome::REJECTED_SUPERSEDED;
             return false;
         }
@@ -288,7 +377,17 @@ bool CommandManager::onAckReceived(const security::RelayAckPlain& ack,
         } else if (execSt == security::AckExecStatus::REJECTED_STALE_SEQ) {
             r.status = CommandStatus::FAILED;
             r.confirmedRelay = static_cast<security::RelayOutputState>(ack.actualRelayState);
-            r.detail = "Rejected by Pole (stale/superseded SEQ)";
+            if (ack.lastExecSeq > 0) {
+                seedMinSeqForPole(ack.poleId, ack.lastExecSeq);
+                char buf[96];
+                std::snprintf(buf,
+                              sizeof(buf),
+                              "Rejected by Pole (stale/superseded SEQ; poleLastSeq=%lu)",
+                              static_cast<unsigned long>(ack.lastExecSeq));
+                r.detail = buf;
+            } else {
+                r.detail = "Rejected by Pole (stale/superseded SEQ)";
+            }
         } else if (execSt == security::AckExecStatus::RELAY_UNCONFIGURED) {
             r.status = CommandStatus::FAILED;
             r.confirmedRelay = security::RelayOutputState::UNKNOWN;

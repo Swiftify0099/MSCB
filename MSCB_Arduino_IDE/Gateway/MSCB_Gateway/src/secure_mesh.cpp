@@ -668,8 +668,8 @@ bool SecureMeshCodec::sealRelayAck(const RelayAckPlain& ack,
                                    uint8_t* outBuf,
                                    size_t maxOut,
                                    uint8_t& outLen) {
-    constexpr size_t kPlainLen = 20;
-    constexpr size_t kTotalLen = kGcmIvBytes + kPlainLen + kGcmTagBytes; // 48 bytes
+    constexpr size_t kPlainLen = 24;
+    constexpr size_t kTotalLen = kGcmIvBytes + kPlainLen + kGcmTagBytes; // 52 bytes
     if (!outBuf || maxOut < kTotalLen || !keyConfigured_) {
         return false;
     }
@@ -682,6 +682,7 @@ bool SecureMeshCodec::sealRelayAck(const RelayAckPlain& ack,
     plain[17] = ack.actualRelayState;
     plain[18] = ack.gpioReadback;
     plain[19] = ack.hopCount;
+    writeU32Le(plain + 20, ack.lastExecSeq);
 
     uint8_t iv[kGcmIvBytes];
     if (!allocateNonce(originId, iv)) {
@@ -706,7 +707,7 @@ bool SecureMeshCodec::openRelayAck(const uint8_t* inBuf,
                                    uint64_t originId,
                                    uint64_t finalDestId,
                                    RelayAckPlain& outAck) const {
-    constexpr size_t kPlainLen = 20;
+    constexpr size_t kPlainLen = 24;
     constexpr size_t kTotalLen = kGcmIvBytes + kPlainLen + kGcmTagBytes;
     if (!inBuf || inLen != kTotalLen || !keyConfigured_) {
         return false;
@@ -733,6 +734,7 @@ bool SecureMeshCodec::openRelayAck(const uint8_t* inBuf,
     outAck.actualRelayState = plain[17];
     outAck.gpioReadback     = plain[18];
     outAck.hopCount         = plain[19];
+    outAck.lastExecSeq      = readU32Le(plain + 20);
     return true;
 }
 

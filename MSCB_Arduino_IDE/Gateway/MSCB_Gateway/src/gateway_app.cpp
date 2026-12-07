@@ -13,53 +13,197 @@ GatewayApp::GatewayApp()
 
 void GatewayApp::begin() {
     Serial.begin(115200);
+    const uint32_t serialWaitStartMs = millis();
+    while (!Serial && (millis() - serialWaitStartMs < 1500UL)) {
+        delay(10);
+    }
     delay(200);
+
+#if defined(ARDUINO_USB_MODE)
+    const int usbModeVal = ARDUINO_USB_MODE;
+#else
+    const int usbModeVal = -1;
+#endif
+#if defined(ARDUINO_USB_CDC_ON_BOOT)
+    const int cdcOnBootVal = ARDUINO_USB_CDC_ON_BOOT;
+#else
+    const int cdcOnBootVal = 0;
+#endif
 
     Serial.println("====================================================");
     Serial.printf("MSCB Smart Street Light Gateway (%s)\n", MSCB_FW_VERSION);
-    Serial.println("Target: ESP32-S3-WROOM + LoRa RA-02 433 MHz");
+    Serial.printf("Board: %s | Chip: %s | Target: ESP32-S3-WROOM + LoRa RA-02 433 MHz\n",
+#if defined(ARDUINO_BOARD)
+                  ARDUINO_BOARD,
+#else
+                  "ESP32-S3",
+#endif
+                  ESP.getChipModel());
+    Serial.printf("[GatewayId] chip_mac=%012llX usb_mode=%d usb_cdc_on_boot=%d baud=115200\n",
+                  static_cast<unsigned long long>(ESP.getEfuseMac() & 0xFFFFFFFFFFFFULL),
+                  usbModeVal,
+                  cdcOnBootVal);
     Serial.println("====================================================");
 
     configStore_.setNonceStore(&gwNonceStore_);
     gatewayMesh_.setNonceStore(&gwNonceStore_);
 
     configStoreOk_ = configStore_.begin();
+    gatewayMesh_.setCommandIdStore(&gwCmdIdStore_);
     poleRegistryOk_ = poleRegistry_.begin();
     otaManager_.begin();
     loraRadio_.begin();
     gatewayMesh_.begin();
+    configStore_.setMeshKeySyncCallback(
+        [](void* ctx,
+           bool& outReady,
+           security::NonceManagerStatus& outStatus,
+           std::string& outFingerprint) {
+            auto* self = static_cast<GatewayApp*>(ctx);
+            self->gatewayMesh_.syncSecurityKeyNow();
+            outReady       = self->gatewayMesh_.isSecurityReady();
+            outStatus      = self->gatewayMesh_.securityNonceStatus();
+            outFingerprint = self->gatewayMesh_.keyFingerprint();
+        },
+        this);
     configStore_.setShowConfigDiagCallback(
+        [](void* ctx) {
+            auto* self = static_cast<GatewayApp*>(ctx);
+            self->gatewayMesh_.syncSecurityKeyNow();
+            const GatewayRuntimeDiagSnapshot snap = self->buildDiagSnapshot();
+            Serial.println(formatGatewayConfigLine(snap).c_str());
+            Serial.println(formatGatewayMeshDiagLine(snap).c_str());
+            const auto perPoleDiags = self->gatewayMesh_.snapshotPoleCmdDiags();
+            const auto latestPerPole = self->gatewayMesh_.snapshotLatestCommandsPerPole();
+            if (latestPerPole.empty()) {
+                Serial.println("[GatewayCmd] none (no commands dispatched yet)");
+                return;
+            }
+            for (const auto& cmd : latestPerPole) {
+                uint32_t poleTx = 0;
+                uint32_t poleAck = 0;
+                uint32_t poleTo = 0;
+                std::string detail = cmd.detail;
+                for (const auto& pd : perPoleDiags) {
+                    if (pd.poleId == cmd.targetPoleId) {
+                        poleTx  = pd.cmdTxCount;
+                        poleAck = pd.ackRxCount;
+                        poleTo  = pd.cmdTimeoutCount;
+                        if (detail.empty() && pd.lastFinalResult[0] != '\0') {
+                            detail = pd.lastFinalResult;
+                        }
+                        break;
+                    }
+                }
+                Serial.println(formatGatewayCmdLine(cmd.targetPoleId,
+                                                    cmd.commandId,
+                                                    cmd.seq,
+                                                    CommandManager::statusToString(cmd.status),
+                                                    cmd.attemptCount,
+                                                    cmd.maxAttempts,
+                                                    poleTx,
+                                                    poleAck,
+                                                    poleTo,
+                                                    detail).c_str());
+            }
+        },
+        this);
+    configStore_.setShowRelayDiagCallback(
         [](void* ctx) {
             auto* self = static_cast<GatewayApp*>(ctx);
             const auto& cfg = self->configStore_.get();
             const auto nonceSt = self->gatewayMesh_.securityNonceStatus();
-            const bool nonceReady = (nonceSt == security::NonceManagerStatus::READY);
+            const bool nonceReady = self->gatewayMesh_.isSecurityReady() &&
+                                    (nonceSt == security::NonceManagerStatus::READY);
+            const char* nonceReason = nonceReady
+                ? "NONE"
+                : (cfg.hasCorruptMeshKey && nonceSt == security::NonceManagerStatus::UNINITIALIZED
+                       ? "CORRUPT_KEY_IN_NVS"
+                       : (!cfg.hasMeshKey() && nonceSt == security::NonceManagerStatus::UNINITIALIZED
+                              ? "KEY_MISSING"
+                              : security::NonceManager::statusToString(nonceSt)));
             Serial.printf(
-                "[GatewayMeshDiag] %s KEY_FINGERPRINT=%s %s NONCE_FAILURE_REASON=%s "
-                "sec_ready=%s lora_ready=%s lora=\"%s\" cmd_tx=%lu cmd_retry=%lu cmd_timeout=%lu "
-                "ack_rx=%lu ack_auth_fail=%lu ack_unmatched=%lu\n",
+                "[GatewayRelayDiag] lora_ready=%s (%s) | %s KEY_FINGERPRINT=%s | %s NONCE_FAILURE_REASON=%s | "
+                "total_cmd_tx=%lu total_retry=%lu ack_rx=%lu ack_auth_fail=%lu ack_unmatched=%lu cmd_timeout=%lu\n",
+                self->loraRadio_.isReady() ? "YES" : "NO",
+                self->loraRadio_.statusSummary().c_str(),
                 cfg.hasMeshKey() ? "KEY_PRESENT" : "KEY_MISSING",
                 self->gatewayMesh_.keyFingerprint().c_str(),
                 nonceReady ? "NONCE_MANAGER_READY" : "NONCE_MANAGER_FAILED",
-                nonceReady ? "NONE" : security::NonceManager::statusToString(nonceSt),
-                self->gatewayMesh_.isSecurityReady() ? "YES" : "NO",
-                self->loraRadio_.isReady() ? "YES" : "NO",
-                self->loraRadio_.statusSummary().c_str(),
+                nonceReason,
                 static_cast<unsigned long>(self->gatewayMesh_.relayCmdTxCount()),
                 static_cast<unsigned long>(self->gatewayMesh_.relayCmdRetryCount()),
-                static_cast<unsigned long>(self->gatewayMesh_.commandTimeoutCount()),
                 static_cast<unsigned long>(self->gatewayMesh_.ackRxCount()),
                 static_cast<unsigned long>(self->gatewayMesh_.ackAuthFailCount()),
-                static_cast<unsigned long>(self->gatewayMesh_.unmatchedAckCount()));
-            const auto latestPerPole = self->gatewayMesh_.snapshotLatestCommandsPerPole();
-            for (const auto& cmd : latestPerPole) {
-                Serial.printf("[GatewayCmd] pole=%s cmd=#%lu seq=%lu status=%s attempts=%u/%u\n",
-                              mscb::mesh::formatNodeId(cmd.targetPoleId).c_str(),
-                              static_cast<unsigned long>(cmd.commandId),
-                              static_cast<unsigned long>(cmd.seq),
-                              CommandManager::statusToString(cmd.status),
-                              static_cast<unsigned>(cmd.attemptCount),
-                              static_cast<unsigned>(cmd.maxAttempts));
+                static_cast<unsigned long>(self->gatewayMesh_.unmatchedAckCount()),
+                static_cast<unsigned long>(self->gatewayMesh_.commandTimeoutCount()));
+            const auto diags = self->gatewayMesh_.snapshotPoleCmdDiags();
+            const auto poles = self->poleRegistry_.snapshotByState(PoleRegState::ACTIVE);
+            if (diags.empty() && poles.empty()) {
+                Serial.println("[GatewayRelayDiag] No active Poles or command history recorded yet.");
+                return;
+            }
+            for (const auto& p : poles) {
+                bool found = false;
+                for (const auto& d : diags) {
+                    if (d.poleId == p.poleId) {
+                        found = true;
+                        Serial.printf(
+                            "[GatewayPoleDiag] pole=%s name=\"%s\" hops=%u cmd_tx=%lu retry=%lu ack_rx=%lu auth_fail=%lu unmatched=%lu timeout=%lu "
+                            "last_cmd=#%lu last_seq=%lu attempt=%u/%u pkt_id=%lu timeout_ms=%lu tx=%s retry_sched=%s ack_auth=%s ack_match=%s result=%s\n",
+                            mesh::formatNodeId(d.poleId).c_str(),
+                            p.name.c_str(),
+                            static_cast<unsigned>(p.hopCount),
+                            static_cast<unsigned long>(d.cmdTxCount),
+                            static_cast<unsigned long>(d.cmdRetryCount),
+                            static_cast<unsigned long>(d.ackRxCount),
+                            static_cast<unsigned long>(d.ackAuthFailCount),
+                            static_cast<unsigned long>(d.ackUnmatchedCount),
+                            static_cast<unsigned long>(d.cmdTimeoutCount),
+                            static_cast<unsigned long>(d.lastCommandId),
+                            static_cast<unsigned long>(d.lastSeq),
+                            static_cast<unsigned>(d.lastAttempt),
+                            static_cast<unsigned>(d.lastMaxAttempts),
+                            static_cast<unsigned long>(d.lastPacketId),
+                            static_cast<unsigned long>(d.lastTimeoutMs),
+                            d.lastTxResult,
+                            d.lastRetrySched,
+                            d.lastAckAuth,
+                            d.lastAckMatch,
+                            d.lastFinalResult);
+                        break;
+                    }
+                }
+                if (!found) {
+                    Serial.printf("[GatewayPoleDiag] pole=%s name=\"%s\" hops=%u cmd_tx=0 retry=0 ack_rx=0 auth_fail=0 unmatched=0 timeout=0 (no commands dispatched)\n",
+                                  mesh::formatNodeId(p.poleId).c_str(),
+                                  p.name.c_str(),
+                                  static_cast<unsigned>(p.hopCount));
+                }
+            }
+            for (const auto& d : diags) {
+                bool inActive = false;
+                for (const auto& p : poles) {
+                    if (p.poleId == d.poleId) {
+                        inActive = true;
+                        break;
+                    }
+                }
+                if (!inActive) {
+                    Serial.printf(
+                        "[GatewayPoleDiag] pole=%s cmd_tx=%lu retry=%lu ack_rx=%lu auth_fail=%lu unmatched=%lu timeout=%lu "
+                        "last_cmd=#%lu last_seq=%lu result=%s\n",
+                        mesh::formatNodeId(d.poleId).c_str(),
+                        static_cast<unsigned long>(d.cmdTxCount),
+                        static_cast<unsigned long>(d.cmdRetryCount),
+                        static_cast<unsigned long>(d.ackRxCount),
+                        static_cast<unsigned long>(d.ackAuthFailCount),
+                        static_cast<unsigned long>(d.ackUnmatchedCount),
+                        static_cast<unsigned long>(d.cmdTimeoutCount),
+                        static_cast<unsigned long>(d.lastCommandId),
+                        static_cast<unsigned long>(d.lastSeq),
+                        d.lastFinalResult);
+                }
             }
         },
         this);
@@ -74,12 +218,108 @@ void GatewayApp::begin() {
 
     const bool localHwHealthy = configStoreOk_ && poleRegistryOk_ && loraRadio_.isReady() &&
                                 gatewayMesh_.isOperational() && telegramServiceOk_;
+    const GatewayRuntimeDiagSnapshot bootSnap = buildDiagSnapshot();
+    Serial.printf("[GatewayBoot] gw_id=%s fw=%s config_store=%s pole_registry=%s(active=%lu,pending=%lu,deleted=%lu) "
+                  "lora=%s lora_detail=\"%s\" %s KEY_FINGERPRINT=%s %s NONCE_FAILURE_REASON=%s "
+                  "ota_boot_state=%s(%s) ota_failure_reason=\"%s\" gw_state=%s\n",
+                  bootSnap.gatewayId.empty() ? "<unset>" : bootSnap.gatewayId.c_str(),
+                  bootSnap.firmwareVersion.c_str(),
+                  bootSnap.configStoreOk ? "OK" : "FAILED",
+                  bootSnap.poleRegistryOk ? "OK" : "FAILED",
+                  static_cast<unsigned long>(bootSnap.registryActiveCount),
+                  static_cast<unsigned long>(bootSnap.registryPendingCount),
+                  static_cast<unsigned long>(bootSnap.registryDeletedCount),
+                  bootSnap.loraState.c_str(),
+                  bootSnap.loraDetail.c_str(),
+                  bootSnap.keyPresent ? "KEY_PRESENT" : "KEY_MISSING",
+                  bootSnap.keyFingerprint.c_str(),
+                  bootSnap.nonceManagerReady ? "NONCE_MANAGER_READY" : "NONCE_MANAGER_FAILED",
+                  bootSnap.nonceFailureReason.c_str(),
+                  bootSnap.otaBootState.c_str(),
+                  bootSnap.otaImageState.c_str(),
+                  bootSnap.otaFailureReason.c_str(),
+                  bootSnap.localHealthState.c_str());
     Serial.printf("[Gateway] Local Hardware Health=%s (lora=%s, registry=%s, config=%s, tg_service=%s)\n",
                   localHwHealthy ? "HEALTHY" : "DEGRADED/BLOCKED",
                   loraRadio_.statusSummary().c_str(),
                   poleRegistryOk_ ? "OK" : "FAIL",
                   configStoreOk_ ? "OK" : "FAIL",
                   telegramServiceOk_ ? "OK" : "FAIL");
+    Serial.println("[Gateway] Serial CLI ready at 115200 baud (send SHOW_CONFIG or SHOW_RELAY_DIAG; line ending: Newline or Both NL & CR).");
+}
+
+GatewayRuntimeDiagSnapshot GatewayApp::buildDiagSnapshot() const {
+    GatewayRuntimeDiagSnapshot snap;
+    const auto& cfg = configStore_.get();
+    snap.gatewayId       = cfg.gatewayId;
+    snap.firmwareVersion = MSCB_FW_VERSION;
+    snap.configStoreOk   = configStoreOk_;
+    snap.poleRegistryOk  = poleRegistryOk_;
+    snap.registryActiveCount  = static_cast<uint32_t>(poleRegistry_.countByState(PoleRegState::ACTIVE));
+    snap.registryPendingCount = static_cast<uint32_t>(poleRegistry_.countByState(PoleRegState::PENDING));
+    snap.registryDeletedCount = static_cast<uint32_t>(poleRegistry_.countByState(PoleRegState::DELETED));
+    snap.registryPersistFailCount = poleRegistry_.persistFailureCount();
+    snap.registryLastPersistOk    = poleRegistry_.lastPersistSucceeded();
+
+    snap.loraReady = loraRadio_.isReady();
+    snap.loraState = loraRadio_.isReady()
+        ? "READY"
+        : (loraRadio_.status() == LoraInitStatus::PIN_CONFLICT ? "PIN_CONFLICT" : "INIT_FAILED");
+    snap.loraDetail = loraRadio_.statusSummary().c_str();
+
+    snap.keyPresent     = cfg.hasMeshKey();
+    snap.keyCorrupt     = cfg.hasCorruptMeshKey;
+    snap.keyFingerprint = gatewayMesh_.keyFingerprint();
+
+    const auto nonceSt    = gatewayMesh_.securityNonceStatus();
+    const bool nonceReady = gatewayMesh_.isSecurityReady() &&
+                            (nonceSt == security::NonceManagerStatus::READY);
+    snap.nonceManagerReady = nonceReady;
+    snap.nonceFailureReason = nonceReady
+        ? "NONE"
+        : (cfg.hasCorruptMeshKey && nonceSt == security::NonceManagerStatus::UNINITIALIZED
+               ? "CORRUPT_KEY_IN_NVS"
+               : (!cfg.hasMeshKey() && nonceSt == security::NonceManagerStatus::UNINITIALIZED
+                      ? "KEY_MISSING"
+                      : security::NonceManager::statusToString(nonceSt)));
+    snap.secReady = gatewayMesh_.isSecurityReady();
+
+    const auto& bv = otaManager_.bootValidator();
+    snap.otaBootState     = ota::OtaBootValidator::stateToString(bv.state());
+    snap.otaImageState    = ota::OtaBootValidator::imageStateToString(bv.initialImageState());
+    snap.otaFailureReason = bv.failureReason().empty() ? "NONE" : bv.failureReason();
+
+    const bool bootHalted =
+        (bv.state() == ota::OtaBootState::LOCAL_HEALTH_FAILED ||
+         bv.state() == ota::OtaBootState::ROLLBACK_FAILED ||
+         bv.state() == ota::OtaBootState::ROLLBACK_REQUESTED);
+    const bool hwHealthy = configStoreOk_ && poleRegistryOk_ && loraRadio_.isReady() &&
+                           gatewayMesh_.isOperational() && telegramServiceOk_;
+    if (bootHalted) {
+        snap.localHealthState = "HALTED_BOOT_VALIDATION";
+    } else if (!bv.isLocalValidationComplete()) {
+        snap.localHealthState = "VALIDATING";
+    } else if (hwHealthy) {
+        snap.localHealthState = "HEALTHY";
+    } else {
+        snap.localHealthState = "DEGRADED";
+    }
+
+    snap.telegramServiceOk   = telegramServiceOk_;
+    snap.telegramApiVerified = telegramService_.isApiVerified();
+    snap.beaconTxCount       = gatewayMesh_.beaconTxCount();
+    snap.discoveryRxCount    = gatewayMesh_.discoveryRxCount();
+    snap.discoveryFailCount  = gatewayMesh_.discoveryDecodeFailCount();
+    snap.newPendingCount     = gatewayMesh_.registryNewPendingCount();
+    snap.tgNoticeOkCount     = gatewayMesh_.noticeQueueOkCount();
+    snap.tgNoticeFailCount   = gatewayMesh_.noticeQueueFailCount();
+    snap.cmdTxCount          = gatewayMesh_.relayCmdTxCount();
+    snap.cmdRetryCount       = gatewayMesh_.relayCmdRetryCount();
+    snap.cmdTimeoutCount     = gatewayMesh_.commandTimeoutCount();
+    snap.ackRxCount          = gatewayMesh_.ackRxCount();
+    snap.ackAuthFailCount    = gatewayMesh_.ackAuthFailCount();
+    snap.ackUnmatchedCount   = gatewayMesh_.unmatchedAckCount();
+    return snap;
 }
 
 void GatewayApp::evaluateGatewayBootValidation() {
@@ -273,6 +513,13 @@ void GatewayApp::processPendingTelegramActions() {
 
                 EnqueueBatchResult batchRes;
                 if (gatewayMesh_.enqueueRelayCommands(targets, act, scope, batchRes, err)) {
+                    for (const auto& t : targets) {
+                        Serial.printf("[GatewayCmdQueue] Queued %s command for pole=%s (name=\"%s\", scope=%u)\n",
+                                      act ? "ON" : "OFF",
+                                      mesh::formatNodeId(t.poleId).c_str(),
+                                      t.name.c_str(),
+                                      static_cast<unsigned>(scope));
+                    }
                     char msg[224];
                     snprintf(msg, sizeof(msg),
                              "Command Queued (%s)\nTargets queued: %u (Superseded older pending: %u)\n"
@@ -363,24 +610,41 @@ void GatewayApp::processPendingTelegramActions() {
 }
 
 void GatewayApp::loop() {
-    const uint32_t startUs = micros();
+    struct LoopRunCtx {
+        GatewayApp* app;
+        uint32_t    startUs;
+    } loopCtx{this, micros()};
 
-    evaluateGatewayBootValidation();
-    const auto& bv = otaManager_.bootValidator();
-    if (!bv.isLocalValidationComplete() &&
-        (bv.state() == ota::OtaBootState::ROLLBACK_FAILED ||
-         bv.state() == ota::OtaBootState::LOCAL_HEALTH_FAILED)) {
-        if (!bootFailureLogged_) {
-            bootFailureLogged_ = true;
-            Serial.printf("[GatewayOTA] Boot halted in %s: %s\n",
-                          ota::OtaBootValidator::stateToString(bv.state()),
-                          bv.failureReason().c_str());
+    GatewayLoopHooks hooks;
+    hooks.ctx = &loopCtx;
+    hooks.pollSerial = [](void* ctx) {
+        static_cast<LoopRunCtx*>(ctx)->app->configStore_.pollSerialProvisioning();
+    };
+    hooks.evaluateBootValidation = [](void* ctx) {
+        static_cast<LoopRunCtx*>(ctx)->app->evaluateGatewayBootValidation();
+    };
+    hooks.onBootHalted = [](ota::OtaBootState st, const std::string& reason, void* ctx) {
+        auto* self = static_cast<LoopRunCtx*>(ctx)->app;
+        if (!self->bootFailureLogged_ &&
+            (st == ota::OtaBootState::ROLLBACK_FAILED ||
+             st == ota::OtaBootState::LOCAL_HEALTH_FAILED ||
+             st == ota::OtaBootState::ROLLBACK_REQUESTED)) {
+            self->bootFailureLogged_ = true;
+            Serial.printf("[GatewayOTA] Boot halted in %s: %s (Serial diagnostics/provisioning remain active)\n",
+                          ota::OtaBootValidator::stateToString(st),
+                          reason.c_str());
         }
-        delay(50);
-        return;
-    }
+        delay(20);
+    };
+    hooks.runNormalServices = [](void* ctx) {
+        auto* c = static_cast<LoopRunCtx*>(ctx);
+        c->app->runNormalLoopServices(c->startUs);
+    };
 
-    configStore_.pollSerialProvisioning();
+    (void)executeGatewayLoopIteration(otaManager_.bootValidator(), hooks);
+}
+
+void GatewayApp::runNormalLoopServices(uint32_t startUs) {
     wifiManager_.poll();
     processPendingTelegramActions();
     gatewayMesh_.poll();

@@ -71,6 +71,28 @@ struct MeshAdminNotice {
     char detail[96]{};
 };
 
+struct GatewayPoleCmdDiag {
+    uint64_t poleId               = 0;
+    uint32_t cmdTxCount           = 0;
+    uint32_t cmdRetryCount        = 0;
+    uint32_t ackRxCount           = 0;
+    uint32_t ackAuthFailCount     = 0;
+    uint32_t ackUnmatchedCount    = 0;
+    uint32_t cmdTimeoutCount      = 0;
+    uint32_t lastCommandId        = 0;
+    uint32_t lastSeq              = 0;
+    uint8_t  lastAttempt          = 0;
+    uint8_t  lastMaxAttempts      = 0;
+    uint8_t  lastHopCount         = 0;
+    uint32_t lastPacketId         = 0;
+    uint32_t lastTimeoutMs        = 0;
+    char     lastTxResult[24]     = "NONE";
+    char     lastRetrySched[28]   = "NONE";
+    char     lastAckAuth[28]      = "NONE";
+    char     lastAckMatch[32]     = "NONE";
+    char     lastFinalResult[32]  = "NONE";
+};
+
 class GatewayMesh {
 public:
     GatewayMesh(LoraRadio& radio,
@@ -79,6 +101,7 @@ public:
                 GatewayOtaManager& otaMgr);
 
     void setNonceStore(security::INonceStore* store) { codec_.setNonceStore(store); }
+    void setCommandIdStore(ICommandIdStore* store);
     void begin();
     void poll();
 
@@ -103,6 +126,8 @@ public:
 
     std::vector<PoleCommandRecord> snapshotRecentCommands(size_t maxItems = 32) const;
     std::vector<PoleCommandRecord> snapshotLatestCommandsPerPole() const;
+    std::vector<GatewayPoleCmdDiag> snapshotPoleCmdDiags() const;
+    void syncSecurityKeyNow() { syncSecurityKey(); }
     bool dequeueAdminNotice(MeshAdminNotice& outNotice);
     bool isSecurityReady() const;
     std::string keyFingerprint() const;
@@ -166,7 +191,10 @@ private:
     uint32_t unmatchedAckCount_ = 0;
     uint32_t commandTimeoutCount_ = 0;
     uint32_t lastAckAuthFailLogMs_ = 0;
+    uint32_t lastUnmatchedAckLogMs_ = 0;
+    std::vector<GatewayPoleCmdDiag> poleCmdDiags_;
 
+    GatewayPoleCmdDiag& findOrAddPoleDiagLocked(uint64_t poleId);
     void syncSecurityKey();
     void sendGatewayBeacon();
     void dispatchNextQueuedCommand();
