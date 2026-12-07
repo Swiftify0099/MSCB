@@ -142,6 +142,7 @@ public:
     explicit PoleMeshNode(uint64_t selfId, PoleMeshConfig cfg = PoleMeshConfig{});
 
     void tick(uint32_t nowMs);
+    bool ingestRawFrame(const uint8_t* frame, size_t len, int16_t rxRssi, float rxSnrDb, uint32_t nowMs);
     void onReceivePacket(const mesh::MeshPacket& pkt, int16_t rxRssi, float rxSnrDb, uint32_t nowMs);
     void reportParentTxFailure(uint32_t nowMs);
     void reportTxPacketCompleted(const mesh::MeshPacket& pkt, bool ok, uint32_t nowMs);
@@ -252,6 +253,27 @@ public:
     uint32_t parentChangeCount() const { return parentChangeCount_; }
     size_t txQueueSize() const { return txQueue_.size(); }
 
+    // Phase 4 Pole LoRa RX/decode/beacon stage-wise diagnostic counters
+    uint32_t rawRxPacketCount() const { return rawRxPacketCount_; }
+    uint32_t rawRxByteCount() const { return rawRxByteCount_; }
+    uint32_t packetDecodeOkCount() const { return packetDecodeOkCount_; }
+    uint32_t packetDecodeFailCount() const { return packetDecodeFailCount_; }
+    uint32_t decodedGatewayBeaconCount() const { return decodedGatewayBeaconCount_; }
+    uint32_t gatewayBeaconValidCount() const { return gatewayBeaconValidCount_; }
+    uint32_t gatewayBeaconRejectOriginCount() const { return gatewayBeaconRejectOriginCount_; }
+    uint32_t gatewayBeaconRejectNextHopCount() const { return gatewayBeaconRejectNextHopCount_; }
+    uint32_t gatewayBeaconPayloadDecodeFailCount() const { return gatewayBeaconPayloadDecodeFailCount_; }
+    bool hasLastRxPacket() const { return hasLastRxPacket_; }
+    int16_t lastRxRssi() const { return lastRxRssi_; }
+    float lastRxSnrDb() const { return lastRxSnrDb_; }
+    bool hasLastDecodedMsg() const { return hasLastDecodedMsg_; }
+    uint8_t lastDecodedMsgType() const { return lastDecodedMsgType_; }
+    uint32_t lastRxMs() const { return lastRxMs_; }
+    int16_t primaryParentRssi() const { return selection_.primaryRssi; }
+    float primaryParentSnrDb() const { return static_cast<float>(selection_.primarySnrX4) / 4.0f; }
+    bool parentAgeMs(uint32_t nowMs, uint32_t& outAgeMs) const;
+    const char* parentTimeoutStatus(uint32_t nowMs) const;
+
     void setPersistedRegState(mesh::RegStateWire state) { regState_ = state; }
     void setPersistedLastSeq(uint32_t seq) {
         lastExecutedSeq_ = seq;
@@ -347,6 +369,22 @@ private:
     uint32_t routeAssignRxCount_   = 0;
     uint32_t parentLossCount_      = 0;
     uint32_t parentChangeCount_    = 0;
+    uint32_t rawRxPacketCount_     = 0;
+    uint32_t rawRxByteCount_       = 0;
+    uint32_t packetDecodeOkCount_  = 0;
+    uint32_t packetDecodeFailCount_ = 0;
+    uint32_t decodedGatewayBeaconCount_ = 0;
+    uint32_t gatewayBeaconValidCount_   = 0;
+    uint32_t gatewayBeaconRejectOriginCount_ = 0;
+    uint32_t gatewayBeaconRejectNextHopCount_ = 0;
+    uint32_t gatewayBeaconPayloadDecodeFailCount_ = 0;
+    bool     hasLastRxPacket_      = false;
+    int16_t  lastRxRssi_           = -127;
+    float    lastRxSnrDb_          = 0.0f;
+    bool     hasLastDecodedMsg_    = false;
+    uint8_t  lastDecodedMsgType_   = 0;
+    uint32_t lastRxMs_             = 0;
+    uint32_t lastGatewayBeaconMs_  = 0;
     bool     discoveryRetryPending_ = false;
     PoleDiagCallback diagCb_        = nullptr;
     void*            diagCtx_       = nullptr;
@@ -434,6 +472,29 @@ private:
     void forwardUpstream(const mesh::MeshPacket& pkt, uint32_t nowMs);
     void forwardDownstream(const mesh::MeshPacket& pkt);
 };
+
+struct PoleLoraDiagContext {
+    bool     loraInitialized  = false;
+    int8_t   pinNss           = -1;
+    int8_t   pinRst           = -1;
+    int8_t   pinDio0          = -1;
+    int8_t   pinSck           = -1;
+    int8_t   pinMiso          = -1;
+    int8_t   pinMosi          = -1;
+    long     frequencyHz      = 0;
+    uint8_t  spreadingFactor  = 0;
+    long     signalBandwidthHz = 0;
+    uint8_t  codingRateDenom  = 0;
+    uint16_t preambleSymbols  = 0;
+    bool     crcEnabled       = false;
+    uint8_t  txPowerDbm       = 0;
+    uint8_t  syncWord         = 0;
+    bool     implicitHeader   = false;
+    uint32_t nowMs            = 0;
+};
+
+const char* meshMsgTypeToString(uint8_t msgType);
+std::string formatPoleLoraDiagLine(const PoleMeshNode& node, const PoleLoraDiagContext& ctx);
 
 } // namespace pole
 } // namespace mscb

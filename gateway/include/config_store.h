@@ -128,11 +128,115 @@ struct GatewayRuntimeDiagSnapshot {
     uint32_t    ackRxCount = 0;
     uint32_t    ackAuthFailCount = 0;
     uint32_t    ackUnmatchedCount = 0;
+
+    // Phase 4 Gateway LoRa stage-wise diagnostic fields
+    bool        normalLoopActive = false;
+    uint32_t    meshPollCount = 0;
+    long        radioFrequencyHz = 0;
+    uint8_t     radioSpreadingFactor = 0;
+    long        radioBandwidthHz = 0;
+    uint8_t     radioCodingRateDenom = 0;
+    uint16_t    radioPreambleSymbols = 0;
+    bool        radioCrcEnabled = false;
+    uint8_t     radioTxPowerDbm = 0;
+    uint8_t     radioSyncWord = 0;
+    bool        radioImplicitHeader = false;
+    int8_t      pinNss = -1;
+    int8_t      pinRst = -1;
+    int8_t      pinDio0 = -1;
+    int8_t      pinSck = -1;
+    int8_t      pinMiso = -1;
+    int8_t      pinMosi = -1;
+    uint32_t    beaconAttemptCount = 0;
+    uint32_t    beaconEncodeOkCount = 0;
+    uint32_t    beaconTxFailCount = 0;
+    uint32_t    beaconBlockedPacerCount = 0;
+    uint32_t    beaconLastSeq = 0;
+    std::string beaconSchedulerState = "NOT_SCHEDULED";
+    std::string beaconLastTxResult = "NOT_SCHEDULED";
+    uint32_t    beaconLastTxMs = 0;
+    uint32_t    meshTxCount = 0;
+    uint32_t    meshRxCount = 0;
+    uint32_t    packetDecodeOkCount = 0;
+    uint32_t    packetDecodeFailCount = 0;
+    std::string lastFailureReason = "NOT_SCHEDULED";
+    std::string lastRadioTxDetail = "NONE";
+};
+
+enum class GatewayBeaconStage : uint8_t {
+    NOT_SCHEDULED = 0,
+    BLOCKED_BOOT_VALIDATION,
+    RADIO_NOT_READY,
+    BLOCKED_TX_PACER,
+    PACKET_ENCODE_FAILED,
+    LORA_TX_FAILED,
+    LOCAL_TX_SUCCEEDED
+};
+
+const char* gatewayBeaconStageToString(GatewayBeaconStage stage);
+
+class GatewayBeaconScheduler {
+public:
+    static constexpr uint32_t kDefaultIntervalMs       = 4000;
+    static constexpr uint32_t kDefaultRetryAfterFailMs = 500;
+
+    explicit GatewayBeaconScheduler(uint32_t intervalMs = kDefaultIntervalMs,
+                                    uint32_t retryAfterFailMs = kDefaultRetryAfterFailMs);
+
+    void reset();
+    void noteBootValidationBlocked();
+    bool isDue(uint32_t nowMs) const;
+    bool evaluatePollDecision(bool radioReady, bool pacerAllowed, uint32_t nowMs);
+
+    uint32_t beginAttempt();
+    void recordEncodeResult(bool encodeOk, uint32_t nowMs);
+    void recordTxResult(bool txOk, uint32_t nowMs, const char* txFailDetail = nullptr);
+
+    uint32_t attemptCount() const { return attemptCount_; }
+    uint32_t encodeOkCount() const { return encodeOkCount_; }
+    uint32_t encodeFailCount() const { return encodeFailCount_; }
+    uint32_t txOkCount() const { return txOkCount_; }
+    uint32_t txFailCount() const { return txFailCount_; }
+    uint32_t blockedPacerCount() const { return blockedPacerCount_; }
+    uint32_t blockedRadioCount() const { return blockedRadioCount_; }
+    uint32_t lastSeq() const { return lastSeq_; }
+    uint32_t lastTxAttemptMs() const { return lastTxAttemptMs_; }
+    bool hasLastSuccess() const { return hasLastSuccess_; }
+    uint32_t lastSuccessMs() const { return lastSuccessMs_; }
+    GatewayBeaconStage currentState() const { return currentState_; }
+    GatewayBeaconStage lastTxResult() const { return lastTxResult_; }
+    const std::string& lastFailureReason() const { return lastFailureReason_; }
+    const std::string& lastRadioTxDetail() const { return lastRadioTxDetail_; }
+
+private:
+    uint32_t intervalMs_ = kDefaultIntervalMs;
+    uint32_t retryAfterFailMs_ = kDefaultRetryAfterFailMs;
+    bool     hasLastSuccess_ = false;
+    uint32_t lastSuccessMs_ = 0;
+    bool     hasLastFail_ = false;
+    uint32_t lastFailMs_ = 0;
+    bool     lastAttemptFailed_ = false;
+    uint32_t beaconSeq_ = 0;
+    uint32_t attemptCount_ = 0;
+    uint32_t encodeOkCount_ = 0;
+    uint32_t encodeFailCount_ = 0;
+    uint32_t txOkCount_ = 0;
+    uint32_t txFailCount_ = 0;
+    uint32_t blockedPacerCount_ = 0;
+    uint32_t blockedRadioCount_ = 0;
+    uint32_t lastSeq_ = 0;
+    uint32_t lastTxAttemptMs_ = 0;
+    GatewayBeaconStage currentState_ = GatewayBeaconStage::NOT_SCHEDULED;
+    GatewayBeaconStage lastTxResult_ = GatewayBeaconStage::NOT_SCHEDULED;
+    std::string lastFailureReason_ = "NOT_SCHEDULED";
+    std::string lastHardFailureReason_ = "NONE";
+    std::string lastRadioTxDetail_ = "NONE";
 };
 
 std::string formatProvisionConfigLine(const GatewayConfig& cfg);
 std::string formatGatewayConfigLine(const GatewayRuntimeDiagSnapshot& snap);
 std::string formatGatewayMeshDiagLine(const GatewayRuntimeDiagSnapshot& snap);
+std::string formatGatewayLoraDiagLine(const GatewayRuntimeDiagSnapshot& snap);
 std::string formatGatewayCmdLine(uint64_t targetPoleId,
                                  uint32_t commandId,
                                  uint32_t seq,
@@ -159,6 +263,10 @@ public:
         showRelayDiagCb_  = cb;
         showRelayDiagCtx_ = ctx;
     }
+    void setShowLoraDiagCallback(ShowConfigDiagCallback cb, void* ctx) {
+        showLoraDiagCb_  = cb;
+        showLoraDiagCtx_ = ctx;
+    }
     void setExtraCommandHandler(SerialCommandExtraHandler fn, void* ctx) {
         extraHandler_    = fn;
         extraHandlerCtx_ = ctx;
@@ -181,6 +289,8 @@ private:
     void*                     showConfigDiagCtx_ = nullptr;
     ShowConfigDiagCallback    showRelayDiagCb_   = nullptr;
     void*                     showRelayDiagCtx_  = nullptr;
+    ShowConfigDiagCallback    showLoraDiagCb_    = nullptr;
+    void*                     showLoraDiagCtx_   = nullptr;
     SerialCommandExtraHandler extraHandler_      = nullptr;
     void*                     extraHandlerCtx_   = nullptr;
     SerialLineParser          parser_{};
@@ -202,6 +312,9 @@ public:
     }
     void setShowRelayDiagCallback(ShowConfigDiagCallback cb, void* ctx) {
         serialConsole_.setShowRelayDiagCallback(cb, ctx);
+    }
+    void setShowLoraDiagCallback(ShowConfigDiagCallback cb, void* ctx) {
+        serialConsole_.setShowLoraDiagCallback(cb, ctx);
     }
     void setMeshKeySyncCallback(MeshKeySyncCallback cb, void* ctx) {
         meshKeySyncCb_  = cb;

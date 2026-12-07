@@ -136,7 +136,34 @@ public:
 
     uint32_t rxPacketCount() const { return rxCount_; }
     uint32_t txPacketCount() const { return txCount_; }
-    uint32_t beaconTxCount() const { return beaconTxCount_; }
+    uint32_t meshPollCount() const { return meshPollCount_; }
+    uint32_t beaconTxCount() const { return beaconScheduler_.txOkCount(); }
+    uint32_t beaconAttemptCount() const { return beaconScheduler_.attemptCount(); }
+    uint32_t beaconEncodeOkCount() const { return beaconScheduler_.encodeOkCount(); }
+    uint32_t beaconTxFailCount() const { return beaconScheduler_.txFailCount(); }
+    uint32_t beaconBlockedPacerCount() const { return beaconScheduler_.blockedPacerCount(); }
+    uint32_t beaconLastSeq() const { return beaconScheduler_.lastSeq(); }
+    uint32_t beaconLastTxMs() const { return beaconScheduler_.lastTxAttemptMs(); }
+    const char* beaconSchedulerStateStr() const {
+        return gatewayBeaconStageToString(beaconScheduler_.currentState());
+    }
+    const char* beaconLastTxResultStr() const {
+        return gatewayBeaconStageToString(beaconScheduler_.lastTxResult());
+    }
+    std::string lastFailureReason() const {
+        const std::string& schedReason = beaconScheduler_.lastFailureReason();
+        if (schedReason != "NONE" && schedReason != "NOT_SCHEDULED") {
+            return schedReason;
+        }
+        if (packetDecodeFailCount_ > 0) {
+            return "PACKET_DECODE_FAILED";
+        }
+        return schedReason;
+    }
+    const std::string& lastRadioTxDetail() const { return beaconScheduler_.lastRadioTxDetail(); }
+    uint32_t packetDecodeOkCount() const { return packetDecodeOkCount_; }
+    uint32_t packetDecodeFailCount() const { return packetDecodeFailCount_; }
+    void noteBootValidationHalted() { beaconScheduler_.noteBootValidationBlocked(); }
     uint32_t discoveryRxCount() const { return discoveryRxCount_; }
     uint32_t discoveryDecodeFailCount() const { return discoveryDecodeFailCount_; }
     uint32_t registryNewPendingCount() const { return registryNewPendingCount_; }
@@ -165,20 +192,21 @@ private:
 
     std::string activeKeyHex_;
     uint32_t activeKeyRevision_ = 0xFFFFFFFFUL;
-    uint32_t lastBeaconMs_ = 0;
     uint32_t lastCmdDispatchMs_ = 0;
     uint32_t lastOfflineEvalMs_ = 0;
     ota::RadioTxPacer txPacer_{ota::RadioTxPacer::kDefaultGatewayGuardMs, lora::kActiveRadioConfig};
-    uint32_t beaconSeq_    = 0;
+    GatewayBeaconScheduler beaconScheduler_{};
     uint32_t nextPacketId_ = 1;
     uint32_t nextPingNonce_ = 1;
     uint32_t pendingPingNonce_ = 0;
     uint64_t pendingPingTarget_ = 0;
     uint32_t pendingPingTxMs_ = 0;
 
+    uint32_t meshPollCount_ = 0;
     uint32_t rxCount_ = 0;
     uint32_t txCount_ = 0;
-    uint32_t beaconTxCount_ = 0;
+    uint32_t packetDecodeOkCount_ = 0;
+    uint32_t packetDecodeFailCount_ = 0;
     uint32_t discoveryRxCount_ = 0;
     uint32_t discoveryDecodeFailCount_ = 0;
     uint32_t registryNewPendingCount_ = 0;
@@ -192,6 +220,8 @@ private:
     uint32_t commandTimeoutCount_ = 0;
     uint32_t lastAckAuthFailLogMs_ = 0;
     uint32_t lastUnmatchedAckLogMs_ = 0;
+    uint32_t lastBeaconFailLogMs_ = 0;
+    uint32_t lastRxDecodeFailLogMs_ = 0;
     std::vector<GatewayPoleCmdDiag> poleCmdDiags_;
 
     GatewayPoleCmdDiag& findOrAddPoleDiagLocked(uint64_t poleId);

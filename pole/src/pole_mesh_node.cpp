@@ -1723,32 +1723,50 @@ void PoleMeshNode::onReceivePacket(const mesh::MeshPacket& pkt,
                                    int16_t rxRssi,
                                    float rxSnrDb,
                                    uint32_t nowMs) {
+    hasLastRxPacket_    = true;
+    lastRxRssi_         = rxRssi;
+    lastRxSnrDb_        = rxSnrDb;
+    lastRxMs_           = nowMs;
+    hasLastDecodedMsg_  = true;
+    lastDecodedMsgType_ = static_cast<uint8_t>(pkt.msgType);
+
     if (pkt.originId == selfId_) {
         return;
     }
 
     if (pkt.msgType == mesh::MeshMsgType::GATEWAY_BEACON) {
-        mesh::GatewayBeaconPayload bp;
-        if (pkt.originId == mesh::kGatewayNodeId &&
-            (pkt.nextHopId == mesh::kBroadcastNodeId || pkt.nextHopId == selfId_) &&
-            mesh::decodeGatewayBeacon(pkt.payload, pkt.payloadLen, bp)) {
-            ++gatewayBeaconRxCount_;
-            emitDiag(PoleDiagEvent::GATEWAY_BEACON_RX,
-                     mesh::kGatewayNodeId,
-                     selection_.backupParentId,
-                     0,
-                     rxRssi,
-                     static_cast<uint8_t>(regState_));
-            neighbors_.observeBeacon(selfId_,
-                                     mesh::kGatewayNodeId,
-                                     0,
-                                     0,
-                                     100,
-                                     rxRssi,
-                                     rxSnrDb,
-                                     nowMs);
-            evaluateParents(nowMs);
+        ++decodedGatewayBeaconCount_;
+        if (pkt.originId != mesh::kGatewayNodeId) {
+            ++gatewayBeaconRejectOriginCount_;
+            return;
         }
+        if (pkt.nextHopId != mesh::kBroadcastNodeId && pkt.nextHopId != selfId_) {
+            ++gatewayBeaconRejectNextHopCount_;
+            return;
+        }
+        mesh::GatewayBeaconPayload bp;
+        if (!mesh::decodeGatewayBeacon(pkt.payload, pkt.payloadLen, bp)) {
+            ++gatewayBeaconPayloadDecodeFailCount_;
+            return;
+        }
+        ++gatewayBeaconValidCount_;
+        ++gatewayBeaconRxCount_;
+        lastGatewayBeaconMs_ = nowMs;
+        emitDiag(PoleDiagEvent::GATEWAY_BEACON_RX,
+                 mesh::kGatewayNodeId,
+                 selection_.backupParentId,
+                 0,
+                 rxRssi,
+                 static_cast<uint8_t>(regState_));
+        neighbors_.observeBeacon(selfId_,
+                                 mesh::kGatewayNodeId,
+                                 0,
+                                 0,
+                                 100,
+                                 rxRssi,
+                                 rxSnrDb,
+                                 nowMs);
+        evaluateParents(nowMs);
         return;
     }
 
@@ -1793,6 +1811,149 @@ void PoleMeshNode::onReceivePacket(const mesh::MeshPacket& pkt,
     } else {
         forwardDownstream(pkt);
     }
+}
+
+bool PoleMeshNode::ingestRawFrame(const uint8_t* frame,
+                                  size_t len,
+                                  int16_t rxRssi,
+                                  float rxSnrDb,
+                                  uint32_t nowMs) {
+    ++rawRxPacketCount_;
+    rawRxByteCount_ += static_cast<uint32_t>(len);
+    hasLastRxPacket_ = true;
+    lastRxRssi_      = rxRssi;
+    lastRxSnrDb_     = rxSnrDb;
+    lastRxMs_        = nowMs;
+
+    mesh::MeshPacket pkt;
+    if (!frame || len == 0 || !mesh::decodePacket(frame, len, pkt)) {
+        ++packetDecodeFailCount_;
+        return false;
+    }
+    ++packetDecodeOkCount_;
+    onReceivePacket(pkt, rxRssi, rxSnrDb, nowMs);
+    return true;
+}
+
+bool PoleMeshNode::parentAgeMs(uint32_t nowMs, uint32_t& outAgeMs) const {
+    if (!selection_.hasParent || selection_.primaryParentId == 0) {
+        outAgeMs = 0;
+        return false;
+    }
+    const auto* entry = neighbors_.find(selection_.primaryParentId);
+    if (!entry) {
+        outAgeMs = 0;
+        return false;
+    }
+    outAgeMs = (nowMs >= entry->lastHeardMs) ? (nowMs - entry->lastHeardMs) : 0;
+    return true;
+}
+
+const char* PoleMeshNode::parentTimeoutStatus(uint32_t nowMs) const {
+    uint32_t ageMs = 0;
+    if (!selection_.hasParent) {
+        if (parentLossCount_ > 0) {
+            return "TIMED_OUT";
+        }
+        const auto* gw = neighbors_.find(mesh::kGatewayNodeId);
+        if (gw && (nowMs - gw->lastHeardMs) > cfg_.neighborTimeoutMs) {
+            return "TIMED_OUT";
+        }
+        return "NO_PARENT";
+    }
+    if (parentAgeMs(nowMs, ageMs) && ageMs > cfg_.neighborTimeoutMs) {
+        return "TIMED_OUT";
+    }
+    return "ACTIVE";
+}
+
+const char* meshMsgTypeToString(uint8_t msgType) {
+    switch (static_cast<mesh::MeshMsgType>(msgType)) {
+        case mesh::MeshMsgType::GATEWAY_BEACON:   return "GATEWAY_BEACON";
+        case mesh::MeshMsgType::POLE_BEACON:      return "POLE_BEACON";
+        case mesh::MeshMsgType::DISCOVERY_REPORT: return "DISCOVERY_REPORT";
+        case mesh::MeshMsgType::ROUTE_ASSIGN:     return "ROUTE_ASSIGN";
+        case mesh::MeshMsgType::MESH_PING:        return "MESH_PING";
+        case mesh::MeshMsgType::MESH_PONG:        return "MESH_PONG";
+        case mesh::MeshMsgType::RELAY_CMD:        return "RELAY_CMD";
+        case mesh::MeshMsgType::RELAY_ACK:        return "RELAY_ACK";
+        case mesh::MeshMsgType::HEARTBEAT:        return "HEARTBEAT";
+        case mesh::MeshMsgType::CHILD_STATUS:     return "CHILD_STATUS";
+        case mesh::MeshMsgType::TIME_SYNC_REQ:    return "TIME_SYNC_REQ";
+        case mesh::MeshMsgType::TIME_SYNC_RESP:   return "TIME_SYNC_RESP";
+        case mesh::MeshMsgType::SCHEDULE_SET:     return "SCHEDULE_SET";
+        case mesh::MeshMsgType::SCHEDULE_ACK:     return "SCHEDULE_ACK";
+        case mesh::MeshMsgType::OTA_META:         return "OTA_META";
+        case mesh::MeshMsgType::OTA_CHUNK:        return "OTA_CHUNK";
+        case mesh::MeshMsgType::OTA_STATUS:       return "OTA_STATUS";
+        case mesh::MeshMsgType::OTA_VERIFY_ACK:   return "OTA_VERIFY_ACK";
+        default:                                  return "UNKNOWN";
+    }
+}
+
+std::string formatPoleLoraDiagLine(const PoleMeshNode& node, const PoleLoraDiagContext& ctx) {
+    char ageBuf[24];
+    uint32_t ageMs = 0;
+    if (node.parentAgeMs(ctx.nowMs, ageMs)) {
+        std::snprintf(ageBuf, sizeof(ageBuf), "%lu", static_cast<unsigned long>(ageMs));
+    } else {
+        std::snprintf(ageBuf, sizeof(ageBuf), "NONE");
+    }
+
+    char buf[960];
+    std::snprintf(buf,
+                  sizeof(buf),
+                  "[PoleLoraDiag] pole_id=%s lora_init=%s "
+                  "pole_pins=NSS:%d,RST:%d,DIO0:%d,SCK:%d,MISO:%d,MOSI:%d "
+                  "freq_hz=%ld sf=%u bw_hz=%ld cr=4/%u preamble=%u crc=%s tx_dbm=%u sync_word=0x%02X header=%s "
+                  "raw_rx_packet_count=%lu raw_rx_byte_count=%lu packet_decode_ok=%lu packet_decode_fail=%lu "
+                  "decoded_gateway_beacon_count=%lu gateway_beacon_valid_count=%lu "
+                  "gateway_beacon_reject_origin=%lu gateway_beacon_reject_next_hop=%lu "
+                  "gateway_beacon_payload_decode_fail=%lu gateway_beacon_rx_count=%lu "
+                  "last_rx_rssi=%d last_rx_snr=%.2f last_decoded_msg_type=%s last_rx_ms=%lu "
+                  "parent=%s backup_parent=%s parent_rssi=%d parent_snr=%.2f "
+                  "parent_age_ms=%s parent_timeout_status=%s "
+                  "discovery_queued_count=%lu route_assign_rx_count=%lu",
+                  mesh::formatNodeId(node.selfId()).c_str(),
+                  ctx.loraInitialized ? "READY" : "FAILED",
+                  static_cast<int>(ctx.pinNss),
+                  static_cast<int>(ctx.pinRst),
+                  static_cast<int>(ctx.pinDio0),
+                  static_cast<int>(ctx.pinSck),
+                  static_cast<int>(ctx.pinMiso),
+                  static_cast<int>(ctx.pinMosi),
+                  ctx.frequencyHz,
+                  static_cast<unsigned>(ctx.spreadingFactor),
+                  ctx.signalBandwidthHz,
+                  static_cast<unsigned>(ctx.codingRateDenom),
+                  static_cast<unsigned>(ctx.preambleSymbols),
+                  ctx.crcEnabled ? "ON" : "OFF",
+                  static_cast<unsigned>(ctx.txPowerDbm),
+                  static_cast<unsigned>(ctx.syncWord),
+                  ctx.implicitHeader ? "IMPLICIT" : "EXPLICIT",
+                  static_cast<unsigned long>(node.rawRxPacketCount()),
+                  static_cast<unsigned long>(node.rawRxByteCount()),
+                  static_cast<unsigned long>(node.packetDecodeOkCount()),
+                  static_cast<unsigned long>(node.packetDecodeFailCount()),
+                  static_cast<unsigned long>(node.decodedGatewayBeaconCount()),
+                  static_cast<unsigned long>(node.gatewayBeaconValidCount()),
+                  static_cast<unsigned long>(node.gatewayBeaconRejectOriginCount()),
+                  static_cast<unsigned long>(node.gatewayBeaconRejectNextHopCount()),
+                  static_cast<unsigned long>(node.gatewayBeaconPayloadDecodeFailCount()),
+                  static_cast<unsigned long>(node.gatewayBeaconRxCount()),
+                  static_cast<int>(node.lastRxRssi()),
+                  static_cast<double>(node.lastRxSnrDb()),
+                  node.hasLastDecodedMsg() ? meshMsgTypeToString(node.lastDecodedMsgType()) : "NONE",
+                  static_cast<unsigned long>(node.lastRxMs()),
+                  node.hasParent() ? mesh::formatNodeId(node.primaryParentId()).c_str() : "NONE",
+                  node.backupParentId() ? mesh::formatNodeId(node.backupParentId()).c_str() : "NONE",
+                  static_cast<int>(node.primaryParentRssi()),
+                  static_cast<double>(node.primaryParentSnrDb()),
+                  ageBuf,
+                  node.parentTimeoutStatus(ctx.nowMs),
+                  static_cast<unsigned long>(node.discoveryQueuedCount()),
+                  static_cast<unsigned long>(node.routeAssignRxCount()));
+    return std::string(buf);
 }
 
 } // namespace pole

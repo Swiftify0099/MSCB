@@ -2,6 +2,7 @@
 
 #include <LoRa.h>
 #include <SPI.h>
+#include <cstdio>
 #include "lora_radio_config.h"
 
 namespace mscb {
@@ -109,16 +110,33 @@ bool LoraRadio::receiveFrame(LoraRxFrame& outFrame) {
 }
 
 bool LoraRadio::sendFrame(const uint8_t* data, size_t len) {
-    if (status_ != LoraInitStatus::READY || !data || len == 0 || len > 255) {
+    if (status_ != LoraInitStatus::READY) {
+        std::snprintf(lastTxDetail_, sizeof(lastTxDetail_), "RADIO_NOT_READY");
+        return false;
+    }
+    if (!data || len == 0 || len > 255) {
+        std::snprintf(lastTxDetail_, sizeof(lastTxDetail_), "INVALID_FRAME_LEN");
         return false;
     }
     if (!LoRa.beginPacket()) {
+        LoRa.receive(); // Ensure SX1278 returns to RX listening mode
+        std::snprintf(lastTxDetail_, sizeof(lastTxDetail_), "LORA_BEGIN_PACKET_FAILED");
         return false;
     }
     const size_t written = LoRa.write(data, len);
-    const bool ok = (written == len) && (LoRa.endPacket() == 1);
+    if (written != len) {
+        LoRa.receive(); // Abort uncommitted TX FIFO and return to RX listening mode
+        std::snprintf(lastTxDetail_, sizeof(lastTxDetail_), "LORA_WRITE_SHORT");
+        return false;
+    }
+    const int endRes = LoRa.endPacket();
     LoRa.receive(); // Return immediately to RX listening mode
-    return ok;
+    if (endRes != 1) {
+        std::snprintf(lastTxDetail_, sizeof(lastTxDetail_), "LORA_END_PACKET_FAILED");
+        return false;
+    }
+    std::snprintf(lastTxDetail_, sizeof(lastTxDetail_), "OK");
+    return true;
 }
 
 String LoraRadio::statusSummary() const {

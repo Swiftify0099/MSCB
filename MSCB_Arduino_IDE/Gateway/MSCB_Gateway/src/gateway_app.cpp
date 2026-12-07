@@ -73,6 +73,7 @@ void GatewayApp::begin() {
             const GatewayRuntimeDiagSnapshot snap = self->buildDiagSnapshot();
             Serial.println(formatGatewayConfigLine(snap).c_str());
             Serial.println(formatGatewayMeshDiagLine(snap).c_str());
+            Serial.println(formatGatewayLoraDiagLine(snap).c_str());
             const auto perPoleDiags = self->gatewayMesh_.snapshotPoleCmdDiags();
             const auto latestPerPole = self->gatewayMesh_.snapshotLatestCommandsPerPole();
             if (latestPerPole.empty()) {
@@ -207,6 +208,14 @@ void GatewayApp::begin() {
             }
         },
         this);
+    configStore_.setShowLoraDiagCallback(
+        [](void* ctx) {
+            auto* self = static_cast<GatewayApp*>(ctx);
+            self->gatewayMesh_.syncSecurityKeyNow();
+            const GatewayRuntimeDiagSnapshot snap = self->buildDiagSnapshot();
+            Serial.println(formatGatewayLoraDiagLine(snap).c_str());
+        },
+        this);
     wifiManager_.begin();
     telegramServiceOk_ = telegramService_.begin();
 
@@ -215,6 +224,13 @@ void GatewayApp::begin() {
                   ota::OtaBootValidator::stateToString(bootState),
                   ota::OtaBootValidator::imageStateToString(otaManager_.bootValidator().initialImageState()));
     evaluateGatewayBootValidation();
+    if (!otaManager_.bootValidator().isLocalValidationComplete() ||
+        otaManager_.bootValidator().state() == ota::OtaBootState::LOCAL_HEALTH_FAILED ||
+        otaManager_.bootValidator().state() == ota::OtaBootState::ROLLBACK_FAILED ||
+        otaManager_.bootValidator().state() == ota::OtaBootState::ROLLBACK_REQUESTED) {
+        normalLoopActive_ = false;
+        gatewayMesh_.noteBootValidationHalted();
+    }
 
     const bool localHwHealthy = configStoreOk_ && poleRegistryOk_ && loraRadio_.isReady() &&
                                 gatewayMesh_.isOperational() && telegramServiceOk_;
@@ -245,7 +261,7 @@ void GatewayApp::begin() {
                   poleRegistryOk_ ? "OK" : "FAIL",
                   configStoreOk_ ? "OK" : "FAIL",
                   telegramServiceOk_ ? "OK" : "FAIL");
-    Serial.println("[Gateway] Serial CLI ready at 115200 baud (send SHOW_CONFIG or SHOW_RELAY_DIAG; line ending: Newline or Both NL & CR).");
+    Serial.println("[Gateway] Serial CLI ready at 115200 baud (send SHOW_CONFIG, SHOW_RELAY_DIAG, or SHOW_LORA_DIAG; line ending: Newline or Both NL & CR).");
 }
 
 GatewayRuntimeDiagSnapshot GatewayApp::buildDiagSnapshot() const {
@@ -319,6 +335,42 @@ GatewayRuntimeDiagSnapshot GatewayApp::buildDiagSnapshot() const {
     snap.ackRxCount          = gatewayMesh_.ackRxCount();
     snap.ackAuthFailCount    = gatewayMesh_.ackAuthFailCount();
     snap.ackUnmatchedCount   = gatewayMesh_.unmatchedAckCount();
+
+    snap.normalLoopActive        = normalLoopActive_;
+    snap.meshPollCount           = gatewayMesh_.meshPollCount();
+    const auto& rf               = lora::kActiveRadioConfig;
+    snap.radioFrequencyHz        = rf.frequencyHz;
+    snap.radioSpreadingFactor    = rf.spreadingFactor;
+    snap.radioBandwidthHz        = rf.signalBandwidth;
+    snap.radioCodingRateDenom    = rf.codingRateDenom;
+    snap.radioPreambleSymbols    = rf.preambleSymbols;
+    snap.radioCrcEnabled         = rf.crcEnabled;
+    snap.radioTxPowerDbm         = rf.txPowerDbm;
+    snap.radioSyncWord           = rf.syncWord;
+    snap.radioImplicitHeader     = rf.implicitHeader;
+    const auto& pins             = loraRadio_.resolvedPins();
+    snap.pinNss                  = pins.nss;
+    snap.pinRst                  = pins.rst;
+    snap.pinDio0                 = pins.dio0;
+    snap.pinSck                  = pins.sck;
+    snap.pinMiso                 = pins.miso;
+    snap.pinMosi                 = pins.mosi;
+    snap.beaconAttemptCount      = gatewayMesh_.beaconAttemptCount();
+    snap.beaconEncodeOkCount     = gatewayMesh_.beaconEncodeOkCount();
+    snap.beaconTxFailCount       = gatewayMesh_.beaconTxFailCount();
+    snap.beaconBlockedPacerCount = gatewayMesh_.beaconBlockedPacerCount();
+    snap.beaconLastSeq           = gatewayMesh_.beaconLastSeq();
+    snap.beaconSchedulerState    = gatewayMesh_.beaconSchedulerStateStr();
+    snap.beaconLastTxResult      = gatewayMesh_.beaconLastTxResultStr();
+    snap.beaconLastTxMs          = gatewayMesh_.beaconLastTxMs();
+    snap.meshTxCount             = gatewayMesh_.txPacketCount();
+    snap.meshRxCount             = gatewayMesh_.rxPacketCount();
+    snap.packetDecodeOkCount     = gatewayMesh_.packetDecodeOkCount();
+    snap.packetDecodeFailCount   = gatewayMesh_.packetDecodeFailCount();
+    snap.lastFailureReason       = gatewayMesh_.lastFailureReason();
+    snap.lastRadioTxDetail       = loraRadio_.isReady()
+        ? gatewayMesh_.lastRadioTxDetail()
+        : std::string(loraRadio_.statusSummary().c_str());
     return snap;
 }
 
@@ -625,6 +677,8 @@ void GatewayApp::loop() {
     };
     hooks.onBootHalted = [](ota::OtaBootState st, const std::string& reason, void* ctx) {
         auto* self = static_cast<LoopRunCtx*>(ctx)->app;
+        self->normalLoopActive_ = false;
+        self->gatewayMesh_.noteBootValidationHalted();
         if (!self->bootFailureLogged_ &&
             (st == ota::OtaBootState::ROLLBACK_FAILED ||
              st == ota::OtaBootState::LOCAL_HEALTH_FAILED ||
@@ -645,6 +699,7 @@ void GatewayApp::loop() {
 }
 
 void GatewayApp::runNormalLoopServices(uint32_t startUs) {
+    normalLoopActive_ = true;
     wifiManager_.poll();
     processPendingTelegramActions();
     gatewayMesh_.poll();
@@ -661,7 +716,7 @@ void GatewayApp::runNormalLoopServices(uint32_t startUs) {
         const char* loraStateStr = loraRadio_.isReady()
             ? "READY"
             : (loraRadio_.status() == LoraInitStatus::PIN_CONFLICT ? "PIN_CONFLICT" : "INIT_FAILED");
-        Serial.printf("[Health] wifi=%s tg_verified=%s lora=%s sec_ready=%s beacon_tx=%lu disc_rx=%lu disc_fail=%lu "
+        Serial.printf("[Health] wifi=%s tg_verified=%s lora=%s sec_ready=%s beacon_tx=%lu beacon_fail=%lu disc_rx=%lu disc_fail=%lu "
                       "new_pending=%lu reg_persist_fail=%lu tg_notice_ok=%lu tg_notice_fail=%lu "
                       "cmd_tx=%lu cmd_retry=%lu ack_rx=%lu ack_auth_fail=%lu ack_unmatched=%lu cmd_timeout=%lu "
                       "mesh_rx=%lu mesh_tx=%lu max_core1_loop=%lu us tg_poll=%lu ms heap=%lu\n",
@@ -670,6 +725,7 @@ void GatewayApp::runNormalLoopServices(uint32_t startUs) {
                       loraStateStr,
                       gatewayMesh_.isSecurityReady() ? "YES" : "NO",
                       static_cast<unsigned long>(gatewayMesh_.beaconTxCount()),
+                      static_cast<unsigned long>(gatewayMesh_.beaconTxFailCount()),
                       static_cast<unsigned long>(gatewayMesh_.discoveryRxCount()),
                       static_cast<unsigned long>(gatewayMesh_.discoveryDecodeFailCount()),
                       static_cast<unsigned long>(gatewayMesh_.registryNewPendingCount()),

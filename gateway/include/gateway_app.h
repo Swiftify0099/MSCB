@@ -90,6 +90,7 @@ private:
     bool     poleRegistryOk_ = false;
     bool     telegramServiceOk_ = false;
     bool     bootFailureLogged_ = false;
+    bool     normalLoopActive_  = false;
 
     void evaluateGatewayBootValidation();
     void processPendingTelegramActions();

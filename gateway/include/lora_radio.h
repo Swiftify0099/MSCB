@@ -42,11 +42,14 @@ public:
     LoraInitStatus status() const { return status_; }
     bool isReady() const { return status_ == LoraInitStatus::READY; }
     const hardware::LoraPinValidationReport& pinReport() const { return pinReport_; }
+    const hardware::LoraPinAssignment& resolvedPins() const { return hardware::kGatewayLoraPins; }
+    const char* lastTxDetail() const { return lastTxDetail_; }
     String statusSummary() const;
 
 private:
     LoraInitStatus status_ = LoraInitStatus::UNINITIALIZED;
     hardware::LoraPinValidationReport pinReport_{};
+    char lastTxDetail_[40] = "NONE";
 };
 
 } // namespace mscb

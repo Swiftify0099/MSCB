@@ -67,6 +67,9 @@ uint32_t gLastDiscDeferLogMs = 0;
 uint32_t gLastSecRejectLogMs = 0;
 uint32_t gLastAckDiagLogMs = 0;
 uint32_t gLastRelayCmdDiagLogMs = 0;
+uint32_t gLastRxDecodeFailLogMs = 0;
+uint32_t gLastGwBeaconRejectLogMs = 0;
+uint32_t gLastLoggedBeaconRejectTotal = 0;
 uint32_t gLastDiagCmdId = 0;
 uint32_t gLastDiagSeq = 0;
 char     gLastDiagAuth[24] = "";
@@ -76,6 +79,30 @@ std::string gLoadedMeshKeyFingerprint = "NONE";
 bool gLoadedMeshKeyCorrupt = false;
 bool gRelayReadyAtBoot = false;
 std::string gSelfPoleIdHex = "UNINIT";
+
+mscb::pole::PoleLoraDiagContext buildPoleLoraDiagContext(uint32_t nowMs) {
+    const auto& pins = mscb::pole::kConfigurablePoleLoraPins;
+    const auto& rf   = mscb::lora::kActiveRadioConfig;
+    mscb::pole::PoleLoraDiagContext ctx;
+    ctx.loraInitialized   = gRadioReady;
+    ctx.pinNss            = pins.nss;
+    ctx.pinRst            = pins.rst;
+    ctx.pinDio0           = pins.dio0;
+    ctx.pinSck            = pins.sck;
+    ctx.pinMiso           = pins.miso;
+    ctx.pinMosi           = pins.mosi;
+    ctx.frequencyHz       = rf.frequencyHz;
+    ctx.spreadingFactor   = rf.spreadingFactor;
+    ctx.signalBandwidthHz = rf.signalBandwidth;
+    ctx.codingRateDenom   = rf.codingRateDenom;
+    ctx.preambleSymbols   = rf.preambleSymbols;
+    ctx.crcEnabled        = rf.crcEnabled;
+    ctx.txPowerDbm        = rf.txPowerDbm;
+    ctx.syncWord          = rf.syncWord;
+    ctx.implicitHeader    = rf.implicitHeader;
+    ctx.nowMs             = nowMs;
+    return ctx;
+}
 
 const char* selfIdStr() {
     return gSelfPoleIdHex.c_str();
@@ -773,6 +800,8 @@ void pollSerialProvisioning() {
                     static_cast<unsigned>(vm.status),
                     gNode->isTimeValid() ? "YES" : "NO");
 
+                Serial.println(mscb::pole::formatPoleLoraDiagLine(*gNode, buildPoleLoraDiagContext(millis())).c_str());
+
                 if (gSerialBuf == "SHOW_RELAY_DIAG") {
                     const auto& tr = gNode->lastRelayCmdDiag();
                     Serial.printf(
@@ -814,8 +843,10 @@ void pollSerialProvisioning() {
                                   mscb::mesh::formatNodeId(gNode->selfId()).c_str(),
                                   hint);
                 }
+            } else if (gSerialBuf == "SHOW_LORA_DIAG" && gNode) {
+                Serial.println(mscb::pole::formatPoleLoraDiagLine(*gNode, buildPoleLoraDiagContext(millis())).c_str());
             } else if (!gSerialBuf.isEmpty()) {
-                Serial.printf("[Pole] id=%s Commands: SET_MESH_KEY <32hex>, SET_RELAY_POLARITY ACTIVE_LOW|ACTIVE_HIGH, SHOW_CONFIG, SHOW_RELAY_DIAG\n",
+                Serial.printf("[Pole] id=%s Commands: SET_MESH_KEY <32hex>, SET_RELAY_POLARITY ACTIVE_LOW|ACTIVE_HIGH, SHOW_CONFIG, SHOW_RELAY_DIAG, SHOW_LORA_DIAG\n",
                               selfIdStr());
             }
             gSerialBuf.clear();
@@ -1042,12 +1073,6 @@ void loop() {
 
     const uint32_t now = millis();
 
-    // Sample ZMPT101B AC voltage periodically (every 5s)
-    if (gLastVoltageSampleMs == 0 || (now - gLastVoltageSampleMs >= 5000)) {
-        gLastVoltageSampleMs = now;
-        gNode->voltageSensor().sampleHardware(now);
-    }
-
     int packetSize = LoRa.parsePacket();
     while (packetSize > 0) {
         uint8_t buf[255];
@@ -1061,11 +1086,38 @@ void loop() {
         const int16_t rssi = static_cast<int16_t>(LoRa.packetRssi());
         const float snr    = LoRa.packetSnr();
 
-        mscb::mesh::MeshPacket pkt;
-        if (mscb::mesh::decodePacket(buf, len, pkt)) {
-            gNode->onReceivePacket(pkt, rssi, snr, now);
+        if (!gNode->ingestRawFrame(buf, len, rssi, snr, now)) {
+            if (gLastRxDecodeFailLogMs == 0 || (now - gLastRxDecodeFailLogMs >= 5000UL)) {
+                gLastRxDecodeFailLogMs = now;
+                Serial.printf("[PoleLoRa] id=%s WARNING: Raw RX frame decode failed (bytes=%u, rssi=%d, snr=%.2f, total_fail=%lu).\n",
+                              selfIdStr(),
+                              static_cast<unsigned>(len),
+                              static_cast<int>(rssi),
+                              static_cast<double>(snr),
+                              static_cast<unsigned long>(gNode->packetDecodeFailCount()));
+            }
+        }
+        const uint32_t rejectTotal =
+            gNode->gatewayBeaconRejectOriginCount() +
+            gNode->gatewayBeaconRejectNextHopCount() +
+            gNode->gatewayBeaconPayloadDecodeFailCount();
+        if (rejectTotal > gLastLoggedBeaconRejectTotal &&
+            (gLastGwBeaconRejectLogMs == 0 || (now - gLastGwBeaconRejectLogMs >= 5000UL))) {
+            gLastGwBeaconRejectLogMs = now;
+            gLastLoggedBeaconRejectTotal = rejectTotal;
+            Serial.printf("[PoleLoRa] id=%s WARNING: GATEWAY_BEACON rejected (origin=%lu, next_hop=%lu, payload_fail=%lu).\n",
+                          selfIdStr(),
+                          static_cast<unsigned long>(gNode->gatewayBeaconRejectOriginCount()),
+                          static_cast<unsigned long>(gNode->gatewayBeaconRejectNextHopCount()),
+                          static_cast<unsigned long>(gNode->gatewayBeaconPayloadDecodeFailCount()));
         }
         packetSize = LoRa.parsePacket();
+    }
+
+    // Sample ZMPT101B AC voltage periodically (every 5s) after draining pending LoRa RX frames
+    if (gLastVoltageSampleMs == 0 || (now - gLastVoltageSampleMs >= 5000)) {
+        gLastVoltageSampleMs = now;
+        gNode->voltageSensor().sampleHardware(now);
     }
 
     gNode->tick(now);
@@ -1139,12 +1191,15 @@ void loop() {
     if (now - gLastStatusMs >= 15000) {
         gLastStatusMs = now;
         const auto& vm = gNode->voltageSensor().latest();
-        Serial.printf("[Pole] id=%s parent=%s backup=%s hops=%u gw_rx=%lu disc_q=%lu route_rx=%lu "
+        Serial.printf("[Pole] id=%s parent=%s backup=%s hops=%u raw_rx=%lu dec_ok=%lu dec_fail=%lu gw_rx=%lu disc_q=%lu route_rx=%lu "
                       "relay=%u volt_st=%u volt=%.1fV hb=%lu time=%s\n",
                       mscb::mesh::formatNodeId(gNode->selfId()).c_str(),
                       gNode->hasParent() ? mscb::mesh::formatNodeId(gNode->primaryParentId()).c_str() : "NONE",
                       gNode->backupParentId() ? mscb::mesh::formatNodeId(gNode->backupParentId()).c_str() : "NONE",
                       static_cast<unsigned>(gNode->hopCount()),
+                      static_cast<unsigned long>(gNode->rawRxPacketCount()),
+                      static_cast<unsigned long>(gNode->packetDecodeOkCount()),
+                      static_cast<unsigned long>(gNode->packetDecodeFailCount()),
                       static_cast<unsigned long>(gNode->gatewayBeaconRxCount()),
                       static_cast<unsigned long>(gNode->discoveryQueuedCount()),
                       static_cast<unsigned long>(gNode->routeAssignRxCount()),

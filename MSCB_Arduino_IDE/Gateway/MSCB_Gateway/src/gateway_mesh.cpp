@@ -69,7 +69,7 @@ void GatewayMesh::setCommandIdStore(ICommandIdStore* store) {
 
 void GatewayMesh::begin() {
     noticeQueue_ = xQueueCreate(16, sizeof(MeshAdminNotice));
-    lastBeaconMs_ = 0;
+    beaconScheduler_.reset();
     dedup_.clear();
 
     syncSecurityKey();
@@ -164,6 +164,8 @@ bool GatewayMesh::transmitPacket(const mesh::MeshPacket& pkt) {
 }
 
 void GatewayMesh::sendGatewayBeacon() {
+    const uint32_t seq = beaconScheduler_.beginAttempt();
+
     mesh::MeshPacket pkt;
     pkt.msgType     = mesh::MeshMsgType::GATEWAY_BEACON;
     pkt.originId    = mesh::kGatewayNodeId;
@@ -174,14 +176,52 @@ void GatewayMesh::sendGatewayBeacon() {
     pkt.hopCount    = 0;
     pkt.maxHops     = 1;
 
-    mesh::GatewayBeaconPayload bp{++beaconSeq_};
-    if (mesh::encodeGatewayBeacon(bp, pkt.payload, sizeof(pkt.payload), pkt.payloadLen)) {
-        if (transmitPacket(pkt)) {
-            ++beaconTxCount_;
-            if (beaconTxCount_ == 1) {
-                Serial.printf("[Mesh] First GATEWAY_BEACON transmitted (seq=%lu, origin=GATEWAY, dest=BROADCAST).\n",
-                              static_cast<unsigned long>(bp.gatewaySeq));
-            }
+    mesh::GatewayBeaconPayload bp{seq};
+    if (!mesh::encodeGatewayBeacon(bp, pkt.payload, sizeof(pkt.payload), pkt.payloadLen)) {
+        const uint32_t failMs = millis();
+        beaconScheduler_.recordEncodeResult(false, failMs);
+        if (lastBeaconFailLogMs_ == 0 || (failMs - lastBeaconFailLogMs_ >= 5000UL)) {
+            lastBeaconFailLogMs_ = failMs;
+            Serial.printf("[Mesh] ERROR: GATEWAY_BEACON payload encode failed (seq=%lu).\n",
+                          static_cast<unsigned long>(seq));
+        }
+        return;
+    }
+
+    uint8_t wire[mesh::kMaxPacketBytes];
+    size_t wireLen = 0;
+    if (!mesh::encodePacket(pkt, wire, sizeof(wire), wireLen)) {
+        const uint32_t failMs = millis();
+        beaconScheduler_.recordEncodeResult(false, failMs);
+        if (lastBeaconFailLogMs_ == 0 || (failMs - lastBeaconFailLogMs_ >= 5000UL)) {
+            lastBeaconFailLogMs_ = failMs;
+            Serial.printf("[Mesh] ERROR: GATEWAY_BEACON packet encode failed (seq=%lu).\n",
+                          static_cast<unsigned long>(seq));
+        }
+        return;
+    }
+
+    beaconScheduler_.recordEncodeResult(true, millis());
+
+    const bool sent = radio_.sendFrame(wire, wireLen);
+    const uint32_t txDoneMs = millis();
+    if (sent) {
+        ++txCount_;
+        txPacer_.onRadioTxComplete(wireLen, txDoneMs);
+        beaconScheduler_.recordTxResult(true, txDoneMs, "OK");
+        if (beaconScheduler_.txOkCount() == 1) {
+            Serial.printf("[Mesh] First GATEWAY_BEACON local TX succeeded (seq=%lu, bytes=%lu, origin=GATEWAY, dest=BROADCAST).\n",
+                          static_cast<unsigned long>(seq),
+                          static_cast<unsigned long>(wireLen));
+        }
+    } else {
+        beaconScheduler_.recordTxResult(false, txDoneMs, radio_.lastTxDetail());
+        if (lastBeaconFailLogMs_ == 0 || (txDoneMs - lastBeaconFailLogMs_ >= 5000UL)) {
+            lastBeaconFailLogMs_ = txDoneMs;
+            Serial.printf("[Mesh] ERROR: GATEWAY_BEACON LoRa TX failed (seq=%lu, detail=%s, tx_fail=%lu).\n",
+                          static_cast<unsigned long>(seq),
+                          radio_.lastTxDetail(),
+                          static_cast<unsigned long>(beaconScheduler_.txFailCount()));
         }
     }
 }
@@ -1318,6 +1358,7 @@ void GatewayMesh::handleIncomingPacket(const mesh::MeshPacket& pkt, int rxRssi, 
 }
 
 void GatewayMesh::poll() {
+    ++meshPollCount_;
     syncSecurityKey();
 
     const uint32_t now = millis();
@@ -1393,6 +1434,7 @@ void GatewayMesh::poll() {
     }
 
     if (!radio_.isReady()) {
+        (void)beaconScheduler_.evaluatePollDecision(false, false, now);
         return;
     }
 
@@ -1402,15 +1444,27 @@ void GatewayMesh::poll() {
         mesh::MeshPacket pkt;
         if (mesh::decodePacket(frame.data, frame.len, pkt)) {
             ++rxCount_;
+            ++packetDecodeOkCount_;
             handleIncomingPacket(pkt, frame.rssi, frame.snr);
+        } else {
+            ++packetDecodeFailCount_;
+            const uint32_t decFailMs = millis();
+            if (lastRxDecodeFailLogMs_ == 0 || (decFailMs - lastRxDecodeFailLogMs_ >= 5000UL)) {
+                lastRxDecodeFailLogMs_ = decFailMs;
+                Serial.printf("[Mesh] WARNING: RX frame decode failed (bytes=%lu, rssi=%d, snr=%.2f, total_fail=%lu).\n",
+                              static_cast<unsigned long>(frame.len),
+                              frame.rssi,
+                              static_cast<double>(frame.snr),
+                              static_cast<unsigned long>(packetDecodeFailCount_));
+            }
         }
     }
 
-    if (txPacer_.canTransmitRadio(millis())) {
-        if (lastBeaconMs_ == 0 || (now - lastBeaconMs_ >= kGatewayBeaconIntervalMs)) {
-            lastBeaconMs_ = now;
-            sendGatewayBeacon();
-        }
+    const uint32_t beaconCheckMs = millis();
+    if (beaconScheduler_.evaluatePollDecision(radio_.isReady(),
+                                              txPacer_.canTransmitRadio(beaconCheckMs),
+                                              beaconCheckMs)) {
+        sendGatewayBeacon();
     }
 
     if (txPacer_.canTransmitRadio(millis())) {

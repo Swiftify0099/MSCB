@@ -209,6 +209,7 @@ void SerialLineParser::reset() {
 std::string classifySerialCommandVerb(const std::string& trimmedLine) {
     if (trimmedLine == "SHOW_CONFIG") return "SHOW_CONFIG";
     if (trimmedLine == "SHOW_RELAY_DIAG") return "SHOW_RELAY_DIAG";
+    if (trimmedLine == "SHOW_LORA_DIAG") return "SHOW_LORA_DIAG";
     if (startsWithPrefix(trimmedLine, "SET_WIFI ") || trimmedLine == "SET_WIFI") return "SET_WIFI";
     if (startsWithPrefix(trimmedLine, "SET_TOKEN ") || trimmedLine == "SET_TOKEN") return "SET_TOKEN";
     if (startsWithPrefix(trimmedLine, "SET_ADMIN ") || trimmedLine == "SET_ADMIN") return "SET_ADMIN";
@@ -319,6 +320,186 @@ std::string formatGatewayMeshDiagLine(const GatewayRuntimeDiagSnapshot& snap) {
     return std::string(buf);
 }
 
+const char* gatewayBeaconStageToString(GatewayBeaconStage stage) {
+    switch (stage) {
+        case GatewayBeaconStage::NOT_SCHEDULED:
+            return "NOT_SCHEDULED";
+        case GatewayBeaconStage::BLOCKED_BOOT_VALIDATION:
+            return "BLOCKED_BOOT_VALIDATION";
+        case GatewayBeaconStage::RADIO_NOT_READY:
+            return "RADIO_NOT_READY";
+        case GatewayBeaconStage::BLOCKED_TX_PACER:
+            return "BLOCKED_TX_PACER";
+        case GatewayBeaconStage::PACKET_ENCODE_FAILED:
+            return "PACKET_ENCODE_FAILED";
+        case GatewayBeaconStage::LORA_TX_FAILED:
+            return "LORA_TX_FAILED";
+        case GatewayBeaconStage::LOCAL_TX_SUCCEEDED:
+            return "LOCAL_TX_SUCCEEDED";
+        default:
+            return "UNKNOWN";
+    }
+}
+
+GatewayBeaconScheduler::GatewayBeaconScheduler(uint32_t intervalMs,
+                                               uint32_t retryAfterFailMs)
+    : intervalMs_(intervalMs > 0 ? intervalMs : kDefaultIntervalMs),
+      retryAfterFailMs_(retryAfterFailMs) {}
+
+void GatewayBeaconScheduler::reset() {
+    const uint32_t iv = intervalMs_;
+    const uint32_t rt = retryAfterFailMs_;
+    *this = GatewayBeaconScheduler(iv, rt);
+}
+
+void GatewayBeaconScheduler::noteBootValidationBlocked() {
+    currentState_ = GatewayBeaconStage::BLOCKED_BOOT_VALIDATION;
+    if (attemptCount_ == 0) {
+        lastTxResult_ = GatewayBeaconStage::BLOCKED_BOOT_VALIDATION;
+    }
+    lastFailureReason_ = "BLOCKED_BOOT_VALIDATION";
+}
+
+bool GatewayBeaconScheduler::isDue(uint32_t nowMs) const {
+    if (lastAttemptFailed_ && hasLastFail_ && (nowMs - lastFailMs_) < retryAfterFailMs_) {
+        return false;
+    }
+    if (!hasLastSuccess_) {
+        return true;
+    }
+    return (nowMs - lastSuccessMs_) >= intervalMs_;
+}
+
+bool GatewayBeaconScheduler::evaluatePollDecision(bool radioReady,
+                                                  bool pacerAllowed,
+                                                  uint32_t nowMs) {
+    if (!radioReady) {
+        ++blockedRadioCount_;
+        currentState_ = GatewayBeaconStage::RADIO_NOT_READY;
+        if (attemptCount_ == 0) {
+            lastTxResult_ = GatewayBeaconStage::RADIO_NOT_READY;
+        }
+        lastFailureReason_ = "RADIO_NOT_READY";
+        return false;
+    }
+    if (!isDue(nowMs)) {
+        currentState_ = GatewayBeaconStage::NOT_SCHEDULED;
+        return false;
+    }
+    if (!pacerAllowed) {
+        ++blockedPacerCount_;
+        currentState_ = GatewayBeaconStage::BLOCKED_TX_PACER;
+        if (attemptCount_ == 0) {
+            lastTxResult_ = GatewayBeaconStage::BLOCKED_TX_PACER;
+        }
+        lastFailureReason_ = "BLOCKED_TX_PACER";
+        return false;
+    }
+    return true;
+}
+
+uint32_t GatewayBeaconScheduler::beginAttempt() {
+    ++attemptCount_;
+    ++beaconSeq_;
+    lastSeq_ = beaconSeq_;
+    return lastSeq_;
+}
+
+void GatewayBeaconScheduler::recordEncodeResult(bool encodeOk, uint32_t nowMs) {
+    if (encodeOk) {
+        ++encodeOkCount_;
+        return;
+    }
+    ++encodeFailCount_;
+    ++txFailCount_;
+    hasLastFail_ = true;
+    lastFailMs_ = nowMs;
+    lastAttemptFailed_ = true;
+    lastTxAttemptMs_ = nowMs;
+    currentState_ = GatewayBeaconStage::PACKET_ENCODE_FAILED;
+    lastTxResult_ = GatewayBeaconStage::PACKET_ENCODE_FAILED;
+    lastFailureReason_ = "PACKET_ENCODE_FAILED";
+    lastHardFailureReason_ = "PACKET_ENCODE_FAILED";
+    lastRadioTxDetail_ = "PACKET_ENCODE_FAILED";
+}
+
+void GatewayBeaconScheduler::recordTxResult(bool txOk,
+                                            uint32_t nowMs,
+                                            const char* txFailDetail) {
+    lastTxAttemptMs_ = nowMs;
+    if (txOk) {
+        ++txOkCount_;
+        hasLastSuccess_ = true;
+        lastSuccessMs_ = nowMs;
+        lastAttemptFailed_ = false;
+        currentState_ = GatewayBeaconStage::LOCAL_TX_SUCCEEDED;
+        lastTxResult_ = GatewayBeaconStage::LOCAL_TX_SUCCEEDED;
+        lastRadioTxDetail_ = "OK";
+        lastFailureReason_ = (txFailCount_ == 0) ? "NONE" : lastHardFailureReason_;
+    } else {
+        ++txFailCount_;
+        hasLastFail_ = true;
+        lastFailMs_ = nowMs;
+        lastAttemptFailed_ = true;
+        currentState_ = GatewayBeaconStage::LORA_TX_FAILED;
+        lastTxResult_ = GatewayBeaconStage::LORA_TX_FAILED;
+        lastFailureReason_ = "LORA_TX_FAILED";
+        lastHardFailureReason_ = "LORA_TX_FAILED";
+        lastRadioTxDetail_ = (txFailDetail && txFailDetail[0] != '\0') ? txFailDetail : "LORA_TX_FAILED";
+    }
+}
+
+std::string formatGatewayLoraDiagLine(const GatewayRuntimeDiagSnapshot& snap) {
+    char buf[960];
+    std::snprintf(buf,
+                  sizeof(buf),
+                  "[GatewayLoraDiag] gateway_lora_ready=%s gateway_boot_state=%s gateway_normal_loop_active=%s "
+                  "gateway_mesh_poll_count=%lu gateway_pins=NSS:%d,RST:%d,DIO0:%d,SCK:%d,MISO:%d,MOSI:%d "
+                  "gateway_radio_frequency_hz=%ld gateway_radio_sf=%u gateway_radio_bw_hz=%ld "
+                  "gateway_radio_cr=4/%u gateway_radio_preamble=%u gateway_radio_crc=%s gateway_radio_tx_dbm=%u "
+                  "gateway_radio_sync_word=0x%02X gateway_radio_header=%s "
+                  "beacon_scheduler_state=%s beacon_attempt_count=%lu beacon_encode_ok=%lu "
+                  "beacon_tx_ok=%lu beacon_tx_fail=%lu beacon_pacer_blocked=%lu beacon_last_seq=%lu "
+                  "beacon_last_tx_result=%s beacon_last_tx_ms=%lu "
+                  "mesh_tx_count=%lu mesh_rx_count=%lu packet_decode_ok=%lu packet_decode_fail=%lu "
+                  "last_failure_reason=%s radio_tx_detail=%s",
+                  snap.loraReady ? "YES" : "NO",
+                  snap.localHealthState.empty() ? "UNKNOWN" : snap.localHealthState.c_str(),
+                  snap.normalLoopActive ? "YES" : "NO",
+                  static_cast<unsigned long>(snap.meshPollCount),
+                  static_cast<int>(snap.pinNss),
+                  static_cast<int>(snap.pinRst),
+                  static_cast<int>(snap.pinDio0),
+                  static_cast<int>(snap.pinSck),
+                  static_cast<int>(snap.pinMiso),
+                  static_cast<int>(snap.pinMosi),
+                  snap.radioFrequencyHz,
+                  static_cast<unsigned>(snap.radioSpreadingFactor),
+                  snap.radioBandwidthHz,
+                  static_cast<unsigned>(snap.radioCodingRateDenom),
+                  static_cast<unsigned>(snap.radioPreambleSymbols),
+                  snap.radioCrcEnabled ? "ON" : "OFF",
+                  static_cast<unsigned>(snap.radioTxPowerDbm),
+                  static_cast<unsigned>(snap.radioSyncWord),
+                  snap.radioImplicitHeader ? "IMPLICIT" : "EXPLICIT",
+                  snap.beaconSchedulerState.empty() ? "NOT_SCHEDULED" : snap.beaconSchedulerState.c_str(),
+                  static_cast<unsigned long>(snap.beaconAttemptCount),
+                  static_cast<unsigned long>(snap.beaconEncodeOkCount),
+                  static_cast<unsigned long>(snap.beaconTxCount),
+                  static_cast<unsigned long>(snap.beaconTxFailCount),
+                  static_cast<unsigned long>(snap.beaconBlockedPacerCount),
+                  static_cast<unsigned long>(snap.beaconLastSeq),
+                  snap.beaconLastTxResult.empty() ? "NOT_SCHEDULED" : snap.beaconLastTxResult.c_str(),
+                  static_cast<unsigned long>(snap.beaconLastTxMs),
+                  static_cast<unsigned long>(snap.meshTxCount),
+                  static_cast<unsigned long>(snap.meshRxCount),
+                  static_cast<unsigned long>(snap.packetDecodeOkCount),
+                  static_cast<unsigned long>(snap.packetDecodeFailCount),
+                  snap.lastFailureReason.empty() ? "NONE" : snap.lastFailureReason.c_str(),
+                  snap.lastRadioTxDetail.empty() ? "NONE" : snap.lastRadioTxDetail.c_str());
+    return std::string(buf);
+}
+
 std::string formatGatewayCmdLine(uint64_t targetPoleId,
                                  uint32_t commandId,
                                  uint32_t seq,
@@ -408,11 +589,22 @@ void GatewaySerialConsole::dispatchLine(const std::string& trimmedLine) {
         return;
     }
 
+    if (trimmed == "SHOW_LORA_DIAG") {
+        if (showLoraDiagCb_) {
+            showLoraDiagCb_(showLoraDiagCtx_);
+        } else if (showConfigDiagCb_) {
+            showConfigDiagCb_(showConfigDiagCtx_);
+        } else {
+            emitLine("[GatewayLoraDiag] Diagnostic callback unavailable.");
+        }
+        return;
+    }
+
     if (extraHandler_ && extraHandler_(trimmed, extraHandlerCtx_)) {
         return;
     }
 
-    emitLine("[Provision] Commands: SET_WIFI <ssid>|<pass>, SET_TOKEN <token>, SET_ADMIN <chat_id>, SET_MESH_KEY <32hex>, SET_GWID <id>, SHOW_CONFIG, SHOW_RELAY_DIAG");
+    emitLine("[Provision] Commands: SET_WIFI <ssid>|<pass>, SET_TOKEN <token>, SET_ADMIN <chat_id>, SET_MESH_KEY <32hex>, SET_GWID <id>, SHOW_CONFIG, SHOW_RELAY_DIAG, SHOW_LORA_DIAG");
 }
 
 #if !defined(MSCB_NATIVE_TEST)
