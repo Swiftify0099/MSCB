@@ -185,6 +185,10 @@ public:
     uint32_t discoveryRxCount() const { return rxStats_.discoveryRxCount; }
     uint32_t discoveryAcceptedCount() const { return rxStats_.discoveryAcceptedCount; }
     uint32_t discoveryRejectedCount() const { return rxStats_.discoveryRejectedCount; }
+    uint32_t discoveryNewPendingCount() const { return rxStats_.discoveryNewPendingCount; }
+    uint32_t discoveryUpdatedPendingCount() const { return rxStats_.discoveryUpdatedPendingCount; }
+    uint32_t discoveryUpdatedActiveCount() const { return rxStats_.discoveryUpdatedActiveCount; }
+    uint32_t discoveryRedetectedDeletedCount() const { return rxStats_.discoveryRedetectedDeletedCount; }
     uint32_t registryUpdateOkCount() const { return rxStats_.registryUpdateOkCount; }
     uint32_t registryUpdateFailCount() const { return rxStats_.registryUpdateFailCount; }
     bool hasLastDiscovery() const { return rxStats_.hasLastDiscovery; }

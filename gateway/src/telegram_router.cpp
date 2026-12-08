@@ -538,26 +538,31 @@ RouterOutput TelegramRouter::buildActiveDetail(uint64_t poleId,
                   static_cast<unsigned>(rec->schedule.offHour),
                   static_cast<unsigned>(rec->schedule.offMinute));
 
-    char routeStr[96];
+    char routeStr[112];
     if (PoleRegistry::isOperationalForRelay(*rec)) {
-        std::snprintf(routeStr, sizeof(routeStr), "Confirmed ACTIVE by destination Pole");
+        std::snprintf(routeStr, sizeof(routeStr), "ACTIVE (Route Confirmed via ROUTE_ASSIGN_ACK)");
     } else {
         std::snprintf(routeStr,
                       sizeof(routeStr),
-                      "Gateway Saved ONLY (%s; awaiting ROUTE_ASSIGN_ACK)",
+                      "ACTIVE (Gateway Saved ONLY - %s; awaiting ROUTE_ASSIGN_ACK)",
                       PoleRegistry::routeAssignStatusToString(rec->routeAssignStatus));
     }
 
-    char buf[2048];
+    const char* relayOutStr =
+        (rec->confirmedRelayState == 1) ? "ON"
+        : ((rec->confirmedRelayState == 0) ? "OFF" : "UNCONFIRMED");
+    const std::string relayReasonStr = PoleRegistry::describeRelayStatusReason(*rec);
+
+    char buf[2176];
     std::snprintf(buf, sizeof(buf),
                   "Pole Monitoring & Control: %s\n"
                   "Pole ID: %s\n"
-                  "Status: %s\n"
-                  "Route State: %s\n"
+                  "Registration / Route: %s\n"
+                  "Connection Status: %s (%s, %u hop%s)\n"
                   "Location: %s\n"
-                  "Connection: %s (%u hop%s)\n"
                   "Parent Pole: %s\n"
                   "Relay Output: %s (Last SEQ: %lu)\n"
+                  "Relay Reason: %s\n"
                   "Three-Phase Voltage (ZMPT101B):\n"
                   "  %s\n"
                   "  %s\n"
@@ -568,15 +573,16 @@ RouterOutput TelegramRouter::buildActiveDetail(uint64_t poleId,
                   "Descendants (%u): %s",
                   rec->name.c_str(),
                   mesh::formatNodeId(rec->poleId).c_str(),
-                  onlineStr,
                   routeStr,
-                  rec->location.c_str(),
+                  onlineStr,
                   isDirect ? "Direct" : "Indirect",
                   static_cast<unsigned>(rec->hopCount),
                   rec->hopCount == 1 ? "" : "s",
+                  rec->location.c_str(),
                   describePoleLabel(ctx, rec->parentId).c_str(),
-                  relayStateTag(rec->confirmedRelayState),
+                  relayOutStr,
                   static_cast<unsigned long>(rec->lastCmdSeq),
+                  relayReasonStr.c_str(),
                   phaseRLine,
                   phaseYLine,
                   phaseBLine,

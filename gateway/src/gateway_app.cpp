@@ -124,6 +124,7 @@ void GatewayApp::begin() {
             Serial.println(formatGatewayConfigLine(snap).c_str());
             Serial.println(formatGatewayMeshDiagLine(snap).c_str());
             Serial.println(formatGatewayLoraDiagLine(snap).c_str());
+            Serial.println(formatGatewayDiscoveryDiagLine(snap).c_str());
             Serial.println(formatGatewayRouteDiagLine(snap).c_str());
             Serial.println(formatGatewayTelegramDiagLine(snap).c_str());
             const auto routeDiags = self->gatewayMesh_.snapshotPoleRouteDiags();
@@ -296,6 +297,7 @@ void GatewayApp::begin() {
             self->gatewayMesh_.syncSecurityKeyNow();
             const GatewayRuntimeDiagSnapshot snap = self->buildDiagSnapshot();
             Serial.println(formatGatewayLoraDiagLine(snap).c_str());
+            Serial.println(formatGatewayDiscoveryDiagLine(snap).c_str());
             Serial.println(formatGatewayRouteDiagLine(snap).c_str());
             Serial.println(formatGatewayTelegramDiagLine(snap).c_str());
         },
@@ -516,8 +518,13 @@ GatewayRuntimeDiagSnapshot GatewayApp::buildDiagSnapshot() const {
     snap.rawRxPacketCount                    = gatewayMesh_.rawRxPacketCount();
     snap.rawRxByteCount                      = gatewayMesh_.rawRxByteCount();
     snap.protocolRejectionCount              = gatewayMesh_.protocolRejectionCount();
+    snap.discoveryRxCount                    = gatewayMesh_.discoveryRxCount();
     snap.discoveryAcceptedCount              = gatewayMesh_.discoveryAcceptedCount();
     snap.discoveryRejectedCount              = gatewayMesh_.discoveryRejectedCount();
+    snap.discoveryNewPendingCount            = gatewayMesh_.discoveryNewPendingCount();
+    snap.discoveryUpdatedPendingCount        = gatewayMesh_.discoveryUpdatedPendingCount();
+    snap.discoveryUpdatedActiveCount         = gatewayMesh_.discoveryUpdatedActiveCount();
+    snap.discoveryRedetectedDeletedCount     = gatewayMesh_.discoveryRedetectedDeletedCount();
     snap.registryUpdateOkCount               = gatewayMesh_.registryUpdateOkCount();
     snap.registryUpdateFailCount             = gatewayMesh_.registryUpdateFailCount();
     snap.hasLastDiscovery                    = gatewayMesh_.hasLastDiscovery();

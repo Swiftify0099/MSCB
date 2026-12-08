@@ -222,6 +222,10 @@ struct GatewayRuntimeDiagSnapshot {
     uint32_t    protocolRejectionCount = 0;
     uint32_t    discoveryAcceptedCount = 0;
     uint32_t    discoveryRejectedCount = 0;
+    uint32_t    discoveryNewPendingCount = 0;
+    uint32_t    discoveryUpdatedPendingCount = 0;
+    uint32_t    discoveryUpdatedActiveCount = 0;
+    uint32_t    discoveryRedetectedDeletedCount = 0;
     uint32_t    registryUpdateOkCount = 0;
     uint32_t    registryUpdateFailCount = 0;
     bool        hasLastDiscovery = false;
@@ -309,6 +313,7 @@ std::string formatProvisionConfigLine(const GatewayConfig& cfg);
 std::string formatGatewayConfigLine(const GatewayRuntimeDiagSnapshot& snap);
 std::string formatGatewayMeshDiagLine(const GatewayRuntimeDiagSnapshot& snap);
 std::string formatGatewayLoraDiagLine(const GatewayRuntimeDiagSnapshot& snap);
+std::string formatGatewayDiscoveryDiagLine(const GatewayRuntimeDiagSnapshot& snap);
 std::string formatGatewayRouteDiagLine(const GatewayRuntimeDiagSnapshot& snap);
 std::string formatGatewayTelegramDiagLine(const GatewayRuntimeDiagSnapshot& snap);
 std::string formatGatewayCmdLine(uint64_t targetPoleId,

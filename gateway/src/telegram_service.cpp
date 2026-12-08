@@ -168,17 +168,30 @@ bool TelegramService::deliverMeshNotice(const std::string& adminChatId,
                                         const MeshAdminNotice& notice) {
     char buf[640];
     if (notice.type == MeshNoticeType::NEW_PENDING_POLE) {
+        PoleRecord parentRec;
+        const std::string parentLabel = (notice.parentId == mesh::kGatewayNodeId)
+            ? std::string("GATEWAY")
+            : ((poleRegistry_.findCopy(notice.parentId, parentRec) && !parentRec.name.empty())
+                   ? (parentRec.name + " [" + mesh::formatNodeId(notice.parentId) + "]")
+                   : mesh::formatNodeId(notice.parentId));
+        char connBuf[48];
+        if (notice.hopCount <= 1 && notice.parentId == mesh::kGatewayNodeId) {
+            snprintf(connBuf, sizeof(connBuf), "Direct");
+        } else {
+            snprintf(connBuf, sizeof(connBuf), "Indirect (%u hop%s)",
+                     static_cast<unsigned>(notice.hopCount),
+                     notice.hopCount == 1 ? "" : "s");
+        }
         snprintf(buf, sizeof(buf),
-                 "New Pole Detected (Pending Registration)\n"
-                 "Hardware ID: %s\n"
-                 "Reachability: %s (%u hop%s)\n"
-                 "Recommended Parent: %s\n"
-                 "Link Score: %u/100 (RSSI %d dBm, SNR %.2f dB)",
+                 "New Pole Detected\n\n"
+                 "Pole ID: %s\n"
+                 "Status: PENDING REGISTRATION\n"
+                 "Parent: %s\n"
+                 "Connection: %s\n"
+                 "Link Quality: %u/100 (RSSI %d dBm, SNR %.2f dB)",
                  mesh::formatNodeId(notice.poleId).c_str(),
-                 notice.hopCount <= 1 ? "Direct" : "Indirect",
-                 static_cast<unsigned>(notice.hopCount),
-                 notice.hopCount == 1 ? "" : "s",
-                 mesh::formatNodeId(notice.parentId).c_str(),
+                 parentLabel.c_str(),
+                 connBuf,
                  static_cast<unsigned>(notice.linkScore),
                  static_cast<int>(notice.rssi),
                  static_cast<double>(notice.snrX4) / 4.0);
@@ -386,7 +399,13 @@ void TelegramService::ingestQueuedNotices(uint32_t nowMs, const std::string* off
                 poleRegistry_.recordRedetectNoticeResult(notice.poleId, false, *offlineReason);
             }
         }
-        dispatchCtrl_.enqueueMeshNotice(notice, nowMs);
+        if (!dispatchCtrl_.enqueueMeshNoticeChecked(notice, nowMs)) {
+            if (notice.type == MeshNoticeType::NEW_PENDING_POLE) {
+                poleRegistry_.markPendingNoticeQueued(notice.poleId, false, "DISPATCH_QUEUE_FULL");
+            } else if (notice.type == MeshNoticeType::REDETECTED_DELETED_POLE) {
+                poleRegistry_.markRedetectNoticeQueued(notice.poleId, false, "DISPATCH_QUEUE_FULL");
+            }
+        }
     }
     syncDiagCounters();
 }
@@ -506,6 +525,15 @@ void TelegramService::dispatchMeshNotices(const std::string& adminChatId, const 
             const uint8_t retryCap = keepIndef ? 250 : budget.maxNonCriticalRetries;
             dispatchCtrl_.reportMeshNoticeOutcome(item, ok, doneMs, retryCap);
             if (!ok) {
+                if ((item.attempts + 1) >= retryCap) {
+                    if (item.notice.type == MeshNoticeType::NEW_PENDING_POLE) {
+                        poleRegistry_.markPendingNoticeQueued(
+                            item.notice.poleId, false, "DISPATCH_RETRY_CAP_REARMED");
+                    } else if (item.notice.type == MeshNoticeType::REDETECTED_DELETED_POLE) {
+                        poleRegistry_.markRedetectNoticeQueued(
+                            item.notice.poleId, false, "DISPATCH_RETRY_CAP_REARMED");
+                    }
+                }
                 syncDiagCounters();
                 return false;
             }

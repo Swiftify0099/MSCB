@@ -641,6 +641,47 @@ std::string formatGatewayLoraDiagLine(const GatewayRuntimeDiagSnapshot& snap) {
     return std::string(buf);
 }
 
+std::string formatGatewayDiscoveryDiagLine(const GatewayRuntimeDiagSnapshot& snap) {
+    const std::string lastPoleStr = snap.hasLastDiscovery
+        ? mesh::formatNodeId(snap.lastDiscoveryPoleId)
+        : "NONE";
+    char buf[640];
+    std::snprintf(buf,
+                  sizeof(buf),
+                  "[GatewayDiscovery]\n"
+                  "raw_rx=%lu\n"
+                  "decode_ok=%lu\n"
+                  "decode_fail=%lu\n"
+                  "protocol_rejected=%lu\n"
+                  "discovery_rx=%lu\n"
+                  "discovery_accepted=%lu\n"
+                  "discovery_rejected=%lu\n"
+                  "new_pending=%lu\n"
+                  "updated_pending=%lu\n"
+                  "updated_active=%lu\n"
+                  "redetected_deleted=%lu\n"
+                  "registry_persist_ok=%lu\n"
+                  "registry_persist_fail=%lu\n"
+                  "last_pole_id=%s\n"
+                  "last_rejection_reason=%s",
+                  static_cast<unsigned long>(snap.rawRxPacketCount),
+                  static_cast<unsigned long>(snap.packetDecodeOkCount),
+                  static_cast<unsigned long>(snap.packetDecodeFailCount),
+                  static_cast<unsigned long>(snap.protocolRejectionCount),
+                  static_cast<unsigned long>(snap.discoveryRxCount),
+                  static_cast<unsigned long>(snap.discoveryAcceptedCount),
+                  static_cast<unsigned long>(snap.discoveryRejectedCount),
+                  static_cast<unsigned long>(snap.discoveryNewPendingCount),
+                  static_cast<unsigned long>(snap.discoveryUpdatedPendingCount),
+                  static_cast<unsigned long>(snap.discoveryUpdatedActiveCount),
+                  static_cast<unsigned long>(snap.discoveryRedetectedDeletedCount),
+                  static_cast<unsigned long>(snap.registryUpdateOkCount),
+                  static_cast<unsigned long>(snap.registryUpdateFailCount),
+                  lastPoleStr.c_str(),
+                  snap.lastRejectionReason.empty() ? "NONE" : snap.lastRejectionReason.c_str());
+    return std::string(buf);
+}
+
 std::string formatGatewayRouteDiagLine(const GatewayRuntimeDiagSnapshot& snap) {
     char buf[1024];
     std::snprintf(buf,

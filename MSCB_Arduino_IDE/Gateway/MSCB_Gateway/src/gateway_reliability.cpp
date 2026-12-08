@@ -1610,6 +1610,14 @@ bool processGatewayDiscoveryReport(const mesh::MeshPacket& pkt,
         return false;
     }
 
+    switch (outOutcome) {
+        case DiscoveryOutcome::NEW_PENDING:        ++stats.discoveryNewPendingCount; break;
+        case DiscoveryOutcome::UPDATED_PENDING:    ++stats.discoveryUpdatedPendingCount; break;
+        case DiscoveryOutcome::UPDATED_ACTIVE:     ++stats.discoveryUpdatedActiveCount; break;
+        case DiscoveryOutcome::REDETECTED_DELETED: ++stats.discoveryRedetectedDeletedCount; break;
+        default: break;
+    }
+
     ++stats.discoveryAcceptedCount;
     if (persistOk) {
         ++stats.registryUpdateOkCount;

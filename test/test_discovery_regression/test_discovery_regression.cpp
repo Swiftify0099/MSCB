@@ -892,6 +892,172 @@ void test_pole_discovery_time_sync_collision_avoidance_and_tx_counters() {
                             static_cast<uint8_t>(extra.msgType));
 }
 
+void test_stagger_pushback_capped_and_retry_backoff_no_blacklist() {
+    const uint64_t poleId = 0x50D3F8F57631ULL;
+    pole::PoleMeshConfig cfg{};
+    cfg.txStaggerMs = 99999; // Oversized stagger must clamp to <= 2500ms
+    pole::PoleMeshNode poleNode(poleId, cfg);
+
+    mesh::MeshPacket gwB{};
+    gwB.msgType     = mesh::MeshMsgType::GATEWAY_BEACON;
+    gwB.originId    = mesh::kGatewayNodeId;
+    gwB.finalDestId = mesh::kBroadcastNodeId;
+    gwB.prevHopId   = mesh::kGatewayNodeId;
+    gwB.nextHopId   = mesh::kBroadcastNodeId;
+    gwB.packetId    = 1;
+    gwB.maxHops     = 1;
+    mesh::GatewayBeaconPayload gbp{1};
+    TEST_ASSERT_TRUE(mesh::encodeGatewayBeacon(gbp, gwB.payload, sizeof(gwB.payload), gwB.payloadLen));
+
+    // Attach to Gateway at t=1000 -> stagger deadline must be <= 1000 + 2500 = 3500ms
+    poleNode.onReceivePacket(gwB, -55, 9.0f, 1000);
+    TEST_ASSERT_TRUE(poleNode.hasParent());
+    TEST_ASSERT_EQUAL_UINT64(mesh::kGatewayNodeId, poleNode.primaryParentId());
+
+    // Simulate stronger active parent beacon arriving before t=3500; stagger must NOT push past original deadline
+    mesh::MeshPacket relayB{};
+    relayB.msgType     = mesh::MeshMsgType::POLE_BEACON;
+    relayB.originId    = 0x246F28AA0099ULL;
+    relayB.finalDestId = mesh::kBroadcastNodeId;
+    relayB.prevHopId   = 0x246F28AA0099ULL;
+    relayB.nextHopId   = mesh::kBroadcastNodeId;
+    relayB.packetId    = 2;
+    relayB.maxHops     = 1;
+    mesh::PoleBeaconPayload pbp{};
+    pbp.parentId  = mesh::kGatewayNodeId;
+    pbp.hopCount  = 1;
+    pbp.pathScore = 99;
+    pbp.regState  = static_cast<uint8_t>(mesh::RegStateWire::ACTIVE);
+    TEST_ASSERT_TRUE(mesh::encodePoleBeacon(pbp, relayB.payload, sizeof(relayB.payload), relayB.payloadLen));
+    poleNode.onReceivePacket(relayB, -40, 11.0f, 3400);
+
+    // Original stagger deadline (t=3500) still opens promptly without indefinite pushback
+    poleNode.tick(3500);
+    TEST_ASSERT_EQUAL_UINT32(1, poleNode.discoveryQueuedCount());
+    mesh::MeshPacket discPkt{};
+    TEST_ASSERT_TRUE(poleNode.popTxPacket(discPkt));
+
+    // Local encode failure must re-arm discovery without blacklisting Gateway parent
+    for (int i = 0; i < 4; ++i) {
+        poleNode.reportTxPacketEncodeFailed(discPkt, 3550 + i * 10);
+    }
+    TEST_ASSERT_TRUE(poleNode.discoveryPending());
+    TEST_ASSERT_EQUAL_UINT32(4, poleNode.discoveryEncodeFailCount());
+    poleNode.tick(3700);
+    TEST_ASSERT_TRUE(poleNode.hasParent()); // Not blacklisted by local encode failure
+
+    // Succeed TX at t=4600 (after backoff) -> verifies [PoleDiscovery] diagnostics fields
+    poleNode.tick(4600);
+    TEST_ASSERT_TRUE(poleNode.popTxPacket(discPkt));
+    poleNode.reportTxPacketStarted(discPkt, 4600);
+    poleNode.reportTxPacketCompleted(discPkt, true, 4700);
+
+    pole::PoleLoraDiagContext diagCtx{};
+    diagCtx.loraInitialized = true;
+    diagCtx.nowMs           = 4850;
+    const std::string discDiag = pole::formatPoleDiscoveryDiagLine(poleNode, diagCtx);
+    TEST_ASSERT_TRUE(discDiag.find("[PoleDiscovery]") != std::string::npos);
+    TEST_ASSERT_TRUE(discDiag.find("reg_state=UNREGISTERED_OR_PENDING") != std::string::npos);
+    TEST_ASSERT_TRUE(discDiag.find("radio_ready=YES") != std::string::npos);
+    TEST_ASSERT_TRUE(discDiag.find("discovery_tx_ok=1") != std::string::npos);
+    TEST_ASSERT_TRUE(discDiag.find("last_discovery_tx_result=TX_OK") != std::string::npos);
+    TEST_ASSERT_TRUE(discDiag.find("last_discovery_age_ms=150") != std::string::npos);
+}
+
+void test_gateway_discovery_pipeline_stages_and_notice_queue_recovery() {
+    PoleRegistry reg;
+    mesh::PacketDeduplicator dedup;
+    GatewayRxPipelineStats stats{};
+    const uint64_t poleId = 0x50D3F8F57699ULL;
+
+    auto makeWire = [&](uint32_t pktId) {
+        mesh::MeshPacket pkt{};
+        pkt.msgType     = mesh::MeshMsgType::DISCOVERY_REPORT;
+        pkt.originId    = poleId;
+        pkt.finalDestId = mesh::kGatewayNodeId;
+        pkt.prevHopId   = poleId;
+        pkt.nextHopId   = mesh::kGatewayNodeId;
+        pkt.packetId    = pktId;
+        pkt.maxHops     = mesh::kMaxMeshHops;
+        mesh::DiscoveryReportPayload rpt{};
+        rpt.poleId           = poleId;
+        rpt.selectedParentId = mesh::kGatewayNodeId;
+        rpt.hopCount         = 1;
+        rpt.parentRssi       = -60;
+        rpt.parentSnrX4      = 32;
+        rpt.parentLinkScore  = 88;
+        rpt.pathScore        = 88;
+        TEST_ASSERT_TRUE(mesh::encodeDiscoveryReport(rpt, pkt.payload, sizeof(pkt.payload), pkt.payloadLen));
+        std::vector<uint8_t> wire(mesh::kMaxPacketBytes);
+        size_t len = 0;
+        TEST_ASSERT_TRUE(mesh::encodePacket(pkt, wire.data(), wire.size(), len));
+        wire.resize(len);
+        return wire;
+    };
+
+    // 1. NEW_PENDING -> NEW_PENDING counter = 1
+    auto w1 = makeWire(1);
+    mesh::MeshPacket rx{};
+    TEST_ASSERT_EQUAL_UINT8(static_cast<uint8_t>(GatewayRawDecodeOutcome::DECODE_OK),
+                            static_cast<uint8_t>(decodeAndValidateGatewayFrame(
+                                w1.data(), w1.size(), -60, 8.0f, 1000, dedup, stats, rx)));
+    mesh::DiscoveryReportPayload rptOut{};
+    DiscoveryOutcome out = DiscoveryOutcome::IGNORED_INVALID;
+    TEST_ASSERT_TRUE(processGatewayDiscoveryReport(rx, -60, 8.0f, 1000, reg, stats, rptOut, out, true));
+    TEST_ASSERT_EQUAL_UINT8(static_cast<uint8_t>(DiscoveryOutcome::NEW_PENDING), static_cast<uint8_t>(out));
+    TEST_ASSERT_EQUAL_UINT32(1, stats.discoveryNewPendingCount);
+
+    // 2. Simulate full dispatch queue of non-evictable pending notices -> must return false and allow pendingNoticeQueued recovery!
+    TelegramDispatchController ctrl;
+    for (size_t i = 0; i < TelegramDispatchController::kMaxP2P3Capacity; ++i) {
+        MeshAdminNotice filler{};
+        filler.type     = MeshNoticeType::NEW_PENDING_POLE;
+        filler.poleId   = 0x9000ULL + i;
+        filler.parentId = mesh::kGatewayNodeId;
+        TEST_ASSERT_TRUE(ctrl.enqueueMeshNoticeChecked(filler, 1000));
+    }
+    MeshAdminNotice newPoleNotice{};
+    newPoleNotice.type     = MeshNoticeType::NEW_PENDING_POLE;
+    newPoleNotice.poleId   = poleId;
+    newPoleNotice.parentId = mesh::kGatewayNodeId;
+    TEST_ASSERT_FALSE(ctrl.enqueueMeshNoticeChecked(newPoleNotice, 1005));
+    TEST_ASSERT_TRUE(reg.markPendingNoticeQueued(poleId, false, "DISPATCH_QUEUE_FULL"));
+    TEST_ASSERT_FALSE(reg.find(poleId)->pendingNoticeQueued);
+    TEST_ASSERT_FALSE(reg.find(poleId)->pendingNoticeDelivered);
+
+    // 3. Repeated Pending report -> UPDATED_PENDING counter = 1, eligible to re-queue
+    auto w2 = makeWire(2);
+    TEST_ASSERT_EQUAL_UINT8(static_cast<uint8_t>(GatewayRawDecodeOutcome::DECODE_OK),
+                            static_cast<uint8_t>(decodeAndValidateGatewayFrame(
+                                w2.data(), w2.size(), -58, 8.5f, 2000, dedup, stats, rx)));
+    TEST_ASSERT_TRUE(processGatewayDiscoveryReport(rx, -58, 8.5f, 2000, reg, stats, rptOut, out, true));
+    TEST_ASSERT_EQUAL_UINT8(static_cast<uint8_t>(DiscoveryOutcome::UPDATED_PENDING), static_cast<uint8_t>(out));
+    TEST_ASSERT_EQUAL_UINT32(1, stats.discoveryUpdatedPendingCount);
+
+    // 4. Register ACTIVE -> Discovery report -> UPDATED_ACTIVE counter = 1 (no duplicate registration)
+    std::string err;
+    TEST_ASSERT_TRUE(reg.registerPendingPole(poleId, "Pole99", "Sector 9", mesh::kGatewayNodeId, 3000, err));
+    auto w3 = makeWire(3);
+    TEST_ASSERT_EQUAL_UINT8(static_cast<uint8_t>(GatewayRawDecodeOutcome::DECODE_OK),
+                            static_cast<uint8_t>(decodeAndValidateGatewayFrame(
+                                w3.data(), w3.size(), -59, 8.5f, 4000, dedup, stats, rx)));
+    TEST_ASSERT_TRUE(processGatewayDiscoveryReport(rx, -59, 8.5f, 4000, reg, stats, rptOut, out, true));
+    TEST_ASSERT_EQUAL_UINT8(static_cast<uint8_t>(DiscoveryOutcome::UPDATED_ACTIVE), static_cast<uint8_t>(out));
+    TEST_ASSERT_EQUAL_UINT32(1, stats.discoveryUpdatedActiveCount);
+    TEST_ASSERT_EQUAL_UINT32(1, static_cast<uint32_t>(reg.count()));
+
+    // 5. Delete -> Discovery report -> REDETECTED_DELETED counter = 1 and state remains DELETED
+    TEST_ASSERT_TRUE(reg.deletePole(poleId, 4500, err));
+    auto w4 = makeWire(4);
+    TEST_ASSERT_EQUAL_UINT8(static_cast<uint8_t>(GatewayRawDecodeOutcome::DECODE_OK),
+                            static_cast<uint8_t>(decodeAndValidateGatewayFrame(
+                                w4.data(), w4.size(), -61, 8.0f, 5000, dedup, stats, rx)));
+    TEST_ASSERT_TRUE(processGatewayDiscoveryReport(rx, -61, 8.0f, 5000, reg, stats, rptOut, out, true));
+    TEST_ASSERT_EQUAL_UINT8(static_cast<uint8_t>(DiscoveryOutcome::REDETECTED_DELETED), static_cast<uint8_t>(out));
+    TEST_ASSERT_EQUAL_UINT32(1, stats.discoveryRedetectedDeletedCount);
+    TEST_ASSERT_EQUAL_UINT8(static_cast<uint8_t>(PoleRegState::DELETED), static_cast<uint8_t>(reg.find(poleId)->state));
+}
+
 int main(int argc, char** argv) {
     UNITY_BEGIN();
     RUN_TEST(test_gateway_candidate_pins_valid_and_legacy_rejected);
@@ -904,5 +1070,7 @@ int main(int argc, char** argv) {
     RUN_TEST(test_telegram_lora_reply_reports_active_esp32s3_pins);
     RUN_TEST(test_gateway_rx_pipeline_stages_rejections_and_discovery_diagnostics);
     RUN_TEST(test_pole_discovery_time_sync_collision_avoidance_and_tx_counters);
+    RUN_TEST(test_stagger_pushback_capped_and_retry_backoff_no_blacklist);
+    RUN_TEST(test_gateway_discovery_pipeline_stages_and_notice_queue_recovery);
     return UNITY_END();
 }

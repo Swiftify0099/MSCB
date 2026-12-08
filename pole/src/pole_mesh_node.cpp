@@ -295,25 +295,32 @@ void PoleMeshNode::evaluateParents(uint32_t nowMs) {
     const bool parentChanged = (nextSel.hasParent != prevHasParent) ||
                                (nextSel.primaryParentId != prevParent);
     selection_ = nextSel;
+    const uint32_t effectiveStaggerMs =
+        (cfg_.txStaggerMs > 2500UL) ? 2500UL : cfg_.txStaggerMs;
     if (!prevHasParent && selection_.hasParent) {
-        discoveryPending_ = true;
-        if (cfg_.txStaggerMs > 0) {
-            hasDiscoveryWindowGate_ = true;
-            discoveryNotBeforeMs_   = nowMs + cfg_.txStaggerMs;
+        discoveryPending_       = true;
+        discoveryRetryPending_  = false;
+        discoveryRetryAttempts_ = 0;
+        discoveryNextRetryAtMs_ = 0;
+        if (effectiveStaggerMs > 0) {
+            if (!hasDiscoveryWindowGate_) {
+                hasDiscoveryWindowGate_ = true;
+                discoveryNotBeforeMs_   = nowMs + effectiveStaggerMs;
+            }
             // Keep initial POLE_BEACON, HEARTBEAT, and TIME_SYNC_REQ cleanly after the
             // DISCOVERY_REPORT + Gateway ROUTE_ASSIGN response window (~1.2-2.4s) so
             // half-duplex Pole transmissions do not collide with initial ROUTE_ASSIGN.
-            if (lastBeaconMs_ == 0) {
+            if (lastBeaconMs_ == 0 && !hasBeaconWindowGate_) {
                 hasBeaconWindowGate_ = true;
-                beaconNotBeforeMs_   = nowMs + cfg_.txStaggerMs + 1200UL;
+                beaconNotBeforeMs_   = nowMs + effectiveStaggerMs + 1200UL;
             }
-            if (lastHeartbeatMs_ == 0) {
+            if (lastHeartbeatMs_ == 0 && !hasHeartbeatWindowGate_) {
                 hasHeartbeatWindowGate_ = true;
-                heartbeatNotBeforeMs_   = nowMs + cfg_.txStaggerMs + 1800UL;
+                heartbeatNotBeforeMs_   = nowMs + effectiveStaggerMs + 1800UL;
             }
-            if (lastTimeSyncReqMs_ == 0) {
+            if (lastTimeSyncReqMs_ == 0 && !hasTimeSyncWindowGate_) {
                 hasTimeSyncWindowGate_ = true;
-                timeSyncNotBeforeMs_   = nowMs + cfg_.txStaggerMs + 2400UL;
+                timeSyncNotBeforeMs_   = nowMs + effectiveStaggerMs + 2400UL;
             }
         }
         emitDiag(PoleDiagEvent::PARENT_SELECTED,
@@ -332,10 +339,12 @@ void PoleMeshNode::evaluateParents(uint32_t nowMs) {
                  static_cast<uint8_t>(regState_));
     } else if (prevHasParent && selection_.hasParent && selection_.primaryParentId != prevParent) {
         ++parentChangeCount_;
-        discoveryPending_ = true;
-        if (cfg_.txStaggerMs > 0) {
+        discoveryPending_       = true;
+        discoveryRetryAttempts_ = 0;
+        discoveryNextRetryAtMs_ = 0;
+        if (effectiveStaggerMs > 0 && !hasDiscoveryWindowGate_) {
             hasDiscoveryWindowGate_ = true;
-            discoveryNotBeforeMs_   = nowMs + cfg_.txStaggerMs;
+            discoveryNotBeforeMs_   = nowMs + effectiveStaggerMs;
         }
         emitDiag(PoleDiagEvent::PARENT_CHANGED,
                  selection_.primaryParentId,
@@ -345,9 +354,9 @@ void PoleMeshNode::evaluateParents(uint32_t nowMs) {
                  static_cast<uint8_t>(regState_));
     } else if ((parentChanged || selection_.hopCount != prevHopCount) && selection_.hasParent) {
         discoveryPending_ = true;
-        if (cfg_.txStaggerMs > 0) {
+        if (effectiveStaggerMs > 0 && !hasDiscoveryWindowGate_) {
             hasDiscoveryWindowGate_ = true;
-            discoveryNotBeforeMs_   = nowMs + cfg_.txStaggerMs;
+            discoveryNotBeforeMs_   = nowMs + effectiveStaggerMs;
         }
     }
 }
@@ -423,8 +432,9 @@ void PoleMeshNode::enqueueDiscoveryReport(uint32_t nowMs) {
     if (mesh::encodeDiscoveryReport(rpt, pkt.payload, sizeof(pkt.payload), pkt.payloadLen)) {
         const bool wasRetry = discoveryRetryPending_ || !lastDiscoveryTxOk_;
         if (enqueueTx(pkt, discoveryPending_)) {
-            discoveryPending_ = false;
-            discoveryRetryPending_ = false;
+            discoveryPending_       = false;
+            discoveryRetryPending_  = false;
+            discoveryNextRetryAtMs_ = 0;
             lastDiscoveryMs_ = nowMs;
             ++discoveryQueuedCount_;
             if (wasRetry) {
@@ -444,7 +454,8 @@ void PoleMeshNode::enqueueDiscoveryReport(uint32_t nowMs) {
                          static_cast<uint8_t>(regState_));
             }
         } else {
-            discoveryRetryPending_ = true;
+            discoveryRetryPending_  = true;
+            discoveryNextRetryAtMs_ = nowMs + 50UL;
             emitDiag(PoleDiagEvent::DISCOVERY_TX_DEFERRED,
                      selection_.primaryParentId,
                      selection_.backupParentId,
@@ -452,6 +463,11 @@ void PoleMeshNode::enqueueDiscoveryReport(uint32_t nowMs) {
                      selection_.primaryRssi,
                      static_cast<uint8_t>(regState_));
         }
+    } else {
+        ++discoveryEncodeFailCount_;
+        std::snprintf(lastDiscoveryTxResult_, sizeof(lastDiscoveryTxResult_), "PAYLOAD_ENCODE_FAIL");
+        discoveryRetryPending_  = true;
+        discoveryNextRetryAtMs_ = nowMs + 500UL;
     }
 }
 
@@ -659,7 +675,16 @@ void PoleMeshNode::tick(uint32_t nowMs) {
     if (selection_.hasParent) {
         const bool discStaggerOk = (cfg_.txStaggerMs == 0) || !hasDiscoveryWindowGate_ ||
                                    (static_cast<int32_t>(nowMs - discoveryNotBeforeMs_) >= 0);
-        if (discStaggerOk && (discoveryPending_ || (nowMs - lastDiscoveryMs_ >= cfg_.discoveryIntervalMs))) {
+        const bool discBackoffOk = !discoveryRetryPending_ ||
+                                   (discoveryNextRetryAtMs_ == 0) ||
+                                   (static_cast<int32_t>(nowMs - discoveryNextRetryAtMs_) >= 0);
+        const uint32_t effectiveDiscIntervalMs =
+            (regState_ == mesh::RegStateWire::UNREGISTERED_OR_PENDING && cfg_.discoveryIntervalMs > 5000UL)
+                ? 5000UL
+                : cfg_.discoveryIntervalMs;
+        const bool discPeriodicDue =
+            (lastDiscoveryMs_ == 0) || ((nowMs - lastDiscoveryMs_) >= effectiveDiscIntervalMs);
+        if (discStaggerOk && discBackoffOk && (discoveryPending_ || discoveryRetryPending_ || discPeriodicDue)) {
             hasDiscoveryWindowGate_ = false;
             enqueueDiscoveryReport(nowMs);
         }
@@ -787,6 +812,26 @@ void PoleMeshNode::reportTxPacketStarted(const mesh::MeshPacket& pkt, uint32_t n
     }
 }
 
+void PoleMeshNode::reportTxPacketEncodeFailed(const mesh::MeshPacket& pkt, uint32_t nowMs) {
+    ++packetEncodeFailCount_;
+    ++txFailCount_;
+    if (pkt.msgType == mesh::MeshMsgType::DISCOVERY_REPORT && pkt.originId == selfId_) {
+        ++discoveryEncodeFailCount_;
+        ++discoveryTxFailCount_;
+        lastDiscoveryTxOk_ = false;
+        std::snprintf(lastDiscoveryTxResult_, sizeof(lastDiscoveryTxResult_), "ENCODE_FAIL");
+        discoveryPending_      = true;
+        discoveryRetryPending_ = true;
+        if (discoveryRetryAttempts_ < 16) {
+            ++discoveryRetryAttempts_;
+        }
+        const uint32_t backoffMs = (discoveryRetryAttempts_ <= 1)
+            ? 0UL
+            : std::min<uint32_t>(250UL << (discoveryRetryAttempts_ - 2), 1000UL);
+        discoveryNextRetryAtMs_ = nowMs + backoffMs;
+    }
+}
+
 void PoleMeshNode::reportTxPacketCompleted(const mesh::MeshPacket& pkt, bool ok, uint32_t nowMs) {
     if (ok) {
         ++txCompletedCount_;
@@ -903,6 +948,11 @@ void PoleMeshNode::reportTxPacketCompleted(const mesh::MeshPacket& pkt, bool ok,
         lastDiscoveryTxOk_ = ok;
         if (ok) {
             ++discoveryTxOkCount_;
+            discoveryRetryAttempts_       = 0;
+            discoveryRetryPending_        = false;
+            discoveryNextRetryAtMs_       = 0;
+            hasLastDiscoveryTxCompleted_  = true;
+            lastDiscoveryTxCompletedMs_   = nowMs;
             std::snprintf(lastDiscoveryTxResult_, sizeof(lastDiscoveryTxResult_), "TX_OK");
             if (cfg_.txStaggerMs > 0 &&
                 !timeValid_ &&
@@ -919,6 +969,13 @@ void PoleMeshNode::reportTxPacketCompleted(const mesh::MeshPacket& pkt, bool ok,
             std::snprintf(lastDiscoveryTxResult_, sizeof(lastDiscoveryTxResult_), "TX_FAIL");
             discoveryPending_      = true;
             discoveryRetryPending_ = true;
+            if (discoveryRetryAttempts_ < 16) {
+                ++discoveryRetryAttempts_;
+            }
+            const uint32_t backoffMs = (discoveryRetryAttempts_ <= 1)
+                ? 0UL
+                : std::min<uint32_t>(250UL << (discoveryRetryAttempts_ - 2), 1000UL);
+            discoveryNextRetryAtMs_ = nowMs + backoffMs;
         }
     }
     if (pkt.msgType == mesh::MeshMsgType::HEARTBEAT &&
@@ -2058,7 +2115,14 @@ void PoleMeshNode::handleLocalDestination(const mesh::MeshPacket& pkt,
                     lastRouteAssignParentId_ = assign.assignedParentId;
                     if (prevState != mesh::RegStateWire::ACTIVE &&
                         regState_ == mesh::RegStateWire::ACTIVE) {
-                        lastBeaconMs_ = 0; // Allow immediate POLE_BEACON after activation
+                        lastBeaconMs_           = 0; // Allow immediate POLE_BEACON after activation
+                        lastHeartbeatMs_        = 0; // Promptly report live Online + Relay Output state
+                        heartbeatRetryPending_  = false;
+                        heartbeatRetryAttempts_ = 0;
+                        if (cfg_.txStaggerMs > 0) {
+                            hasHeartbeatWindowGate_ = true;
+                            heartbeatNotBeforeMs_   = nowMs + 250UL + std::min<uint32_t>(cfg_.txStaggerMs, 1200UL);
+                        }
                     }
                     const char* stateLabel =
                         (regState_ == mesh::RegStateWire::ACTIVE)
@@ -2375,6 +2439,9 @@ void PoleMeshNode::onReceivePacket(const mesh::MeshPacket& pkt,
                                  rxSnrDb,
                                  nowMs);
         evaluateParents(nowMs);
+        if (!selection_.hasParent) {
+            ++validBeaconNoParentCount_;
+        }
         return;
     }
 
@@ -2397,6 +2464,9 @@ void PoleMeshNode::onReceivePacket(const mesh::MeshPacket& pkt,
                                      rxSnrDb,
                                      nowMs);
             evaluateParents(nowMs);
+            if (!selection_.hasParent) {
+                ++validBeaconNoParentCount_;
+            }
         }
         return;
     }
@@ -2497,6 +2567,15 @@ bool PoleMeshNode::parentAgeMs(uint32_t nowMs, uint32_t& outAgeMs) const {
     return true;
 }
 
+bool PoleMeshNode::lastDiscoveryAgeMs(uint32_t nowMs, uint32_t& outAgeMs) const {
+    if (!hasLastDiscoveryTxCompleted_) {
+        outAgeMs = 0;
+        return false;
+    }
+    outAgeMs = (nowMs >= lastDiscoveryTxCompletedMs_) ? (nowMs - lastDiscoveryTxCompletedMs_) : 0;
+    return true;
+}
+
 const char* PoleMeshNode::parentTimeoutStatus(uint32_t nowMs) const {
     uint32_t ageMs = 0;
     if (!selection_.hasParent) {
@@ -2568,11 +2647,12 @@ std::string formatPoleLoraDiagLine(const PoleMeshNode& node, const PoleLoraDiagC
                   "invalid_packet_len_count=%lu duplicate_packet_count=%lu auth_fail_count=%lu tx_completed_count=%lu tx_fail_count=%lu "
                   "decoded_gateway_beacon_count=%lu gateway_beacon_valid_count=%lu "
                   "gateway_beacon_reject_origin=%lu gateway_beacon_reject_next_hop=%lu "
-                  "gateway_beacon_payload_decode_fail=%lu gateway_beacon_rx_count=%lu "
+                  "gateway_beacon_payload_decode_fail=%lu gateway_beacon_rx_count=%lu valid_beacon_no_parent=%lu "
                   "last_rx_rssi=%d last_rx_snr=%.2f last_decoded_msg_type=%s last_rx_ms=%lu "
                   "parent=%s backup_parent=%s parent_rssi=%d parent_snr=%.2f "
                   "parent_age_ms=%s parent_timeout_status=%s "
-                  "discovery_queued_count=%lu discovery_tx_started_count=%lu discovery_tx_ok_count=%lu discovery_tx_fail_count=%lu last_discovery_tx_result=%s "
+                  "discovery_queued_count=%lu discovery_tx_started_count=%lu discovery_tx_ok_count=%lu discovery_tx_fail_count=%lu "
+                  "discovery_encode_fail_count=%lu packet_encode_fail=%lu tx_begin_fail=%lu tx_write_fail=%lu tx_end_fail=%lu last_discovery_tx_result=%s "
                   "route_assign_rx_count=%lu route_assign_accepted_count=%lu route_assign_rejected_count=%lu route_assign_ack_sent_count=%lu "
                   "route_assign_ack_enqueued=%lu route_assign_ack_tx_started=%lu route_assign_ack_tx_ok=%lu route_assign_ack_tx_fail=%lu "
                   "route_assign_ack_retry=%lu route_assign_ack_queue_full=%lu route_assign_ack_dropped=%lu route_assign_stale_rejected=%lu "
@@ -2647,6 +2727,7 @@ std::string formatPoleLoraDiagLine(const PoleMeshNode& node, const PoleLoraDiagC
                   static_cast<unsigned long>(node.gatewayBeaconRejectNextHopCount()),
                   static_cast<unsigned long>(node.gatewayBeaconPayloadDecodeFailCount()),
                   static_cast<unsigned long>(node.gatewayBeaconRxCount()),
+                  static_cast<unsigned long>(node.validBeaconNoParentCount()),
                   static_cast<int>(node.lastRxRssi()),
                   static_cast<double>(node.lastRxSnrDb()),
                   node.hasLastDecodedMsg() ? meshMsgTypeToString(node.lastDecodedMsgType()) : "NONE",
@@ -2661,6 +2742,11 @@ std::string formatPoleLoraDiagLine(const PoleMeshNode& node, const PoleLoraDiagC
                   static_cast<unsigned long>(node.discoveryTxStartedCount()),
                   static_cast<unsigned long>(node.discoveryTxOkCount()),
                   static_cast<unsigned long>(node.discoveryTxFailCount()),
+                  static_cast<unsigned long>(node.discoveryEncodeFailCount()),
+                  static_cast<unsigned long>(node.packetEncodeFailCount()),
+                  static_cast<unsigned long>(ctx.txBeginPacketFailCount),
+                  static_cast<unsigned long>(ctx.txWriteFailCount),
+                  static_cast<unsigned long>(ctx.txEndPacketFailCount),
                   node.lastDiscoveryTxResult(),
                   static_cast<unsigned long>(node.routeAssignRxCount()),
                   static_cast<unsigned long>(node.routeAssignAcceptedCount()),
@@ -2684,6 +2770,67 @@ std::string formatPoleLoraDiagLine(const PoleMeshNode& node, const PoleLoraDiagC
                   static_cast<unsigned>(PoleMeshNode::kMaxPendingRouteAckQueue),
                   static_cast<unsigned long>(node.ineligibleParentRejectCount()),
                   static_cast<unsigned long>(node.forwardedBlockedNonActiveCount()));
+    return std::string(buf);
+}
+
+std::string formatPoleDiscoveryDiagLine(const PoleMeshNode& node, const PoleLoraDiagContext& ctx) {
+    char parentAgeBuf[24];
+    uint32_t parentAge = 0;
+    if (node.parentAgeMs(ctx.nowMs, parentAge)) {
+        std::snprintf(parentAgeBuf, sizeof(parentAgeBuf), "%lu", static_cast<unsigned long>(parentAge));
+    } else {
+        std::snprintf(parentAgeBuf, sizeof(parentAgeBuf), "NONE");
+    }
+
+    char discAgeBuf[24];
+    uint32_t discAge = 0;
+    if (node.lastDiscoveryAgeMs(ctx.nowMs, discAge)) {
+        std::snprintf(discAgeBuf, sizeof(discAgeBuf), "%lu", static_cast<unsigned long>(discAge));
+    } else {
+        std::snprintf(discAgeBuf, sizeof(discAgeBuf), "NONE");
+    }
+
+    const char* regStr = "UNREGISTERED_OR_PENDING";
+    if (node.regState() == mesh::RegStateWire::ACTIVE) {
+        regStr = "ACTIVE";
+    } else if (node.regState() == mesh::RegStateWire::DELETED) {
+        regStr = "DELETED";
+    }
+
+    char buf[512];
+    std::snprintf(buf,
+                  sizeof(buf),
+                  "[PoleDiscovery]\n"
+                  "pole_id=%s\n"
+                  "reg_state=%s\n"
+                  "radio_ready=%s\n"
+                  "gateway_beacon_rx=%lu\n"
+                  "parent=%s\n"
+                  "parent_age_ms=%s\n"
+                  "discovery_pending=%s\n"
+                  "discovery_queued=%lu\n"
+                  "discovery_tx_started=%lu\n"
+                  "discovery_tx_ok=%lu\n"
+                  "discovery_tx_fail=%lu\n"
+                  "discovery_retry=%lu\n"
+                  "tx_queue_depth=%u\n"
+                  "last_discovery_tx_result=%s\n"
+                  "last_discovery_age_ms=%s",
+                  mesh::formatNodeId(node.selfId()).c_str(),
+                  regStr,
+                  ctx.loraInitialized ? "YES" : "NO",
+                  static_cast<unsigned long>(node.gatewayBeaconRxCount()),
+                  node.hasParent() ? mesh::formatNodeId(node.primaryParentId()).c_str() : "NONE",
+                  parentAgeBuf,
+                  node.discoveryPending() ? "YES" : "NO",
+                  static_cast<unsigned long>(node.discoveryQueuedCount()),
+                  static_cast<unsigned long>(node.discoveryTxStartedCount()),
+                  static_cast<unsigned long>(node.discoveryTxOkCount()),
+                  static_cast<unsigned long>(node.discoveryTxFailCount()),
+                  static_cast<unsigned long>(node.discoveryRetryCount()),
+                  static_cast<unsigned>(node.txQueueSize()),
+                  node.lastDiscoveryTxResult(),
+                  discAgeBuf);
     return std::string(buf);
 }
 

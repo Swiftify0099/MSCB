@@ -55,6 +55,16 @@ enum class PoleRouteOrigin : uint8_t {
     DELETE = 4
 };
 
+enum class RelayFeedbackSource : uint8_t {
+    NONE = 0,
+    HEARTBEAT,
+    RELAY_ACK,
+    RELAY_UNCONFIGURED,
+    GPIO_READBACK_FAIL,
+    CMD_TIMEOUT,
+    HEARTBEAT_UNKNOWN
+};
+
 struct CandidateParentInfo {
     uint64_t nodeId    = 0;
     uint8_t  hopCount  = 0xFF;
@@ -96,8 +106,12 @@ struct PoleRecord {
     uint32_t deletedEpochSec    = 0;
 
     // Phase 3 command state (confirmed ONLY by destination ACK)
-    uint32_t lastCmdSeq         = 0;
-    uint8_t  confirmedRelayState = 2; // 0=OFF, 1=ON, 2=UNKNOWN/UNCONFIRMED
+    // plus live hardware output reported by authenticated RELAY_ACK or Heartbeat telemetry
+    uint32_t lastCmdSeq            = 0;
+    uint32_t lastAckedRelaySeq     = 0;
+    uint8_t  confirmedRelayState   = 2; // 0=OFF, 1=ON, 2=UNKNOWN/UNCONFIRMED
+    RelayFeedbackSource relayFeedbackSource = RelayFeedbackSource::NONE;
+    std::string relayUnconfirmedReason      = "Awaiting first Heartbeat telemetry or RELAY_ACK";
 
     // Phase 4 live monitoring, voltage, heartbeat, offline tracking & schedule
     PoleOnlineState onlineState       = PoleOnlineState::UNKNOWN;
@@ -191,7 +205,11 @@ public:
     std::vector<PoleRecord> getDescendantsOf(uint64_t rootParentId, bool activeOnly = true) const;
 
     bool updateRelayFeedback(uint64_t poleId, uint32_t seq, uint8_t confirmedRelayState);
+    bool recordRelayExecutionFailure(uint64_t poleId, uint32_t seq, uint8_t execStatus);
+    bool recordRelayCommandTimeout(uint64_t poleId, uint32_t seq);
     bool recordDispatchedCmdSeq(uint64_t poleId, uint32_t seq);
+    static const char* relayFeedbackSourceToString(RelayFeedbackSource src);
+    static std::string describeRelayStatusReason(const PoleRecord& rec);
     bool updateHeartbeatTelemetry(const mesh::HeartbeatPayload& hb,
                                   uint32_t nowMs,
                                   uint32_t nowEpochSec);

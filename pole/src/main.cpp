@@ -51,6 +51,9 @@ constexpr char kKeyRelayPolarity[]  = "rel_pol";
 
 struct PoleBootContext {
     bool        nvsOpened            = false;
+    bool        regStateKeyPresent   = false;
+    bool        regStateCorrupt      = false;
+    const char* regStateSourceStr    = "NVS_UNAVAILABLE";
     bool        configValid          = false;
     bool        meshKeyPresentInNvs  = false;
     bool        relayPinValid        = false;
@@ -81,6 +84,10 @@ uint32_t gLastRxDecodeFailLogMs = 0;
 uint32_t gLastRxIrqOrFifoLogMs = 0;
 uint32_t gLastGwBeaconRejectLogMs = 0;
 uint32_t gLastLoggedBeaconRejectTotal = 0;
+uint32_t gTxBeginPacketFailCount = 0;
+uint32_t gTxWriteFailCount = 0;
+uint32_t gTxEndPacketFailCount = 0;
+uint32_t gLastTxStageFailLogMs = 0;
 mscb::lora::Sx1278RxDiagState gPoleSx1278Diag{};
 uint32_t gLastDiagCmdId = 0;
 uint32_t gLastDiagSeq = 0;
@@ -92,6 +99,7 @@ bool gLoadedMeshKeyCorrupt = false;
 bool gRelayReadyAtBoot = false;
 std::string gSelfPoleIdHex = "UNINIT";
 mscb::ResetReasonCode gPoleResetReason = mscb::ResetReasonCode::UNKNOWN;
+PoleBootContext gBootCtx{};
 
 mscb::ResetReasonCode mapPoleEspResetReason(esp_reset_reason_t reason) {
     switch (reason) {
@@ -142,9 +150,14 @@ mscb::pole::PoleLoraDiagContext buildPoleLoraDiagContext(uint32_t nowMs) {
     ctx.syncWord          = rf.syncWord;
     ctx.implicitHeader    = rf.implicitHeader;
     ctx.nowMs             = nowMs;
-    ctx.protocolVersion   = mscb::mesh::kProtocolVersion;
-    ctx.fwVersion         = MSCB_FW_VERSION;
-    ctx.sx1278            = gPoleSx1278Diag;
+    ctx.protocolVersion        = mscb::mesh::kProtocolVersion;
+    ctx.fwVersion              = MSCB_FW_VERSION;
+    ctx.regStateSource         = gBootCtx.regStateSourceStr;
+    ctx.nvsOpened              = gBootCtx.nvsOpened;
+    ctx.txBeginPacketFailCount = gTxBeginPacketFailCount;
+    ctx.txWriteFailCount       = gTxWriteFailCount;
+    ctx.txEndPacketFailCount   = gTxEndPacketFailCount;
+    ctx.sx1278                 = gPoleSx1278Diag;
     return ctx;
 }
 
@@ -415,7 +428,6 @@ mscb::security::Esp32NonceStore gPoleNonceStore("mscb_pl_nonce");
 std::string gLastProvisionedMeshKeyHex;
 mscb::ota::Esp32OtaBootPlatform gBootPlatform;
 mscb::ota::OtaBootValidator gBootValidator(&gBootPlatform);
-PoleBootContext gBootCtx{};
 bool gBootFailureLogged = false;
 
 class Esp32OtaSessionStore final : public mscb::pole::IPoleOtaSessionStore {
@@ -527,7 +539,26 @@ void loadSavedConfig(mscb::pole::PoleMeshNode& node, PoleBootContext& outCtx) {
     }
     outCtx.nvsOpened = true;
 
-    const uint8_t st     = prefs.getUChar(kKeyRegState, 0);
+    const bool hasRegKey = prefs.isKey(kKeyRegState);
+    uint8_t st           = 0;
+    if (!hasRegKey) {
+        outCtx.regStateKeyPresent = false;
+        outCtx.regStateCorrupt    = false;
+        outCtx.regStateSourceStr  = "MISSING_DEFAULT_PENDING";
+    } else {
+        const uint8_t rawSt = prefs.getUChar(kKeyRegState, 0xFF);
+        if (rawSt <= static_cast<uint8_t>(mscb::mesh::RegStateWire::DELETED)) {
+            st                        = rawSt;
+            outCtx.regStateKeyPresent = true;
+            outCtx.regStateCorrupt    = false;
+            outCtx.regStateSourceStr  = "VALID_STORED";
+        } else {
+            st                        = 0;
+            outCtx.regStateKeyPresent = true;
+            outCtx.regStateCorrupt    = true;
+            outCtx.regStateSourceStr  = "INVALID_RESET_PENDING";
+        }
+    }
     const uint32_t seq   = prefs.getUInt(kKeyLastSeq, 0);
     const uint32_t hiSeq = prefs.getUInt(kKeyHighSeq, seq);
     const int8_t desR       = prefs.getChar(kKeyDesiredRelay, -1);
@@ -605,7 +636,8 @@ void loadSavedConfig(mscb::pole::PoleMeshNode& node, PoleBootContext& outCtx) {
     prefs.end();
 
     std::string schedErr;
-    const bool regValid = (st <= static_cast<uint8_t>(mscb::mesh::RegStateWire::DELETED));
+    const bool regValid = !outCtx.regStateCorrupt &&
+                          (st <= static_cast<uint8_t>(mscb::mesh::RegStateWire::DELETED));
     const bool desValid = (desR >= -1 && desR <= 1);
     const bool schedValid = !sched.enabled || mscb::validatePoleSchedule(sched, schedErr);
     outCtx.configValid = (epochWritten == sizeof(uint32_t)) && regValid && desValid && schedValid && !meshKeyCorrupt;
@@ -975,6 +1007,7 @@ void pollSerialProvisioning() {
                     gNode->lastRouteAssignAckDropReason());
 
                 Serial.println(mscb::pole::formatPoleLoraDiagLine(*gNode, buildPoleLoraDiagContext(millis())).c_str());
+                Serial.println(mscb::pole::formatPoleDiscoveryDiagLine(*gNode, buildPoleLoraDiagContext(millis())).c_str());
 
                 if (gSerialBuf == "SHOW_RELAY_DIAG") {
                     const auto& tr = gNode->lastRelayCmdDiag();
@@ -1018,7 +1051,9 @@ void pollSerialProvisioning() {
                                   hint);
                 }
             } else if (gSerialBuf == "SHOW_LORA_DIAG" && gNode) {
-                Serial.println(mscb::pole::formatPoleLoraDiagLine(*gNode, buildPoleLoraDiagContext(millis())).c_str());
+                const auto dCtx = buildPoleLoraDiagContext(millis());
+                Serial.println(mscb::pole::formatPoleLoraDiagLine(*gNode, dCtx).c_str());
+                Serial.println(mscb::pole::formatPoleDiscoveryDiagLine(*gNode, dCtx).c_str());
             } else if (gSerialBuf == "RELAY_SELFTEST" && gNode) {
                 const auto st = gNode->relay().runControlledSelfTest(true, false);
                 Serial.printf("[PoleRelaySelfTest] id=%s BLOCKED: %s. Ensure live mains/load is disconnected, then send: RELAY_SELFTEST CONFIRM_NO_LIVE_LOAD\n",
@@ -1250,6 +1285,22 @@ void setup() {
                   selfIdStr(),
                   mscb::ota::OtaBootValidator::stateToString(bootState),
                   mscb::ota::OtaBootValidator::imageStateToString(gBootValidator.initialImageState()));
+    const char* regName = (gNode->regState() == mscb::mesh::RegStateWire::ACTIVE)
+        ? "ACTIVE"
+        : ((gNode->regState() == mscb::mesh::RegStateWire::DELETED)
+               ? "DELETED"
+               : "UNREGISTERED_OR_PENDING");
+    Serial.printf("Pole %s | [PoleNVS] pole_id=%s nvs_opened=%s reg_state=%s reg_state_source=%s "
+                  "parent=%s hops=%s fw_version=%s reset_reason=%s\n",
+                  selfIdStr(),
+                  selfIdStr(),
+                  gBootCtx.nvsOpened ? "YES" : "NO",
+                  regName,
+                  gBootCtx.regStateSourceStr,
+                  gNode->hasParent() ? mscb::mesh::formatNodeId(gNode->primaryParentId()).c_str() : "NONE",
+                  gNode->hasParent() ? std::to_string(gNode->hopCount()).c_str() : "NONE",
+                  MSCB_FW_VERSION,
+                  mscb::resetReasonToString(gPoleResetReason));
     Serial.printf("Pole %s | LoRa Radio Status: %s | Parent=%s | Backup=%s | Hops=%u\n",
                   selfIdStr(),
                   gRadioReady ? "READY" : "FAILED",
@@ -1431,23 +1482,56 @@ void loop() {
             if (mscb::mesh::encodePacket(txPkt, wire, sizeof(wire), wireLen)) {
                 if (LoRa.beginPacket()) {
                     gNode->reportTxPacketStarted(txPkt, now);
-                    LoRa.write(wire, wireLen);
-                    const bool ok = (LoRa.endPacket() == 1);
-                    LoRa.receive();
-                    gTxPacer.onRadioTxComplete(wireLen, millis());
-                    if (txPkt.msgType == mscb::mesh::MeshMsgType::DISCOVERY_REPORT) {
-                        Serial.printf("[PoleLoRa] id=%s Discovery report local TX %s (next_hop=%s; Gateway RX unconfirmed until ROUTE_ASSIGN).\n",
-                                      selfIdStr(),
-                                      ok ? "OK" : "FAILED",
-                                      mscb::mesh::formatNodeId(txPkt.nextHopId).c_str());
+                    const size_t written = LoRa.write(wire, wireLen);
+                    if (written != wireLen) {
+                        ++gTxWriteFailCount;
+                        LoRa.receive();
+                        if (gLastTxStageFailLogMs == 0 || (now - gLastTxStageFailLogMs >= 2000UL)) {
+                            gLastTxStageFailLogMs = now;
+                            Serial.printf("[PoleLoRa] id=%s ERROR: LoRa.write short (%u/%u) msg=%s; aborted TX.\n",
+                                          selfIdStr(),
+                                          static_cast<unsigned>(written),
+                                          static_cast<unsigned>(wireLen),
+                                          mscb::pole::meshMsgTypeToString(static_cast<uint8_t>(txPkt.msgType)));
+                        }
+                        gNode->reportTxPacketCompleted(txPkt, false, millis());
+                    } else {
+                        const int endRes = LoRa.endPacket();
+                        const bool ok = (endRes == 1);
+                        LoRa.receive();
+                        const uint32_t txDoneMs = millis();
+                        gTxPacer.onRadioTxComplete(wireLen, txDoneMs);
+                        if (!ok) {
+                            ++gTxEndPacketFailCount;
+                        }
+                        if (txPkt.msgType == mscb::mesh::MeshMsgType::DISCOVERY_REPORT) {
+                            Serial.printf("[PoleLoRa] id=%s Discovery report local TX %s (next_hop=%s; Gateway RX unconfirmed until ROUTE_ASSIGN).\n",
+                                          selfIdStr(),
+                                          ok ? "OK" : "FAILED",
+                                          mscb::mesh::formatNodeId(txPkt.nextHopId).c_str());
+                        }
+                        gNode->reportTxPacketCompleted(txPkt, ok, txDoneMs);
                     }
-                    gNode->reportTxPacketCompleted(txPkt, ok, now);
                 } else {
+                    ++gTxBeginPacketFailCount;
                     LoRa.receive();
+                    if (gLastTxStageFailLogMs == 0 || (now - gLastTxStageFailLogMs >= 2000UL)) {
+                        gLastTxStageFailLogMs = now;
+                        Serial.printf("[PoleLoRa] id=%s ERROR: LoRa.beginPacket() failed msg=%s.\n",
+                                      selfIdStr(),
+                                      mscb::pole::meshMsgTypeToString(static_cast<uint8_t>(txPkt.msgType)));
+                    }
                     gNode->reportTxPacketCompleted(txPkt, false, now);
                 }
             } else {
-                gNode->reportTxPacketCompleted(txPkt, false, now);
+                if (gLastTxStageFailLogMs == 0 || (now - gLastTxStageFailLogMs >= 2000UL)) {
+                    gLastTxStageFailLogMs = now;
+                    Serial.printf("[PoleLoRa] id=%s ERROR: encodePacket() failed msg=%s payload_len=%u.\n",
+                                  selfIdStr(),
+                                  mscb::pole::meshMsgTypeToString(static_cast<uint8_t>(txPkt.msgType)),
+                                  static_cast<unsigned>(txPkt.payloadLen));
+                }
+                gNode->reportTxPacketEncodeFailed(txPkt, now);
             }
         }
     }

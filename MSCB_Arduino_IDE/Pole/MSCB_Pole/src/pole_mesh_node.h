@@ -159,6 +159,7 @@ public:
     void reportParentTxFailure(uint32_t nowMs);
     void reportTxPacketStarted(const mesh::MeshPacket& pkt, uint32_t nowMs);
     void reportTxPacketCompleted(const mesh::MeshPacket& pkt, bool ok, uint32_t nowMs);
+    void reportTxPacketEncodeFailed(const mesh::MeshPacket& pkt, uint32_t nowMs);
 
     bool popTxPacket(mesh::MeshPacket& outPkt);
     bool hasPendingTx() const { return !txQueue_.empty(); }
@@ -279,6 +280,10 @@ public:
     uint32_t discoveryTxStartedCount() const { return discoveryTxStartedCount_; }
     uint32_t discoveryTxOkCount() const { return discoveryTxOkCount_; }
     uint32_t discoveryTxFailCount() const { return discoveryTxFailCount_; }
+    uint32_t discoveryEncodeFailCount() const { return discoveryEncodeFailCount_; }
+    uint32_t packetEncodeFailCount() const { return packetEncodeFailCount_; }
+    bool discoveryPending() const { return discoveryPending_; }
+    bool lastDiscoveryAgeMs(uint32_t nowMs, uint32_t& outAgeMs) const;
     const char* lastDiscoveryTxResult() const { return lastDiscoveryTxResult_; }
     uint32_t routeAssignRxCount() const { return routeAssignRxCount_; }
     uint32_t routeAssignAcceptedCount() const { return routeAssignAcceptedCount_; }
@@ -332,6 +337,7 @@ public:
     uint32_t gatewayBeaconRejectOriginCount() const { return gatewayBeaconRejectOriginCount_; }
     uint32_t gatewayBeaconRejectNextHopCount() const { return gatewayBeaconRejectNextHopCount_; }
     uint32_t gatewayBeaconPayloadDecodeFailCount() const { return gatewayBeaconPayloadDecodeFailCount_; }
+    uint32_t validBeaconNoParentCount() const { return validBeaconNoParentCount_; }
     bool hasLastRxPacket() const { return hasLastRxPacket_; }
     int16_t lastRxRssi() const { return lastRxRssi_; }
     float lastRxSnrDb() const { return lastRxSnrDb_; }
@@ -454,6 +460,12 @@ private:
     uint32_t discoveryTxStartedCount_ = 0;
     uint32_t discoveryTxOkCount_      = 0;
     uint32_t discoveryTxFailCount_    = 0;
+    uint32_t discoveryEncodeFailCount_ = 0;
+    uint32_t packetEncodeFailCount_   = 0;
+    uint8_t  discoveryRetryAttempts_  = 0;
+    uint32_t discoveryNextRetryAtMs_  = 0;
+    bool     hasLastDiscoveryTxCompleted_ = false;
+    uint32_t lastDiscoveryTxCompletedMs_  = 0;
     bool     lastDiscoveryTxOk_       = true;
     char     lastDiscoveryTxResult_[24] = "NONE";
     uint32_t routeAssignRxCount_   = 0;
@@ -507,6 +519,7 @@ private:
     uint32_t gatewayBeaconRejectOriginCount_ = 0;
     uint32_t gatewayBeaconRejectNextHopCount_ = 0;
     uint32_t gatewayBeaconPayloadDecodeFailCount_ = 0;
+    uint32_t validBeaconNoParentCount_ = 0;
     bool     hasLastRxPacket_      = false;
     int16_t  lastRxRssi_           = -127;
     float    lastRxSnrDb_          = 0.0f;
@@ -650,11 +663,17 @@ struct PoleLoraDiagContext {
     uint32_t nowMs            = 0;
     uint8_t  protocolVersion  = mesh::kProtocolVersion;
     const char* fwVersion     = nullptr;
+    const char* regStateSource = "UNKNOWN";
+    bool     nvsOpened        = false;
+    uint32_t txBeginPacketFailCount = 0;
+    uint32_t txWriteFailCount       = 0;
+    uint32_t txEndPacketFailCount   = 0;
     lora::Sx1278RxDiagState sx1278{};
 };
 
 const char* meshMsgTypeToString(uint8_t msgType);
 std::string formatPoleLoraDiagLine(const PoleMeshNode& node, const PoleLoraDiagContext& ctx);
+std::string formatPoleDiscoveryDiagLine(const PoleMeshNode& node, const PoleLoraDiagContext& ctx);
 
 } // namespace pole
 } // namespace mscb

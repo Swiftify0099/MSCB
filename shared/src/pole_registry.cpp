@@ -1,8 +1,9 @@
 #include "pole_registry.h"
 
 #include <algorithm>
-#include "telegram_paginator.h"
 #include <cctype>
+#include "secure_mesh.h"
+#include "telegram_paginator.h"
 
 namespace mscb {
 
@@ -78,6 +79,65 @@ std::vector<PoleRecord> PoleRegistry::getDescendantsOf(uint64_t rootParentId, bo
     return out;
 }
 
+const char* PoleRegistry::relayFeedbackSourceToString(RelayFeedbackSource src) {
+    switch (src) {
+        case RelayFeedbackSource::HEARTBEAT:         return "HEARTBEAT";
+        case RelayFeedbackSource::RELAY_ACK:         return "RELAY_ACK";
+        case RelayFeedbackSource::RELAY_UNCONFIGURED: return "RELAY_UNCONFIGURED";
+        case RelayFeedbackSource::GPIO_READBACK_FAIL: return "GPIO_READBACK_FAIL";
+        case RelayFeedbackSource::CMD_TIMEOUT:       return "CMD_TIMEOUT";
+        case RelayFeedbackSource::HEARTBEAT_UNKNOWN: return "HEARTBEAT_UNKNOWN";
+        case RelayFeedbackSource::NONE:
+        default:                                     return "NONE";
+    }
+}
+
+std::string PoleRegistry::describeRelayStatusReason(const PoleRecord& rec) {
+    if (rec.confirmedRelayState == 1) {
+        if (rec.relayFeedbackSource == RelayFeedbackSource::RELAY_ACK) {
+            return "Confirmed ON via destination RELAY_ACK (SEQ " +
+                   std::to_string(rec.lastAckedRelaySeq) + ", GPIO26 verified)";
+        }
+        return "Confirmed ON via live Heartbeat telemetry";
+    }
+    if (rec.confirmedRelayState == 0) {
+        if (rec.relayFeedbackSource == RelayFeedbackSource::RELAY_ACK) {
+            return "Confirmed OFF via destination RELAY_ACK (SEQ " +
+                   std::to_string(rec.lastAckedRelaySeq) + ", GPIO26 verified)";
+        }
+        return "Confirmed OFF via live Heartbeat telemetry";
+    }
+
+    if (rec.relayFeedbackSource == RelayFeedbackSource::RELAY_UNCONFIGURED) {
+        return "Destination Pole reported relay polarity UNCONFIRMED (GPIO26 kept disabled)";
+    }
+    if (rec.relayFeedbackSource == RelayFeedbackSource::GPIO_READBACK_FAIL) {
+        return "Destination Pole reported GPIO26 readback/pin failure (physical state unverified)";
+    }
+    if (rec.relayFeedbackSource == RelayFeedbackSource::CMD_TIMEOUT) {
+        return "Last relay command timed out without destination RELAY_ACK (physical state unverified)";
+    }
+    if (rec.relayFeedbackSource == RelayFeedbackSource::HEARTBEAT_UNKNOWN) {
+        return "Pole Heartbeat reported relay state UNKNOWN (GPIO26 not initialized or boot restore failed)";
+    }
+    if (rec.state == PoleRegState::PENDING) {
+        return "Pending registration; awaiting admin approval and activation";
+    }
+    if (rec.state == PoleRegState::DELETED) {
+        return "Pole is Deleted; relay feedback inactive";
+    }
+    if (rec.onlineState == PoleOnlineState::CONFIRMED_OFFLINE) {
+        return "Pole is OFFLINE; physical relay state cannot be confirmed";
+    }
+    if (!isOperationalForRelay(rec)) {
+        return "Route saved in Gateway only; awaiting destination ROUTE_ASSIGN_ACK and first Heartbeat/RELAY_ACK";
+    }
+    if (!rec.relayUnconfirmedReason.empty() && rec.relayUnconfirmedReason != "NONE") {
+        return rec.relayUnconfirmedReason;
+    }
+    return "Awaiting first Heartbeat telemetry or RELAY_ACK from Pole";
+}
+
 bool PoleRegistry::updateRelayFeedback(uint64_t poleId, uint32_t seq, uint8_t confirmedRelayState) {
     PoleRecord* rec = findMutable(poleId);
     if (!rec) return false;
@@ -88,6 +148,49 @@ bool PoleRegistry::updateRelayFeedback(uint64_t poleId, uint32_t seq, uint8_t co
         rec->lastCmdSeq = seq;
     }
     rec->confirmedRelayState = confirmedRelayState;
+    if (confirmedRelayState <= 1) {
+        rec->lastAckedRelaySeq      = seq;
+        rec->relayFeedbackSource    = RelayFeedbackSource::RELAY_ACK;
+        rec->relayUnconfirmedReason = "NONE";
+    } else {
+        rec->relayFeedbackSource    = RelayFeedbackSource::GPIO_READBACK_FAIL;
+        rec->relayUnconfirmedReason = "Destination Pole reported UNKNOWN relay state on RELAY_ACK";
+    }
+    return true;
+}
+
+bool PoleRegistry::recordRelayExecutionFailure(uint64_t poleId, uint32_t seq, uint8_t execStatus) {
+    PoleRecord* rec = findMutable(poleId);
+    if (!rec) return false;
+    if (seq > 0 && seq < rec->lastAckedRelaySeq) {
+        return false;
+    }
+    if (seq > rec->lastCmdSeq) {
+        rec->lastCmdSeq = seq;
+    }
+    rec->confirmedRelayState = 2; // UNCONFIRMED / UNKNOWN
+    if (execStatus == static_cast<uint8_t>(security::AckExecStatus::RELAY_UNCONFIGURED)) {
+        rec->relayFeedbackSource    = RelayFeedbackSource::RELAY_UNCONFIGURED;
+        rec->relayUnconfirmedReason = "Destination Pole reported relay polarity UNCONFIRMED (GPIO26 kept disabled)";
+    } else {
+        rec->relayFeedbackSource    = RelayFeedbackSource::GPIO_READBACK_FAIL;
+        rec->relayUnconfirmedReason = "Destination Pole reported GPIO26 readback/pin failure (physical state unverified)";
+    }
+    return true;
+}
+
+bool PoleRegistry::recordRelayCommandTimeout(uint64_t poleId, uint32_t seq) {
+    PoleRecord* rec = findMutable(poleId);
+    if (!rec) return false;
+    if (seq > 0 && seq < rec->lastAckedRelaySeq) {
+        return false;
+    }
+    if (seq > rec->lastCmdSeq) {
+        rec->lastCmdSeq = seq;
+    }
+    rec->confirmedRelayState    = 2; // UNCONFIRMED / UNKNOWN
+    rec->relayFeedbackSource    = RelayFeedbackSource::CMD_TIMEOUT;
+    rec->relayUnconfirmedReason = "Last relay command timed out without destination RELAY_ACK (physical state unverified)";
     return true;
 }
 
@@ -104,7 +207,9 @@ bool PoleRegistry::updateHeartbeatTelemetry(const mesh::HeartbeatPayload& hb,
                                             uint32_t nowMs,
                                             uint32_t nowEpochSec) {
     PoleRecord* rec = findMutable(hb.poleId);
-    if (!rec) return false;
+    if (!rec || rec->state != PoleRegState::ACTIVE) {
+        return false;
+    }
 
     if (hb.parentId != 0 && hb.parentId != rec->poleId) {
         const bool parentValid =
@@ -114,12 +219,25 @@ bool PoleRegistry::updateHeartbeatTelemetry(const mesh::HeartbeatPayload& hb,
             rec->parentId = hb.parentId;
         }
     }
-    rec->hopCount            = hb.hopCount;
-    rec->rssi                = hb.parentRssi;
-    rec->snrX4               = hb.parentSnrX4;
-    rec->linkScore           = hb.linkScore;
-    rec->lastSeenMs          = nowMs;
-    rec->confirmedRelayState = hb.relayState;
+    rec->hopCount   = hb.hopCount;
+    rec->rssi       = hb.parentRssi;
+    rec->snrX4      = hb.parentSnrX4;
+    rec->linkScore  = hb.linkScore;
+    rec->lastSeenMs = nowMs;
+
+    // Ignore older in-flight heartbeats created prior to the newest confirmed RELAY_ACK SEQ
+    // so an out-of-order queued heartbeat cannot regress a newly confirmed ON/OFF output.
+    if (hb.lastExecutedSeq >= rec->lastAckedRelaySeq && hb.relayState <= 2) {
+        rec->confirmedRelayState = hb.relayState;
+        if (hb.relayState <= 1) {
+            rec->relayFeedbackSource    = RelayFeedbackSource::HEARTBEAT;
+            rec->relayUnconfirmedReason = "NONE";
+        } else {
+            rec->relayFeedbackSource    = RelayFeedbackSource::HEARTBEAT_UNKNOWN;
+            rec->relayUnconfirmedReason =
+                "Pole Heartbeat reported relay state UNKNOWN (GPIO26 not initialized or boot restore failed)";
+        }
+    }
     if (hb.lastExecutedSeq > rec->lastCmdSeq) {
         rec->lastCmdSeq = hb.lastExecutedSeq;
     }
@@ -229,6 +347,10 @@ DiscoveryOutcome PoleRegistry::onDiscoveryReport(const mesh::DiscoveryReportPayl
         rec.parentId = report.selectedParentId != 0
             ? report.selectedParentId
             : mesh::kGatewayNodeId;
+        rec.confirmedRelayState    = 2;
+        rec.lastAckedRelaySeq      = 0;
+        rec.relayFeedbackSource    = RelayFeedbackSource::NONE;
+        rec.relayUnconfirmedReason = "Pending registration; awaiting admin approval and activation";
         applyReportMetrics(rec, report, nowMs);
         records_.push_back(rec);
         return DiscoveryOutcome::NEW_PENDING;
@@ -398,6 +520,10 @@ bool PoleRegistry::registerPendingPole(uint64_t poleId,
     rec->redetectNotified              = false;
     rec->pendingNoticeQueued           = false;
     rec->redetectNoticeQueued          = false;
+    rec->confirmedRelayState           = 2;
+    rec->lastAckedRelaySeq             = 0;
+    rec->relayFeedbackSource           = RelayFeedbackSource::NONE;
+    rec->relayUnconfirmedReason        = "Registration saved in Gateway; awaiting ROUTE_ASSIGN_ACK and first Heartbeat telemetry";
     rec->routeAssignOrigin             = PoleRouteOrigin::NEW_REGISTER;
     resetRouteAssignPending(*rec);
     return true;
@@ -434,6 +560,9 @@ bool PoleRegistry::deletePole(uint64_t poleId, uint32_t epochSec, std::string& o
     rec->redetectNoticeDelivered         = false;
     rec->redetectNoticeLastFailure       = "NONE";
     rec->redetectNoticeRetryCount        = 0;
+    rec->confirmedRelayState             = 2;
+    rec->relayFeedbackSource             = RelayFeedbackSource::NONE;
+    rec->relayUnconfirmedReason          = "Pole is Deleted; relay feedback inactive";
     rec->routeAssignOrigin               = PoleRouteOrigin::DELETE;
     resetRouteAssignPending(*rec);
     return true;
@@ -479,6 +608,10 @@ bool PoleRegistry::restoreDeletedPole(uint64_t poleId, uint32_t epochSec, std::s
     rec->redetectNotified              = false;
     rec->pendingNoticeQueued           = false;
     rec->redetectNoticeQueued          = false;
+    rec->confirmedRelayState           = 2;
+    rec->lastAckedRelaySeq             = 0;
+    rec->relayFeedbackSource           = RelayFeedbackSource::NONE;
+    rec->relayUnconfirmedReason        = "Restore saved in Gateway; awaiting ROUTE_ASSIGN_ACK and first Heartbeat telemetry";
     rec->routeAssignOrigin             = PoleRouteOrigin::RESTORE;
     resetRouteAssignPending(*rec);
     return true;
@@ -521,6 +654,10 @@ bool PoleRegistry::reregisterDeletedPole(uint64_t poleId,
     rec->redetectNotified              = false;
     rec->pendingNoticeQueued           = false;
     rec->redetectNoticeQueued          = false;
+    rec->confirmedRelayState           = 2;
+    rec->lastAckedRelaySeq             = 0;
+    rec->relayFeedbackSource           = RelayFeedbackSource::NONE;
+    rec->relayUnconfirmedReason        = "Re-registration saved in Gateway; awaiting ROUTE_ASSIGN_ACK and first Heartbeat telemetry";
     rec->routeAssignOrigin             = PoleRouteOrigin::REREGISTER;
     resetRouteAssignPending(*rec);
     return true;
@@ -717,6 +854,11 @@ bool PoleRegistry::confirmRouteAssign(uint64_t poleId,
     rec->confirmedRouteHops              = effectiveHops;
     rec->routeAssignRetryCooldownUntilMs = 0;
     rec->routeAssignRecoveryCycles       = 0;
+    if (rec->state != PoleRegState::DELETED &&
+        rec->confirmedRelayState == 2 &&
+        rec->relayFeedbackSource == RelayFeedbackSource::NONE) {
+        rec->relayUnconfirmedReason = "Route confirmed via ROUTE_ASSIGN_ACK; awaiting first Heartbeat telemetry or RELAY_ACK";
+    }
     return true;
 }
 

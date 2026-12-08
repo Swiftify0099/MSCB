@@ -727,6 +727,135 @@ void test_delete_redetect_and_admin_reregister_lifecycle() {
                                                   static_cast<uint8_t>(PoleRegState::ACTIVE), kPole2Id, 2));
 }
 
+// ============================================================================
+// Phase 6 Tests — UNCONFIRMED Relay Reason & Live Telemetry / ACK Updates
+// ============================================================================
+void test_unconfirmed_relay_reasons_and_heartbeat_or_ack_updates() {
+    PoleRegistry reg;
+    mesh::DiscoveryReportPayload rpt{};
+    rpt.poleId = kPole1Id;
+    rpt.selectedParentId = mesh::kGatewayNodeId;
+    rpt.hopCount = 1;
+    rpt.parentLinkScore = 94;
+    rpt.parentRssi = -52;
+    rpt.parentSnrX4 = 36;
+    TEST_ASSERT_EQUAL_UINT8(static_cast<uint8_t>(DiscoveryOutcome::NEW_PENDING),
+                            static_cast<uint8_t>(reg.onDiscoveryReport(rpt, 1000)));
+
+    // 1. Stray heartbeat for PENDING pole must NOT mutate relay state
+    mesh::HeartbeatPayload strayHb{};
+    strayHb.poleId     = kPole1Id;
+    strayHb.parentId   = mesh::kGatewayNodeId;
+    strayHb.hopCount   = 1;
+    strayHb.relayState = 0;
+    TEST_ASSERT_FALSE(reg.updateHeartbeatTelemetry(strayHb, 1050, kEpochSec));
+    TEST_ASSERT_EQUAL_UINT8(2, reg.find(kPole1Id)->confirmedRelayState);
+
+    // 2. Register ACTIVE (awaiting ROUTE_ASSIGN_ACK) -> Telegram shows Registration, Connection & UNCONFIRMED reason
+    std::string err;
+    TEST_ASSERT_TRUE(reg.registerPendingPole(kPole1Id, "North-01", "Highway", mesh::kGatewayNodeId, kEpochSec, err));
+    TelegramRouter router;
+    RouterInputContext ctx = makeBaseRouterCtx(reg, 1100);
+    const RouterOutput beforeRa = router.handleIncoming("10001", "av:112233445566", true, ctx);
+    TEST_ASSERT_NOT_NULL(std::strstr(beforeRa.replyText.c_str(), "Registration / Route: ACTIVE (Gateway Saved ONLY"));
+    TEST_ASSERT_NOT_NULL(std::strstr(beforeRa.replyText.c_str(), "Relay Output: UNCONFIRMED"));
+    TEST_ASSERT_NOT_NULL(std::strstr(beforeRa.replyText.c_str(), "ROUTE_ASSIGN_ACK"));
+
+    // 3. Confirm ROUTE_ASSIGN_ACK -> reason updates accurately to awaiting Heartbeat / RELAY_ACK
+    TEST_ASSERT_TRUE(reg.confirmRouteAssign(
+        kPole1Id, 10, 1200, 1, static_cast<uint8_t>(PoleRegState::ACTIVE), mesh::kGatewayNodeId, {kPole1Id}));
+    ctx = makeBaseRouterCtx(reg, 1250);
+    const RouterOutput afterRa = router.handleIncoming("10001", "av:112233445566", true, ctx);
+    TEST_ASSERT_NOT_NULL(std::strstr(afterRa.replyText.c_str(), "Route Confirmed via ROUTE_ASSIGN_ACK"));
+    TEST_ASSERT_NOT_NULL(std::strstr(afterRa.replyText.c_str(), "Relay Output: UNCONFIRMED"));
+    TEST_ASSERT_NOT_NULL(std::strstr(afterRa.replyText.c_str(), "awaiting first Heartbeat"));
+
+    // 4. Real Heartbeat with relayState=OFF updates UNCONFIRMED -> OFF cleanly (without faking)
+    OfflineMonitor monitor;
+    HealthAlertEvent recEv{};
+    mesh::HeartbeatPayload liveHb{};
+    liveHb.poleId          = kPole1Id;
+    liveHb.parentId        = mesh::kGatewayNodeId;
+    liveHb.hopCount        = 1;
+    liveHb.relayState      = static_cast<uint8_t>(security::RelayOutputState::OFF);
+    liveHb.lastExecutedSeq = 0;
+    liveHb.voltageStatus   = static_cast<uint8_t>(mesh::VoltageSensorStatus::UNCALIBRATED);
+    TEST_ASSERT_TRUE(reg.updateHeartbeatTelemetry(liveHb, 2000, kEpochSec + 5));
+    (void)monitor.onPoleCommunication(reg, kPole1Id, 2000, kEpochSec + 5, recEv);
+    TEST_ASSERT_EQUAL_UINT8(static_cast<uint8_t>(security::RelayOutputState::OFF),
+                            reg.find(kPole1Id)->confirmedRelayState);
+    ctx = makeBaseRouterCtx(reg, 2100);
+    const RouterOutput afterHb = router.handleIncoming("10001", "av:112233445566", true, ctx);
+    TEST_ASSERT_NOT_NULL(std::strstr(afterHb.replyText.c_str(), "Connection Status: Online"));
+    TEST_ASSERT_NOT_NULL(std::strstr(afterHb.replyText.c_str(), "Relay Output: OFF"));
+    TEST_ASSERT_NOT_NULL(std::strstr(afterHb.replyText.c_str(), "Heartbeat telemetry"));
+
+    // 5. Confirmed RELAY_ACK (SEQ 5, ON) sets lastAckedRelaySeq=5; older queued Heartbeat (seq=0) cannot regress ON->OFF
+    TEST_ASSERT_TRUE(reg.updateRelayFeedback(kPole1Id, 5, static_cast<uint8_t>(security::RelayOutputState::ON)));
+    TEST_ASSERT_TRUE(reg.updateHeartbeatTelemetry(liveHb, 2200, kEpochSec + 6));
+    TEST_ASSERT_EQUAL_UINT8(static_cast<uint8_t>(security::RelayOutputState::ON),
+                            reg.find(kPole1Id)->confirmedRelayState);
+
+    // 6. Real failures (RELAY_UNCONFIGURED / CMD_TIMEOUT / HEARTBEAT_UNKNOWN) explain exact UNCONFIRMED cause
+    TEST_ASSERT_TRUE(reg.recordRelayExecutionFailure(
+        kPole1Id, 6, static_cast<uint8_t>(security::AckExecStatus::RELAY_UNCONFIGURED)));
+    TEST_ASSERT_EQUAL_UINT8(2, reg.find(kPole1Id)->confirmedRelayState);
+    ctx = makeBaseRouterCtx(reg, 2300);
+    const RouterOutput uncfgView = router.handleIncoming("10001", "av:112233445566", true, ctx);
+    TEST_ASSERT_NOT_NULL(std::strstr(uncfgView.replyText.c_str(), "Relay Output: UNCONFIRMED"));
+    TEST_ASSERT_NOT_NULL(std::strstr(uncfgView.replyText.c_str(), "polarity UNCONFIRMED"));
+
+    TEST_ASSERT_TRUE(reg.recordRelayCommandTimeout(kPole1Id, 7));
+    ctx = makeBaseRouterCtx(reg, 2400);
+    const RouterOutput toView = router.handleIncoming("10001", "av:112233445566", true, ctx);
+    TEST_ASSERT_NOT_NULL(std::strstr(toView.replyText.c_str(), "timed out"));
+
+    // 7. Re-activated Pole resets lastHeartbeatMs_ & sends prompt heartbeat after ROUTE_ASSIGN(ACTIVE)
+    pole::PoleMeshConfig pCfg{};
+    pCfg.heartbeatIntervalMs = 15000;
+    pole::PoleMeshNode reactPole(kPole1Id, pCfg);
+    reactPole.relay().setConfig(26, pole::RelayPolarity::ACTIVE_HIGH);
+    TEST_ASSERT_TRUE(reactPole.relay().begin());
+    mesh::MeshPacket gwB{};
+    gwB.msgType     = mesh::MeshMsgType::GATEWAY_BEACON;
+    gwB.originId    = mesh::kGatewayNodeId;
+    gwB.finalDestId = mesh::kBroadcastNodeId;
+    gwB.prevHopId   = mesh::kGatewayNodeId;
+    gwB.nextHopId   = mesh::kBroadcastNodeId;
+    gwB.packetId    = 1;
+    gwB.maxHops     = 1;
+    mesh::GatewayBeaconPayload gbp{1};
+    TEST_ASSERT_TRUE(mesh::encodeGatewayBeacon(gbp, gwB.payload, sizeof(gwB.payload), gwB.payloadLen));
+    reactPole.onReceivePacket(gwB, -50, 9.0f, 1000);
+    reactPole.setPersistedRegState(mesh::RegStateWire::ACTIVE);
+    reactPole.tick(1500);
+    mesh::MeshPacket drain{};
+    while (reactPole.popTxPacket(drain)) {}
+    TEST_ASSERT_EQUAL_UINT32(1, reactPole.heartbeatQueuedCount());
+
+    // Simulate delete -> ROUTE_ASSIGN(ACTIVE) re-activation at t=3000 -> must heartbeat before 15000ms elapses!
+    reactPole.setPersistedRegState(mesh::RegStateWire::DELETED);
+    mesh::RouteAssignPayload ra{};
+    ra.regState         = static_cast<uint8_t>(mesh::RegStateWire::ACTIVE);
+    ra.assignedParentId = mesh::kGatewayNodeId;
+    ra.epoch            = 20;
+    uint8_t inner[32];
+    uint8_t innerLen = 0;
+    TEST_ASSERT_TRUE(mesh::encodeRouteAssign(ra, inner, sizeof(inner), innerLen));
+    mesh::MeshPacket raPkt{};
+    raPkt.msgType     = mesh::MeshMsgType::ROUTE_ASSIGN;
+    raPkt.originId    = mesh::kGatewayNodeId;
+    raPkt.finalDestId = kPole1Id;
+    raPkt.prevHopId   = mesh::kGatewayNodeId;
+    raPkt.nextHopId   = kPole1Id;
+    raPkt.packetId    = 99;
+    raPkt.maxHops     = mesh::kMaxMeshHops;
+    TEST_ASSERT_TRUE(mesh::wrapRouteEnvelope({kPole1Id}, inner, innerLen, raPkt.payload, sizeof(raPkt.payload), raPkt.payloadLen));
+    reactPole.onReceivePacket(raPkt, -50, 9.0f, 3000);
+    reactPole.tick(3100);
+    TEST_ASSERT_EQUAL_UINT32(2, reactPole.heartbeatQueuedCount());
+}
+
 int main(int argc, char** argv) {
     (void)argc;
     (void)argv;
@@ -735,5 +864,6 @@ int main(int argc, char** argv) {
     RUN_TEST(test_telegram_terminal_cmd_priority_concise_format_and_dedup);
     RUN_TEST(test_offline_detection_verified_ack_liveness_and_heartbeat_tx_tracking);
     RUN_TEST(test_delete_redetect_and_admin_reregister_lifecycle);
+    RUN_TEST(test_unconfirmed_relay_reasons_and_heartbeat_or_ack_updates);
     return UNITY_END();
 }

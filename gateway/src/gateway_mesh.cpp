@@ -1589,6 +1589,23 @@ void GatewayMesh::handleIncomingPacket(const mesh::MeshPacket& pkt, int rxRssi, 
             ++rxStats_.registryUpdateFailCount;
             rxStats_.recordRejection("REGISTRY_IGNORED_INVALID", rxNowMs);
         } else {
+            switch (outcome) {
+                case DiscoveryOutcome::NEW_PENDING:
+                    ++rxStats_.discoveryNewPendingCount;
+                    ++registryNewPendingCount_;
+                    break;
+                case DiscoveryOutcome::UPDATED_PENDING:
+                    ++rxStats_.discoveryUpdatedPendingCount;
+                    break;
+                case DiscoveryOutcome::UPDATED_ACTIVE:
+                    ++rxStats_.discoveryUpdatedActiveCount;
+                    break;
+                case DiscoveryOutcome::REDETECTED_DELETED:
+                    ++rxStats_.discoveryRedetectedDeletedCount;
+                    break;
+                default:
+                    break;
+            }
             ++rxStats_.discoveryAcceptedCount;
             if (registry_.lastPersistSucceeded()) {
                 ++rxStats_.registryUpdateOkCount;
@@ -1603,9 +1620,6 @@ void GatewayMesh::handleIncomingPacket(const mesh::MeshPacket& pkt, int rxRssi, 
             if ((outcome == DiscoveryOutcome::NEW_PENDING ||
                  outcome == DiscoveryOutcome::UPDATED_PENDING) &&
                 !rec.pendingNoticeDelivered && !rec.pendingNoticeQueued) {
-                if (outcome == DiscoveryOutcome::NEW_PENDING) {
-                    ++registryNewPendingCount_;
-                }
                 MeshAdminNotice n;
                 n.type      = MeshNoticeType::NEW_PENDING_POLE;
                 n.poleId    = rpt.poleId;
@@ -2111,6 +2125,13 @@ void GatewayMesh::handleIncomingPacket(const mesh::MeshPacket& pkt, int rxRssi, 
                            security::AckExecStatus::REJECTED_STALE_SEQ &&
                        ack.lastExecSeq > 0) {
                 registry_.recordDispatchedCmdSeq(ack.poleId, ack.lastExecSeq);
+            } else if (static_cast<security::AckExecStatus>(ack.execStatus) ==
+                           security::AckExecStatus::RELAY_UNCONFIGURED ||
+                       static_cast<security::AckExecStatus>(ack.execStatus) ==
+                           security::AckExecStatus::GPIO_READBACK_MISMATCH ||
+                       static_cast<security::AckExecStatus>(ack.execStatus) ==
+                           security::AckExecStatus::INVALID_GPIO) {
+                registry_.recordRelayExecutionFailure(ack.poleId, ack.seq, ack.execStatus);
             }
             MeshAdminNotice n;
             n.type             = MeshNoticeType::CMD_ACK_RESULT;
@@ -2382,6 +2403,7 @@ void GatewayMesh::poll() {
                       static_cast<unsigned>(t.attemptCount),
                       static_cast<unsigned>(t.maxAttempts),
                       static_cast<unsigned>(t.hopCount));
+        registry_.recordRelayCommandTimeout(t.targetPoleId, t.seq);
         MeshAdminNotice n;
         n.type             = MeshNoticeType::CMD_TIMEOUT_RESULT;
         n.poleId           = t.targetPoleId;

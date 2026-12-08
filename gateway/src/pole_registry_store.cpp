@@ -175,7 +175,19 @@ bool PoleRegistryStore::loadFromFlash() {
         rec.registeredEpochSec    = obj["reg_ts"] | 0;
         rec.deletedEpochSec       = obj["del_ts"] | 0;
         rec.lastCmdSeq            = obj["seq"] | 0;
+        rec.lastAckedRelaySeq     = obj["lrs"] | 0;
         rec.confirmedRelayState   = obj["relay"] | 2;
+        const uint8_t rfsRaw      = obj["rfs"] | 0;
+        rec.relayFeedbackSource   = (rfsRaw <= static_cast<uint8_t>(RelayFeedbackSource::HEARTBEAT_UNKNOWN))
+            ? static_cast<RelayFeedbackSource>(rfsRaw)
+            : RelayFeedbackSource::NONE;
+        if (obj.containsKey("rur")) {
+            rec.relayUnconfirmedReason = obj["rur"] | "";
+        } else if (rec.confirmedRelayState == 2) {
+            rec.relayUnconfirmedReason = "Restored without prior relay confirmation; awaiting Heartbeat or RELAY_ACK";
+        } else {
+            rec.relayUnconfirmedReason = "NONE";
+        }
         rec.lastKnownVoltageValid = obj["lkv_ok"] | false;
         rec.lastKnownVoltageDeciV = obj["lkv_dv"] | 0;
         rec.lastKnownVoltageEpochSec = obj["lkv_ts"] | 0;
@@ -265,7 +277,7 @@ bool PoleRegistryStore::saveToFlashLocked() {
         return false;
     }
     const auto& all = registry_.all();
-    DynamicJsonDocument doc(all.size() * 896 + 2048);
+    DynamicJsonDocument doc(all.size() * 1024 + 2048);
     doc["version"] = 3;
     JsonArray arr = doc.createNestedArray("poles");
     for (const auto& r : all) {
@@ -287,7 +299,10 @@ bool PoleRegistryStore::saveToFlashLocked() {
         obj["reg_ts"] = r.registeredEpochSec;
         obj["del_ts"] = r.deletedEpochSec;
         obj["seq"]    = r.lastCmdSeq;
+        obj["lrs"]    = r.lastAckedRelaySeq;
         obj["relay"]  = r.confirmedRelayState;
+        obj["rfs"]    = static_cast<uint8_t>(r.relayFeedbackSource);
+        obj["rur"]    = r.relayUnconfirmedReason.c_str();
         obj["lkv_ok"] = r.lastKnownVoltageValid;
         obj["lkv_dv"] = r.lastKnownVoltageDeciV;
         obj["lkv_ts"] = r.lastKnownVoltageEpochSec;
@@ -588,6 +603,28 @@ bool PoleRegistryStore::updateRelayFeedback(uint64_t poleId, uint32_t seq, uint8
     return ok;
 }
 
+bool PoleRegistryStore::recordRelayExecutionFailure(uint64_t poleId, uint32_t seq, uint8_t execStatus) {
+    xSemaphoreTake(mutex_, portMAX_DELAY);
+    const bool ok = registry_.recordRelayExecutionFailure(poleId, seq, execStatus);
+    if (ok && !saveToFlashLocked()) {
+        Serial.printf("[Registry] ERROR: Failed to persist relay exec failure for %s to LittleFS.\n",
+                      mesh::formatNodeId(poleId).c_str());
+    }
+    xSemaphoreGive(mutex_);
+    return ok;
+}
+
+bool PoleRegistryStore::recordRelayCommandTimeout(uint64_t poleId, uint32_t seq) {
+    xSemaphoreTake(mutex_, portMAX_DELAY);
+    const bool ok = registry_.recordRelayCommandTimeout(poleId, seq);
+    if (ok && !saveToFlashLocked()) {
+        Serial.printf("[Registry] ERROR: Failed to persist relay timeout state for %s to LittleFS.\n",
+                      mesh::formatNodeId(poleId).c_str());
+    }
+    xSemaphoreGive(mutex_);
+    return ok;
+}
+
 bool PoleRegistryStore::recordDispatchedCmdSeq(uint64_t poleId, uint32_t seq) {
     xSemaphoreTake(mutex_, portMAX_DELAY);
     const bool updated = registry_.recordDispatchedCmdSeq(poleId, seq);
@@ -609,6 +646,8 @@ bool PoleRegistryStore::onHeartbeat(const mesh::HeartbeatPayload& hb,
     xSemaphoreTake(mutex_, portMAX_DELAY);
     const PoleRecord* before = registry_.find(hb.poleId);
     const uint64_t prevParent = before ? before->parentId : 0;
+    const uint8_t prevRelayState = before ? before->confirmedRelayState : 2;
+    const PoleOnlineState prevOnlineState = before ? before->onlineState : PoleOnlineState::UNKNOWN;
     const bool prevRLkv = before ? before->lastKnownVoltageValid : false;
     const bool prevYLkv = before ? before->phaseY.lastKnownValid : false;
     const bool prevBLkv = before ? before->phaseB.lastKnownValid : false;
@@ -622,7 +661,12 @@ bool PoleRegistryStore::onHeartbeat(const mesh::HeartbeatPayload& hb,
             ((!prevRLkv && after->lastKnownVoltageValid) ||
              (!prevYLkv && after->phaseY.lastKnownValid) ||
              (!prevBLkv && after->phaseB.lastKnownValid));
-        if ((outEmitRecovery || newlyLearnedLkv || (after && after->parentId != prevParent)) && !saveToFlashLocked()) {
+        const bool relayChanged  = after && (after->confirmedRelayState != prevRelayState);
+        const bool onlineChanged = after && (after->onlineState != prevOnlineState);
+        if ((outEmitRecovery || newlyLearnedLkv ||
+             (after && after->parentId != prevParent) ||
+             relayChanged || onlineChanged) &&
+            !saveToFlashLocked()) {
             Serial.printf("[Registry] ERROR: Failed to persist heartbeat transition for %s to LittleFS.\n",
                           mesh::formatNodeId(hb.poleId).c_str());
         }
