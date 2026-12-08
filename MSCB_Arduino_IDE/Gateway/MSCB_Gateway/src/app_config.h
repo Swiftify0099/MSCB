@@ -56,7 +56,7 @@ constexpr char kNvsNamespace[] = "mscb_gw_cfg";
 
 // Timing intervals (non-blocking)
 constexpr uint32_t kTelegramPollIntervalMs =
-    800; // ~800 ms intended polling interval
+    500; // ~500 ms polling interval for low latency
 constexpr uint32_t kTelegramSocketTimeoutSec = 3; // Bounded TLS read timeout
 constexpr uint32_t kTelegramVerifyRetryMs =
     3000; // Retry getMe() if API temporarily unreachable

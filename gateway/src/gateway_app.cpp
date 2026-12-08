@@ -222,9 +222,14 @@ void GatewayApp::begin() {
                 for (const auto& d : diags) {
                     if (d.poleId == p.poleId) {
                         found = true;
+                        const char* relayStateStr =
+                            (d.lastRelayState == static_cast<uint8_t>(security::RelayOutputState::ON)) ? "ON"
+                            : ((d.lastRelayState == static_cast<uint8_t>(security::RelayOutputState::OFF)) ? "OFF" : "UNKNOWN");
+                        const char* rbStr = (d.lastGpioReadback == 0xFF) ? "N/A"
+                            : (d.lastGpioReadback ? "HIGH" : "LOW");
                         Serial.printf(
                             "[GatewayPoleDiag] pole=%s name=\"%s\" hops=%u cmd_tx=%lu retry=%lu ack_rx=%lu auth_fail=%lu unmatched=%lu timeout=%lu "
-                            "last_cmd=#%lu last_seq=%lu attempt=%u/%u pkt_id=%lu timeout_ms=%lu tx=%s retry_sched=%s ack_auth=%s ack_match=%s result=%s\n",
+                            "last_cmd=#%lu last_seq=%lu last_dest=%s attempt=%u/%u pkt_id=%lu timeout_ms=%lu tx=%s retry_sched=%s ack_auth=%s ack_match=%s final_relay=%s gpio_rb=%s result=%s fail_reason=\"%s\"\n",
                             mesh::formatNodeId(d.poleId).c_str(),
                             p.name.c_str(),
                             static_cast<unsigned>(p.hopCount),
@@ -236,6 +241,7 @@ void GatewayApp::begin() {
                             static_cast<unsigned long>(d.cmdTimeoutCount),
                             static_cast<unsigned long>(d.lastCommandId),
                             static_cast<unsigned long>(d.lastSeq),
+                            d.lastDestPoleId ? mesh::formatNodeId(d.lastDestPoleId).c_str() : "NONE",
                             static_cast<unsigned>(d.lastAttempt),
                             static_cast<unsigned>(d.lastMaxAttempts),
                             static_cast<unsigned long>(d.lastPacketId),
@@ -244,7 +250,10 @@ void GatewayApp::begin() {
                             d.lastRetrySched,
                             d.lastAckAuth,
                             d.lastAckMatch,
-                            d.lastFinalResult);
+                            relayStateStr,
+                            rbStr,
+                            d.lastFinalResult,
+                            d.lastFailureReason);
                         break;
                     }
                 }
@@ -504,6 +513,22 @@ GatewayRuntimeDiagSnapshot GatewayApp::buildDiagSnapshot() const {
     snap.routeAssignAckStaleCount            = gatewayMesh_.routeAssignAckStaleCount();
     snap.routeAssignAckDuplicateCount        = gatewayMesh_.routeAssignAckDuplicateCount();
     snap.routeAssignAckMalformedCount        = gatewayMesh_.routeAssignAckMalformedCount();
+    snap.rawRxPacketCount                    = gatewayMesh_.rawRxPacketCount();
+    snap.rawRxByteCount                      = gatewayMesh_.rawRxByteCount();
+    snap.protocolRejectionCount              = gatewayMesh_.protocolRejectionCount();
+    snap.discoveryAcceptedCount              = gatewayMesh_.discoveryAcceptedCount();
+    snap.discoveryRejectedCount              = gatewayMesh_.discoveryRejectedCount();
+    snap.registryUpdateOkCount               = gatewayMesh_.registryUpdateOkCount();
+    snap.registryUpdateFailCount             = gatewayMesh_.registryUpdateFailCount();
+    snap.hasLastDiscovery                    = gatewayMesh_.hasLastDiscovery();
+    snap.lastDiscoveryPoleId                 = gatewayMesh_.lastDiscoveryPoleId();
+    snap.lastDiscoveryRssi                   = gatewayMesh_.lastDiscoveryRssi();
+    snap.lastDiscoverySnrDb                  = gatewayMesh_.lastDiscoverySnrDb();
+    snap.lastDiscoveryMs                     = gatewayMesh_.lastDiscoveryMs();
+    snap.hasLastRxMsg                        = gatewayMesh_.hasLastRxMsg();
+    snap.lastRxMsgType                       = gatewayMesh_.lastRxMsgType();
+    snap.lastRejectionReason                 = gatewayMesh_.lastRejectionReason();
+    snap.lastRejectionMs                     = gatewayMesh_.lastRejectionMs();
     return snap;
 }
 

@@ -855,7 +855,7 @@ void pollSerialProvisioning() {
 
                 Serial.printf(
                     "[PoleConfig] id=%s fw_version=%s proto_ver=%u dio0_gpio=%d relay_gpio=%d relay_polarity=%s relay_init=%s "
-                    "relay_readback=%s relay_boot_restore=%s(%s) parent=%s backup=%s hops=%u\n"
+                    "relay_readback=%s relay_self_test=\"%s\" relay_boot_restore=%s(%s) parent=%s backup=%s hops=%u\n"
                     "[PoleSec] id=%s %s KEY_FINGERPRINT=%s %s NONCE_FAILURE_REASON=%s\n"
                     "[PoleStats] id=%s last_exec_seq=%lu last_cmd_id=%lu tx_q=%u/%u pending_ack_q=%u/%u "
                     "cmd_rx=%lu auth_fail=%lu exec_ok=%lu exec_fail=%lu ack_seal_fail=%lu "
@@ -873,6 +873,7 @@ void pollSerialProvisioning() {
                     mscb::pole::RelayDriver::polarityToString(gNode->relay().polarity()),
                     initStr,
                     rbStr,
+                    gNode->relay().lastSelfTestResult().summary,
                     gNode->bootRelayRestoreFailed()
                         ? "FAILED"
                         : (gNode->bootRelayRestoreAttempted() ? "OK" : "SKIPPED"),
@@ -1018,8 +1019,27 @@ void pollSerialProvisioning() {
                 }
             } else if (gSerialBuf == "SHOW_LORA_DIAG" && gNode) {
                 Serial.println(mscb::pole::formatPoleLoraDiagLine(*gNode, buildPoleLoraDiagContext(millis())).c_str());
+            } else if (gSerialBuf == "RELAY_SELFTEST" && gNode) {
+                const auto st = gNode->relay().runControlledSelfTest(true, false);
+                Serial.printf("[PoleRelaySelfTest] id=%s BLOCKED: %s. Ensure live mains/load is disconnected, then send: RELAY_SELFTEST CONFIRM_NO_LIVE_LOAD\n",
+                              selfIdStr(),
+                              st.summary);
+            } else if (gSerialBuf == "RELAY_SELFTEST CONFIRM_NO_LIVE_LOAD" && gNode) {
+                const auto st = gNode->relay().runControlledSelfTest(true, true);
+                Serial.printf("[PoleRelaySelfTest] id=%s attempted=%s passed=%s step1_off=%s(rb=%u) step2_on=%s(rb=%u) step3_off=%s(rb=%u) summary=\"%s\"\n"
+                              "[PoleRelaySelfTest] NOTE: GPIO26 logic-level verification only; verify physical relay contact switching separately with mains disconnected.\n",
+                              selfIdStr(),
+                              st.attempted ? "YES" : "NO",
+                              st.passed ? "PASS" : "FAIL",
+                              st.step1OffOk ? "OK" : "FAIL",
+                              static_cast<unsigned>(st.step1OffReadback),
+                              st.step2OnOk ? "OK" : "FAIL",
+                              static_cast<unsigned>(st.step2OnReadback),
+                              st.step3ReturnOffOk ? "OK" : "FAIL",
+                              static_cast<unsigned>(st.step3ReturnOffReadback),
+                              st.summary);
             } else if (!gSerialBuf.isEmpty()) {
-                Serial.printf("[Pole] id=%s Commands: SET_MESH_KEY <32hex>, SET_RELAY_POLARITY ACTIVE_LOW|ACTIVE_HIGH, SHOW_CONFIG, SHOW_RELAY_DIAG, SHOW_LORA_DIAG\n",
+                Serial.printf("[Pole] id=%s Commands: SET_MESH_KEY <32hex>, SET_RELAY_POLARITY ACTIVE_LOW|ACTIVE_HIGH, RELAY_SELFTEST CONFIRM_NO_LIVE_LOAD, SHOW_CONFIG, SHOW_RELAY_DIAG, SHOW_LORA_DIAG\n",
                               selfIdStr());
             }
             gSerialBuf.clear();
@@ -1065,9 +1085,17 @@ bool initPoleLora() {
     } else {
         LoRa.disableCrc();
     }
+    LoRa.setGain(0);
     LoRa.receive();
 
-    Serial.printf("Pole %s | [PoleLoRa] Ready: freq=%ld Hz SF%u BW=%ld Hz CR=4/%u Preamble=%u CRC=%s TX=%u dBm Sync=0x%02X\n",
+    mscb::lora::ArduinoSx1278RxBus regBus(pins.nss);
+    const uint8_t regVer  = regBus.readRegister(mscb::lora::sx1278::kRegVersion);
+    const uint8_t regMode = regBus.readRegister(mscb::lora::sx1278::kRegOpMode);
+    const uint8_t regMc1  = regBus.readRegister(0x1DU);
+    const uint8_t regMc2  = regBus.readRegister(0x1EU);
+    const uint8_t regSync = regBus.readRegister(0x39U);
+    Serial.printf("Pole %s | [PoleLoRa] Ready: freq=%ld Hz SF%u BW=%ld Hz CR=4/%u Preamble=%u CRC=%s TX=%u dBm Sync=0x%02X "
+                  "(reg_ver=0x%02X op_mode=0x%02X mc1=0x%02X mc2=0x%02X sync_rb=0x%02X)\n",
                   selfIdStr(),
                   rf.frequencyHz,
                   rf.spreadingFactor,
@@ -1076,7 +1104,12 @@ bool initPoleLora() {
                   static_cast<unsigned>(rf.preambleSymbols),
                   rf.crcEnabled ? "ON" : "OFF",
                   rf.txPowerDbm,
-                  rf.syncWord);
+                  rf.syncWord,
+                  static_cast<unsigned>(regVer),
+                  static_cast<unsigned>(regMode),
+                  static_cast<unsigned>(regMc1),
+                  static_cast<unsigned>(regMc2),
+                  static_cast<unsigned>(regSync));
     return true;
 }
 
@@ -1461,7 +1494,7 @@ void loop() {
         const auto& rVm = gNode->voltageSensors().phaseR().latest();
         const auto& yVm = gNode->voltageSensors().phaseY().latest();
         const auto& bVm = gNode->voltageSensors().phaseB().latest();
-        Serial.printf("[Pole] id=%s parent=%s backup=%s hops=%u raw_rx=%lu dec_ok=%lu dec_fail=%lu gw_rx=%lu disc_q=%lu route_rx=%lu "
+        Serial.printf("[Pole] id=%s parent=%s backup=%s hops=%u raw_rx=%lu dec_ok=%lu dec_fail=%lu gw_rx=%lu disc_q=%lu disc_tx_ok=%lu disc_tx_fail=%lu route_rx=%lu "
                       "relay=%u volt_st=R:%u/Y:%u/B:%u R=%.1fV Y=%.1fV B=%.1fV hb=%lu time=%s\n",
                       mscb::mesh::formatNodeId(gNode->selfId()).c_str(),
                       gNode->hasParent() ? mscb::mesh::formatNodeId(gNode->primaryParentId()).c_str() : "NONE",
@@ -1472,6 +1505,8 @@ void loop() {
                       static_cast<unsigned long>(gNode->packetDecodeFailCount()),
                       static_cast<unsigned long>(gNode->gatewayBeaconRxCount()),
                       static_cast<unsigned long>(gNode->discoveryQueuedCount()),
+                      static_cast<unsigned long>(gNode->discoveryTxOkCount()),
+                      static_cast<unsigned long>(gNode->discoveryTxFailCount()),
                       static_cast<unsigned long>(gNode->routeAssignRxCount()),
                       static_cast<unsigned>(gNode->relay().currentState()),
                       static_cast<unsigned>(rVm.status),

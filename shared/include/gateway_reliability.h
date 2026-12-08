@@ -482,4 +482,61 @@ private:
     uint32_t maxLatencyMs_      = 0;
 };
 
+struct GatewayRxPipelineStats {
+    uint32_t rawRxPacketCount          = 0;
+    uint32_t rawRxByteCount            = 0;
+    uint32_t packetDecodeOkCount       = 0;
+    uint32_t packetDecodeFailCount     = 0;
+    uint32_t invalidMagicCount         = 0;
+    uint32_t wrongProtocolVersionCount = 0;
+    uint32_t invalidPacketLenCount     = 0;
+    uint32_t decodeCrc16FailCount      = 0;
+    uint32_t protocolRejectionCount    = 0;
+    uint32_t duplicatePacketCount      = 0;
+    uint32_t discoveryRxCount          = 0;
+    uint32_t discoveryAcceptedCount    = 0;
+    uint32_t discoveryRejectedCount    = 0;
+    uint32_t registryUpdateOkCount     = 0;
+    uint32_t registryUpdateFailCount   = 0;
+    bool     hasLastDiscovery          = false;
+    uint64_t lastDiscoveryPoleId       = 0;
+    int16_t  lastDiscoveryRssi         = -127;
+    float    lastDiscoverySnrDb        = 0.0f;
+    uint32_t lastDiscoveryMs           = 0;
+    bool     hasLastRxMsg              = false;
+    uint8_t  lastRxMsgType             = 0;
+    int16_t  lastRxRssi                = -127;
+    float    lastRxSnrDb               = 0.0f;
+    char     lastRejectionReason[40]   = "NONE";
+    uint32_t lastRejectionMs           = 0;
+
+    void recordRejection(const char* reason, uint32_t nowMs);
+};
+
+enum class GatewayRawDecodeOutcome : uint8_t {
+    DECODE_OK = 0,
+    DECODE_FAILED,
+    PROTOCOL_REJECTED,
+    DUPLICATE_DROPPED
+};
+
+GatewayRawDecodeOutcome decodeAndValidateGatewayFrame(const uint8_t* frame,
+                                                      size_t len,
+                                                      int16_t rxRssi,
+                                                      float rxSnrDb,
+                                                      uint32_t nowMs,
+                                                      mesh::PacketDeduplicator& dedup,
+                                                      GatewayRxPipelineStats& stats,
+                                                      mesh::MeshPacket& outPkt);
+
+bool processGatewayDiscoveryReport(const mesh::MeshPacket& pkt,
+                                   int16_t rxRssi,
+                                   float rxSnrDb,
+                                   uint32_t nowMs,
+                                   PoleRegistry& registry,
+                                   GatewayRxPipelineStats& stats,
+                                   mesh::DiscoveryReportPayload& outReport,
+                                   DiscoveryOutcome& outOutcome,
+                                   bool persistOk = true);
+
 } // namespace mscb

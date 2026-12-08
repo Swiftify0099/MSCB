@@ -1,5 +1,7 @@
 #include "relay_driver.h"
 
+#include <cstdio>
+
 #if !defined(MSCB_NATIVE_TEST)
 #include <Arduino.h>
 #include "driver/gpio.h"
@@ -35,6 +37,7 @@ void RelayDriver::setConfig(int8_t pin, RelayPolarity polarity) {
     pinValid_ = isValidEsp32OutputGpio(pin_);
     initialized_ = false;
     state_ = security::RelayOutputState::UNKNOWN;
+    lastSelfTestResult_ = RelaySelfTestResult{};
 }
 
 #if defined(MSCB_NATIVE_TEST)
@@ -169,6 +172,109 @@ RelayApplyResult RelayDriver::applyCommand(bool turnOn) {
 
 uint8_t RelayDriver::readbackLevel() const {
     return readHardwareLevel();
+}
+
+RelaySelfTestResult RelayDriver::runControlledSelfTest(bool explicitLocalRequest,
+                                                       bool liveLoadDisconnectedAck) {
+    RelaySelfTestResult res{};
+    if (!explicitLocalRequest || !liveLoadDisconnectedAck) {
+        res.attempted     = false;
+        res.passed        = false;
+        res.failureReason = security::AckExecStatus::RELAY_UNCONFIGURED;
+        std::snprintf(res.summary, sizeof(res.summary),
+                      "BLOCKED: Requires explicit local request and live-load disconnection confirmation");
+        lastSelfTestResult_ = res;
+        return res;
+    }
+
+    pinValid_ = isValidEsp32OutputGpio(pin_);
+    if (pin_ != POLE_RELAY_PIN || !pinValid_) {
+        res.attempted     = true;
+        res.passed        = false;
+        res.failureReason = security::AckExecStatus::INVALID_GPIO;
+        std::snprintf(res.summary, sizeof(res.summary),
+                      "REJECTED: Self-test locked strictly to valid GPIO%d (got GPIO%d)",
+                      static_cast<int>(POLE_RELAY_PIN),
+                      static_cast<int>(pin_));
+        lastSelfTestResult_ = res;
+        return res;
+    }
+
+    if (polarity_ != RelayPolarity::ACTIVE_HIGH) {
+        res.attempted     = true;
+        res.passed        = false;
+        res.failureReason = security::AckExecStatus::RELAY_UNCONFIGURED;
+        std::snprintf(res.summary, sizeof(res.summary),
+                      "REJECTED: Self-test requires confirmed ACTIVE_HIGH polarity (got %s)",
+                      polarityToString(polarity_));
+        lastSelfTestResult_ = res;
+        return res;
+    }
+
+    res.attempted = true;
+    if (!initialized_ && !begin()) {
+        res.passed        = false;
+        res.failureReason = security::AckExecStatus::GPIO_READBACK_MISMATCH;
+        std::snprintf(res.summary, sizeof(res.summary),
+                      "FAIL_INIT: GPIO%d initialization/readback verification failed",
+                      static_cast<int>(pin_));
+        lastSelfTestResult_ = res;
+        return res;
+    }
+
+    const RelayApplyResult off1 = applyCommand(false);
+    res.step1OffReadback        = off1.gpioReadback;
+    res.step1OffOk              = (off1.execStatus == security::AckExecStatus::OK && off1.gpioReadback == 0);
+    if (!res.step1OffOk) {
+        res.passed        = false;
+        res.failureReason = off1.execStatus;
+        std::snprintf(res.summary, sizeof(res.summary),
+                      "FAIL_STEP1_OFF: expected LOW(0), readback=%u",
+                      static_cast<unsigned>(res.step1OffReadback));
+        lastSelfTestResult_ = res;
+        return res;
+    }
+
+    const RelayApplyResult on2 = applyCommand(true);
+    res.step2OnReadback        = on2.gpioReadback;
+    res.step2OnOk              = (on2.execStatus == security::AckExecStatus::OK && on2.gpioReadback == 1);
+
+    // Always return GPIO26 to safe OFF (LOW) even if Step 2 failed
+    const RelayApplyResult off3  = applyCommand(false);
+    res.step3ReturnOffReadback   = off3.gpioReadback;
+    res.step3ReturnOffOk         = (off3.execStatus == security::AckExecStatus::OK && off3.gpioReadback == 0);
+
+    if (!res.step2OnOk) {
+        res.passed        = false;
+        res.failureReason = on2.execStatus;
+        std::snprintf(res.summary, sizeof(res.summary),
+                      "FAIL_STEP2_ON: expected HIGH(1), readback=%u (returned OFF rb=%u)",
+                      static_cast<unsigned>(res.step2OnReadback),
+                      static_cast<unsigned>(res.step3ReturnOffReadback));
+        lastSelfTestResult_ = res;
+        return res;
+    }
+
+    if (!res.step3ReturnOffOk) {
+        res.passed        = false;
+        res.failureReason = off3.execStatus;
+        std::snprintf(res.summary, sizeof(res.summary),
+                      "FAIL_STEP3_RETURN_OFF: expected LOW(0), readback=%u",
+                      static_cast<unsigned>(res.step3ReturnOffReadback));
+        lastSelfTestResult_ = res;
+        return res;
+    }
+
+    res.passed        = true;
+    res.failureReason = security::AckExecStatus::OK;
+    std::snprintf(res.summary, sizeof(res.summary),
+                  "PASS: GPIO%d ACTIVE_HIGH OFF->LOW(%u) ON->HIGH(%u) OFF->LOW(%u)",
+                  static_cast<int>(pin_),
+                  static_cast<unsigned>(res.step1OffReadback),
+                  static_cast<unsigned>(res.step2OnReadback),
+                  static_cast<unsigned>(res.step3ReturnOffReadback));
+    lastSelfTestResult_ = res;
+    return res;
 }
 
 RelayPolarityResolution resolveOwnerLockedRelayPolarity(bool nvsKeyPresent,

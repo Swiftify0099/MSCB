@@ -215,6 +215,24 @@ struct GatewayRuntimeDiagSnapshot {
     uint32_t    routeAssignAckStaleCount = 0;
     uint32_t    routeAssignAckDuplicateCount = 0;
     uint32_t    routeAssignAckMalformedCount = 0;
+
+    // Extended Gateway RX / Protocol / Discovery diagnostics (Phase 2 & 9)
+    uint32_t    rawRxPacketCount = 0;
+    uint32_t    rawRxByteCount = 0;
+    uint32_t    protocolRejectionCount = 0;
+    uint32_t    discoveryAcceptedCount = 0;
+    uint32_t    discoveryRejectedCount = 0;
+    uint32_t    registryUpdateOkCount = 0;
+    uint32_t    registryUpdateFailCount = 0;
+    bool        hasLastDiscovery = false;
+    uint64_t    lastDiscoveryPoleId = 0;
+    int16_t     lastDiscoveryRssi = -127;
+    float       lastDiscoverySnrDb = 0.0f;
+    uint32_t    lastDiscoveryMs = 0;
+    bool        hasLastRxMsg = false;
+    uint8_t     lastRxMsgType = 0;
+    std::string lastRejectionReason = "NONE";
+    uint32_t    lastRejectionMs = 0;
 };
 
 enum class GatewayBeaconStage : uint8_t {

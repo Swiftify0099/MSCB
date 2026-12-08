@@ -46,6 +46,7 @@ public:
     const hardware::LoraPinAssignment& resolvedPins() const { return hardware::kGatewayLoraPins; }
     const char* lastTxDetail() const { return lastTxDetail_; }
     const lora::Sx1278RxDiagState& rxDiagState() const { return rxDiag_; }
+    lora::Sx1278PollOutcome lastPollOutcome() const { return lastPollOutcome_; }
     String statusSummary() const;
 
 private:
@@ -53,6 +54,7 @@ private:
     hardware::LoraPinValidationReport pinReport_{};
     char lastTxDetail_[40] = "NONE";
     lora::Sx1278RxDiagState rxDiag_{};
+    lora::Sx1278PollOutcome lastPollOutcome_ = lora::Sx1278PollOutcome::NO_RX_DONE;
 };
 
 } // namespace mscb

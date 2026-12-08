@@ -1257,6 +1257,7 @@ void GatewayMesh::dispatchNextQueuedCommand() {
                                  bool countTxSuccess) {
         xSemaphoreTake(cmdMutex_, portMAX_DELAY);
         GatewayPoleCmdDiag& d = findOrAddPoleDiagLocked(cmdRec.targetPoleId);
+        d.lastDestPoleId  = cmdRec.targetPoleId;
         if (countTxSuccess) {
             ++d.cmdTxCount;
             if (cmdRec.attemptCount > 0) {
@@ -1272,6 +1273,11 @@ void GatewayMesh::dispatchNextQueuedCommand() {
         d.lastTimeoutMs   = timeoutMs;
         std::snprintf(d.lastTxResult, sizeof(d.lastTxResult), "%s", txResult);
         std::snprintf(d.lastRetrySched, sizeof(d.lastRetrySched), "%s", retrySched);
+        if (countTxSuccess) {
+            std::snprintf(d.lastFailureReason, sizeof(d.lastFailureReason), "NONE");
+        } else {
+            std::snprintf(d.lastFailureReason, sizeof(d.lastFailureReason), "%s", txResult);
+        }
         xSemaphoreGive(cmdMutex_);
     };
 
@@ -1494,25 +1500,30 @@ bool GatewayMesh::sendOtaVerifyAck(uint64_t poleId, uint32_t sessionId) {
 }
 
 void GatewayMesh::handleIncomingPacket(const mesh::MeshPacket& pkt, int rxRssi, float rxSnr) {
+    const uint32_t rxNowMs = millis();
     if (pkt.msgType == mesh::MeshMsgType::GATEWAY_BEACON ||
         pkt.msgType == mesh::MeshMsgType::POLE_BEACON) {
         return;
     }
 
     if (pkt.nextHopId != mesh::kGatewayNodeId && pkt.nextHopId != mesh::kBroadcastNodeId) {
+        ++rxStats_.protocolRejectionCount;
+        rxStats_.recordRejection("NEXT_HOP_NOT_GATEWAY", rxNowMs);
         return;
     }
 
-    if (dedup_.seenAndRecord(pkt.originId, pkt.packetId)) {
-        ++duplicatePacketCount_;
-        return;
-    }
-
-    if (pkt.msgType == mesh::MeshMsgType::DISCOVERY_REPORT &&
-        pkt.finalDestId == mesh::kGatewayNodeId) {
+    if (pkt.msgType == mesh::MeshMsgType::DISCOVERY_REPORT) {
+        if (pkt.finalDestId != mesh::kGatewayNodeId) {
+            ++rxStats_.protocolRejectionCount;
+            ++rxStats_.discoveryRejectedCount;
+            rxStats_.recordRejection("DISCOVERY_WRONG_DEST", rxNowMs);
+            return;
+        }
         mesh::DiscoveryReportPayload rpt;
         if (!mesh::decodeDiscoveryReport(pkt.payload, pkt.payloadLen, rpt)) {
             ++discoveryDecodeFailCount_;
+            ++rxStats_.discoveryRejectedCount;
+            rxStats_.recordRejection("DISCOVERY_PAYLOAD_DECODE_FAIL", rxNowMs);
             Serial.printf("[Mesh] Discovery decode failed from origin=%s len=%u (fail_cnt=%lu).\n",
                           mesh::formatNodeId(pkt.originId).c_str(),
                           static_cast<unsigned>(pkt.payloadLen),
@@ -1521,13 +1532,21 @@ void GatewayMesh::handleIncomingPacket(const mesh::MeshPacket& pkt, int rxRssi, 
         }
         if (rpt.poleId != pkt.originId || rpt.poleId <= mesh::kGatewayNodeId) {
             ++discoveryDecodeFailCount_;
+            ++rxStats_.protocolRejectionCount;
+            ++rxStats_.discoveryRejectedCount;
+            rxStats_.recordRejection("DISCOVERY_ORIGIN_MISMATCH", rxNowMs);
             Serial.printf("[Mesh] Discovery origin mismatch: pkt_origin=%s rpt_pole=%s (fail_cnt=%lu).\n",
                           mesh::formatNodeId(pkt.originId).c_str(),
                           mesh::formatNodeId(rpt.poleId).c_str(),
                           static_cast<unsigned long>(discoveryDecodeFailCount_));
             return;
         }
-        ++discoveryRxCount_;
+        ++rxStats_.discoveryRxCount;
+        rxStats_.hasLastDiscovery    = true;
+        rxStats_.lastDiscoveryPoleId = rpt.poleId;
+        rxStats_.lastDiscoveryRssi   = static_cast<int16_t>(rxRssi);
+        rxStats_.lastDiscoverySnrDb  = rxSnr;
+        rxStats_.lastDiscoveryMs     = rxNowMs;
         if (rpt.hopCount == 1 && rpt.selectedParentId == mesh::kGatewayNodeId) {
             rpt.parentRssi = static_cast<int16_t>(rxRssi);
             long snrScaled = static_cast<long>(rxSnr * 4.0f);
@@ -1541,7 +1560,20 @@ void GatewayMesh::handleIncomingPacket(const mesh::MeshPacket& pkt, int rxRssi, 
         std::vector<uint64_t> routeBefore;
         const bool hadRouteBefore = existedBefore && registry_.computeRouteTo(rpt.poleId, routeBefore);
 
-        const DiscoveryOutcome outcome = registry_.onDiscoveryReport(rpt, millis());
+        const DiscoveryOutcome outcome = registry_.onDiscoveryReport(rpt, rxNowMs);
+        if (outcome == DiscoveryOutcome::IGNORED_INVALID) {
+            ++rxStats_.discoveryRejectedCount;
+            ++rxStats_.registryUpdateFailCount;
+            rxStats_.recordRejection("REGISTRY_IGNORED_INVALID", rxNowMs);
+        } else {
+            ++rxStats_.discoveryAcceptedCount;
+            if (registry_.lastPersistSucceeded()) {
+                ++rxStats_.registryUpdateOkCount;
+            } else {
+                ++rxStats_.registryUpdateFailCount;
+                rxStats_.recordRejection("REGISTRY_PERSIST_FAILED", rxNowMs);
+            }
+        }
         PoleRecord rec;
         const bool hasAfter = registry_.findCopy(rpt.poleId, rec);
         if (hasAfter) {
@@ -1685,6 +1717,8 @@ void GatewayMesh::handleIncomingPacket(const mesh::MeshPacket& pkt, int rxRssi, 
         if (!mesh::decodeRouteAssignAck(pkt.payload, pkt.payloadLen, ack) ||
             ack.poleId != pkt.originId || ack.poleId <= mesh::kGatewayNodeId) {
             ++routeAssignAckMalformedCount_;
+            ++rxStats_.protocolRejectionCount;
+            rxStats_.recordRejection("ROUTE_ACK_MALFORMED", rxNowMs);
             Serial.printf("[Mesh] ROUTE_ASSIGN_ACK MALFORMED: session=%s origin=%s len=%u (rejected)\n",
                           bootSession_.sessionId,
                           mesh::formatNodeId(pkt.originId).c_str(),
@@ -1717,6 +1751,7 @@ void GatewayMesh::handleIncomingPacket(const mesh::MeshPacket& pkt, int rxRssi, 
             if (ack.routeEpoch < expectedActiveEpoch) {
                 ++routeAssignAckStaleCount_;
             }
+            rxStats_.recordRejection("ROUTE_ACK_EPOCH_MISMATCH", rxNowMs);
             Serial.printf("[Mesh] ROUTE_ASSIGN_ACK EPOCH_MISMATCH: session=%s pole=%s rx_epoch=%lu expected=%lu (stale ACK ignored)\n",
                           bootSession_.sessionId,
                           mesh::formatNodeId(ack.poleId).c_str(),
@@ -1772,6 +1807,8 @@ void GatewayMesh::handleIncomingPacket(const mesh::MeshPacket& pkt, int rxRssi, 
             confirmedEntry.expectedRegState != 0xFF &&
             ack.appliedRegState != confirmedEntry.expectedRegState) {
             ++routeAssignAckMismatchExtraCount_;
+            ++rxStats_.protocolRejectionCount;
+            rxStats_.recordRejection("ROUTE_ACK_STATE_MISMATCH", rxNowMs);
             if (cmdMutex_) {
                 xSemaphoreTake(cmdMutex_, portMAX_DELAY);
                 GatewayPoleRouteDiag& d = findOrAddPoleRouteDiagLocked(ack.poleId);
@@ -1881,6 +1918,8 @@ void GatewayMesh::handleIncomingPacket(const mesh::MeshPacket& pkt, int rxRssi, 
         if (pkt.finalDestId != mesh::kGatewayNodeId || pkt.originId <= mesh::kGatewayNodeId) {
             ++ackAuthFailCount_;
             ++authFailCount_;
+            ++rxStats_.protocolRejectionCount;
+            rxStats_.recordRejection("RELAY_ACK_INVALID_ENVELOPE", rxNowMs);
             const uint32_t nowMs = millis();
             if (lastAckAuthFailLogMs_ == 0 || (nowMs - lastAckAuthFailLogMs_ >= 5000UL)) {
                 lastAckAuthFailLogMs_ = nowMs;
@@ -1899,6 +1938,7 @@ void GatewayMesh::handleIncomingPacket(const mesh::MeshPacket& pkt, int rxRssi, 
                                  ack)) {
             ++ackAuthFailCount_;
             ++authFailCount_;
+            rxStats_.recordRejection("RELAY_ACK_AUTH_FAILED", rxNowMs);
             const char* reason = codec_.isKeyConfigured()
                 ? "AES_GCM_AUTH_FAILED"
                 : (!configStore_.get().hasMeshKey()
@@ -1906,10 +1946,12 @@ void GatewayMesh::handleIncomingPacket(const mesh::MeshPacket& pkt, int rxRssi, 
                        : security::NonceManager::statusToString(codec_.nonceStatus()));
             xSemaphoreTake(cmdMutex_, portMAX_DELAY);
             GatewayPoleCmdDiag& d = findOrAddPoleDiagLocked(pkt.originId);
+            d.lastDestPoleId = pkt.originId;
             ++d.ackAuthFailCount;
             std::snprintf(d.lastAckAuth, sizeof(d.lastAckAuth), "%s", reason);
             std::snprintf(d.lastAckMatch, sizeof(d.lastAckMatch), "N/A");
             std::snprintf(d.lastFinalResult, sizeof(d.lastFinalResult), "AUTH_REJECTED");
+            std::snprintf(d.lastFailureReason, sizeof(d.lastFailureReason), "%s", reason);
             xSemaphoreGive(cmdMutex_);
             const uint32_t nowMs = millis();
             if (lastAckAuthFailLogMs_ == 0 || (nowMs - lastAckAuthFailLogMs_ >= 5000UL)) {
@@ -1928,12 +1970,16 @@ void GatewayMesh::handleIncomingPacket(const mesh::MeshPacket& pkt, int rxRssi, 
         if (ack.poleId != pkt.originId) {
             ++ackAuthFailCount_;
             ++authFailCount_;
+            ++rxStats_.protocolRejectionCount;
+            rxStats_.recordRejection("RELAY_ACK_POLE_MISMATCH", rxNowMs);
             xSemaphoreTake(cmdMutex_, portMAX_DELAY);
             GatewayPoleCmdDiag& d = findOrAddPoleDiagLocked(pkt.originId);
+            d.lastDestPoleId = pkt.originId;
             ++d.ackAuthFailCount;
             std::snprintf(d.lastAckAuth, sizeof(d.lastAckAuth), "OK");
             std::snprintf(d.lastAckMatch, sizeof(d.lastAckMatch), "POLE_ID_MISMATCH");
             std::snprintf(d.lastFinalResult, sizeof(d.lastFinalResult), "REJECTED_POLE_MISMATCH");
+            std::snprintf(d.lastFailureReason, sizeof(d.lastFailureReason), "POLE_ID_MISMATCH");
             xSemaphoreGive(cmdMutex_);
             const uint32_t nowMs = millis();
             if (lastAckAuthFailLogMs_ == 0 || (nowMs - lastAckAuthFailLogMs_ >= 2000UL)) {
@@ -1962,9 +2008,12 @@ void GatewayMesh::handleIncomingPacket(const mesh::MeshPacket& pkt, int rxRssi, 
         xSemaphoreTake(cmdMutex_, portMAX_DELAY);
         matched = cmdMgr_.onAckReceived(ack, millis(), updated, outcome);
         GatewayPoleCmdDiag& d = findOrAddPoleDiagLocked(ack.poleId);
+        d.lastDestPoleId = ack.poleId;
         std::snprintf(d.lastAckAuth, sizeof(d.lastAckAuth), "OK");
         if (matched) {
             ++d.ackRxCount;
+            d.lastRelayState   = ack.actualRelayState;
+            d.lastGpioReadback = ack.gpioReadback;
             std::snprintf(d.lastAckMatch, sizeof(d.lastAckMatch), "MATCHED");
             const char* finalTag = (updated.status == CommandStatus::CONFIRMED_ON)
                 ? "CONFIRMED_ON"
@@ -1973,6 +2022,12 @@ void GatewayMesh::handleIncomingPacket(const mesh::MeshPacket& pkt, int rxRssi, 
                        : execName);
             std::snprintf(d.lastFinalResult, sizeof(d.lastFinalResult), "%s", finalTag);
             std::snprintf(d.lastRetrySched, sizeof(d.lastRetrySched), "CANCELLED_ACKED");
+            if (updated.status == CommandStatus::CONFIRMED_ON ||
+                updated.status == CommandStatus::CONFIRMED_OFF) {
+                std::snprintf(d.lastFailureReason, sizeof(d.lastFailureReason), "NONE");
+            } else {
+                std::snprintf(d.lastFailureReason, sizeof(d.lastFailureReason), "%s", execName);
+            }
         } else {
             ++d.ackUnmatchedCount;
         }
@@ -2055,8 +2110,10 @@ void GatewayMesh::handleIncomingPacket(const mesh::MeshPacket& pkt, int rxRssi, 
                 cmdMgr_.seedMinSeqForPole(ack.poleId, ack.lastExecSeq);
             }
             GatewayPoleCmdDiag& du = findOrAddPoleDiagLocked(ack.poleId);
+            du.lastDestPoleId = ack.poleId;
             std::snprintf(du.lastAckMatch, sizeof(du.lastAckMatch), "%s", reasonStr);
             std::snprintf(du.lastFinalResult, sizeof(du.lastFinalResult), "UNMATCHED");
+            std::snprintf(du.lastFailureReason, sizeof(du.lastFailureReason), "%s", reasonStr);
             xSemaphoreGive(cmdMutex_);
             if (outcome != AckMatchOutcome::POLE_ID_MISMATCH &&
                 static_cast<security::AckExecStatus>(ack.execStatus) ==
@@ -2215,7 +2272,11 @@ void GatewayMesh::handleIncomingPacket(const mesh::MeshPacket& pkt, int rxRssi, 
                 sendOtaVerifyAck(st.poleId, st.sessionId);
             }
         }
+        return;
     }
+
+    ++rxStats_.protocolRejectionCount;
+    rxStats_.recordRejection("UNHANDLED_MSG_TYPE_OR_DEST", rxNowMs);
 }
 
 void GatewayMesh::poll() {
@@ -2253,9 +2314,14 @@ void GatewayMesh::poll() {
         ++commandTimeoutCount_;
         xSemaphoreTake(cmdMutex_, portMAX_DELAY);
         GatewayPoleCmdDiag& d = findOrAddPoleDiagLocked(t.targetPoleId);
+        d.lastDestPoleId   = t.targetPoleId;
+        d.lastRelayState   = static_cast<uint8_t>(security::RelayOutputState::UNKNOWN);
+        d.lastGpioReadback = 0xFF;
         ++d.cmdTimeoutCount;
         std::snprintf(d.lastRetrySched, sizeof(d.lastRetrySched), "EXHAUSTED_TIMEOUT");
         std::snprintf(d.lastFinalResult, sizeof(d.lastFinalResult), "TIMEOUT");
+        std::snprintf(d.lastFailureReason, sizeof(d.lastFailureReason), "%s",
+                      t.detail.empty() ? "ACK_TIMEOUT" : t.detail.c_str());
         xSemaphoreGive(cmdMutex_);
         Serial.printf("[Mesh] RELAY_CMD retry_sched=EXHAUSTED_TIMEOUT: session=%s cmd=#%lu seq=%lu pole=%s attempts=%u/%u hops=%u result=TIMEOUT\n",
                       bootSession_.sessionId,
@@ -2303,48 +2369,38 @@ void GatewayMesh::poll() {
     // Drain incoming RX frames first (bounded per poll so glitched SPI IRQs cannot starve beacons/CLI)
     constexpr size_t kMaxRxFramesPerPoll = 8;
     LoraRxFrame frame;
-    for (size_t rxIter = 0; rxIter < kMaxRxFramesPerPoll && radio_.receiveFrame(frame); ++rxIter) {
-        hasLastRxPacket_ = true;
-        lastRxRssi_      = frame.rssi;
-        lastRxSnrDb_     = frame.snr;
-        mesh::MeshPacket pkt;
-        mesh::PacketDecodeDetail detail{};
-        if (mesh::decodePacketDetailed(frame.data, frame.len, pkt, &detail)) {
-            ++rxCount_;
-            ++packetDecodeOkCount_;
-            handleIncomingPacket(pkt, frame.rssi, frame.snr);
-        } else {
-            ++packetDecodeFailCount_;
-            switch (detail.status) {
-                case mesh::PacketDecodeStatus::WRONG_PROTOCOL_VERSION:
-                    ++wrongProtocolVersionCount_;
+    for (size_t rxIter = 0; rxIter < kMaxRxFramesPerPoll; ++rxIter) {
+        if (!radio_.receiveFrame(frame)) {
+            const auto outcome = radio_.lastPollOutcome();
+            if (outcome == lora::Sx1278PollOutcome::CRC_ERROR_IRQ ||
+                outcome == lora::Sx1278PollOutcome::TRUNCATED_FIFO_READ ||
+                outcome == lora::Sx1278PollOutcome::ZERO_BYTE_PACKET ||
+                outcome == lora::Sx1278PollOutcome::SPI_VERSION_MISMATCH) {
+                rxStats_.recordRejection(lora::sx1278PollOutcomeToString(outcome), millis());
+                if (outcome == lora::Sx1278PollOutcome::SPI_VERSION_MISMATCH) {
                     break;
-                case mesh::PacketDecodeStatus::NULL_OR_ZERO_LEN:
-                case mesh::PacketDecodeStatus::TOO_SHORT:
-                case mesh::PacketDecodeStatus::TOO_LONG:
-                case mesh::PacketDecodeStatus::WRONG_PAYLOAD_LEN:
-                    ++invalidPacketLenCount_;
-                    break;
-                case mesh::PacketDecodeStatus::INVALID_MAGIC:
-                    ++decodeInvalidMagicCount_;
-                    break;
-                case mesh::PacketDecodeStatus::CRC16_FAIL:
-                    ++decodeCrc16FailCount_;
-                    break;
-                default:
-                    break;
+                }
+                continue;
             }
+            break;
+        }
+        hasLastRxPacket_ = true;
+        mesh::MeshPacket pkt;
+        const GatewayRawDecodeOutcome decOut =
+            decodeAndValidateGatewayFrame(frame.data, frame.len, frame.rssi, frame.snr, millis(), dedup_, rxStats_, pkt);
+        if (decOut == GatewayRawDecodeOutcome::DECODE_OK) {
+            ++rxCount_;
+            handleIncomingPacket(pkt, frame.rssi, frame.snr);
+        } else if (decOut == GatewayRawDecodeOutcome::DECODE_FAILED) {
             const uint32_t decFailMs = millis();
             if (lastRxDecodeFailLogMs_ == 0 || (decFailMs - lastRxDecodeFailLogMs_ >= 5000UL)) {
                 lastRxDecodeFailLogMs_ = decFailMs;
-                Serial.printf("[Mesh] WARNING: RX frame decode failed status=%s obs_ver=%u(local=%u) bytes=%lu rssi=%d snr=%.2f total_fail=%lu.\n",
-                              mesh::packetDecodeStatusToString(detail.status),
-                              static_cast<unsigned>(detail.observedVersion),
-                              static_cast<unsigned>(mesh::kProtocolVersion),
+                Serial.printf("[Mesh] WARNING: RX frame decode failed reason=%s bytes=%lu rssi=%d snr=%.2f total_fail=%lu.\n",
+                              rxStats_.lastRejectionReason,
                               static_cast<unsigned long>(frame.len),
                               frame.rssi,
                               static_cast<double>(frame.snr),
-                              static_cast<unsigned long>(packetDecodeFailCount_));
+                              static_cast<unsigned long>(rxStats_.packetDecodeFailCount));
             }
         }
     }

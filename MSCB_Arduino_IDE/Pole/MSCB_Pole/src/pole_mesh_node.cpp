@@ -298,17 +298,20 @@ void PoleMeshNode::evaluateParents(uint32_t nowMs) {
         if (cfg_.txStaggerMs > 0) {
             hasDiscoveryWindowGate_ = true;
             discoveryNotBeforeMs_   = nowMs + cfg_.txStaggerMs;
+            // Keep initial POLE_BEACON, HEARTBEAT, and TIME_SYNC_REQ cleanly after the
+            // DISCOVERY_REPORT + Gateway ROUTE_ASSIGN response window (~1.2-2.4s) so
+            // half-duplex Pole transmissions do not collide with initial ROUTE_ASSIGN.
             if (lastBeaconMs_ == 0) {
                 hasBeaconWindowGate_ = true;
-                beaconNotBeforeMs_   = nowMs + (cfg_.txStaggerMs / 2) + 50UL;
+                beaconNotBeforeMs_   = nowMs + cfg_.txStaggerMs + 1200UL;
             }
             if (lastHeartbeatMs_ == 0) {
                 hasHeartbeatWindowGate_ = true;
-                heartbeatNotBeforeMs_   = nowMs + (cfg_.txStaggerMs / 3) + 100UL;
+                heartbeatNotBeforeMs_   = nowMs + cfg_.txStaggerMs + 1800UL;
             }
             if (lastTimeSyncReqMs_ == 0) {
                 hasTimeSyncWindowGate_ = true;
-                timeSyncNotBeforeMs_   = nowMs + cfg_.txStaggerMs + 250UL;
+                timeSyncNotBeforeMs_   = nowMs + cfg_.txStaggerMs + 2400UL;
             }
         }
         emitDiag(PoleDiagEvent::PARENT_SELECTED,
@@ -416,7 +419,7 @@ void PoleMeshNode::enqueueDiscoveryReport(uint32_t nowMs) {
     pkt.maxHops     = mesh::kMaxMeshHops;
 
     if (mesh::encodeDiscoveryReport(rpt, pkt.payload, sizeof(pkt.payload), pkt.payloadLen)) {
-        const bool wasRetry = discoveryRetryPending_ || (lastDiscoveryMs_ != 0 && !discoveryPending_);
+        const bool wasRetry = discoveryRetryPending_ || !lastDiscoveryTxOk_;
         if (enqueueTx(pkt, discoveryPending_)) {
             discoveryPending_ = false;
             discoveryRetryPending_ = false;
@@ -744,7 +747,10 @@ void PoleMeshNode::reportParentTxFailure(uint32_t nowMs) {
 
 void PoleMeshNode::reportTxPacketStarted(const mesh::MeshPacket& pkt, uint32_t nowMs) {
     (void)nowMs;
-    if (pkt.msgType == mesh::MeshMsgType::ROUTE_ASSIGN_ACK && pkt.originId == selfId_) {
+    if (pkt.msgType == mesh::MeshMsgType::DISCOVERY_REPORT && pkt.originId == selfId_) {
+        ++discoveryTxStartedCount_;
+        std::snprintf(lastDiscoveryTxResult_, sizeof(lastDiscoveryTxResult_), "TX_STARTED");
+    } else if (pkt.msgType == mesh::MeshMsgType::ROUTE_ASSIGN_ACK && pkt.originId == selfId_) {
         ++routeAssignAckTxStartedCount_;
         std::snprintf(lastRouteAssignAckTxResult_, sizeof(lastRouteAssignAckTxResult_), "TX_STARTED");
     }
@@ -862,10 +868,27 @@ void PoleMeshNode::reportTxPacketCompleted(const mesh::MeshPacket& pkt, bool ok,
         }
     }
     if (pkt.msgType == mesh::MeshMsgType::DISCOVERY_REPORT &&
-        pkt.originId == selfId_ &&
-        !ok) {
-        discoveryPending_      = true;
-        discoveryRetryPending_ = true;
+        pkt.originId == selfId_) {
+        lastDiscoveryTxOk_ = ok;
+        if (ok) {
+            ++discoveryTxOkCount_;
+            std::snprintf(lastDiscoveryTxResult_, sizeof(lastDiscoveryTxResult_), "TX_OK");
+            if (cfg_.txStaggerMs > 0 &&
+                !timeValid_ &&
+                regState_ == mesh::RegStateWire::UNREGISTERED_OR_PENDING) {
+                const uint32_t guardUntil = nowMs + 1200UL;
+                if (!hasTimeSyncWindowGate_ ||
+                    static_cast<int32_t>(guardUntil - timeSyncNotBeforeMs_) > 0) {
+                    hasTimeSyncWindowGate_ = true;
+                    timeSyncNotBeforeMs_   = guardUntil;
+                }
+            }
+        } else {
+            ++discoveryTxFailCount_;
+            std::snprintf(lastDiscoveryTxResult_, sizeof(lastDiscoveryTxResult_), "TX_FAIL");
+            discoveryPending_      = true;
+            discoveryRetryPending_ = true;
+        }
     }
     if (!ok && selection_.hasParent && pkt.nextHopId == selection_.primaryParentId) {
         reportParentTxFailure(nowMs);
@@ -1922,6 +1945,7 @@ void PoleMeshNode::handleLocalDestination(const mesh::MeshPacket& pkt,
         if (pkt.originId != mesh::kGatewayNodeId) {
             ++securityRejectCount_;
             ++authFailCount_;
+            ++routeAssignRejectedCount_;
             lastSecurityRejectReason_ = "ROUTE_ASSIGN_BAD_ORIGIN";
             std::snprintf(lastRouteAssignStateStr_, sizeof(lastRouteAssignStateStr_), "REJECTED");
             return;
@@ -1934,6 +1958,7 @@ void PoleMeshNode::handleLocalDestination(const mesh::MeshPacket& pkt,
                 env.routeCursor >= env.routeLen ||
                 env.hops[env.routeLen - 1] != selfId_) {
                 ++securityRejectCount_;
+                ++routeAssignRejectedCount_;
                 lastSecurityRejectReason_ = "ROUTE_ASSIGN_INVALID_ENV";
                 std::snprintf(lastRouteAssignStateStr_, sizeof(lastRouteAssignStateStr_), "REJECTED");
                 return;
@@ -1953,6 +1978,7 @@ void PoleMeshNode::handleLocalDestination(const mesh::MeshPacket& pkt,
                 lastRouteAssignEpoch_ != 0 &&
                 assign.epoch < lastRouteAssignEpoch_) {
                 ++routeAssignStaleRejectedCount_;
+                ++routeAssignRejectedCount_;
                 std::snprintf(lastRouteAssignStateStr_, sizeof(lastRouteAssignStateStr_), "STALE_REJECTED");
                 return;
             }
@@ -1971,6 +1997,7 @@ void PoleMeshNode::handleLocalDestination(const mesh::MeshPacket& pkt,
             }
 
             if (validState) {
+                ++routeAssignAcceptedCount_;
                 if (!isDuplicateSameEpoch) {
                     const auto prevState = regState_;
                     regState_ = static_cast<mesh::RegStateWire>(assign.regState);
@@ -1994,6 +2021,7 @@ void PoleMeshNode::handleLocalDestination(const mesh::MeshPacket& pkt,
                              assign.regState);
                 }
             } else {
+                ++routeAssignRejectedCount_;
                 std::snprintf(lastRouteAssignStateStr_, sizeof(lastRouteAssignStateStr_), "REJECTED");
             }
 
@@ -2470,7 +2498,7 @@ std::string formatPoleLoraDiagLine(const PoleMeshNode& node, const PoleLoraDiagC
     }
 
     const std::string protoCompat = mesh::formatProtocolCompatSummary();
-    char buf[3072];
+    char buf[4096];
     std::snprintf(buf,
                   sizeof(buf),
                   "[PoleLoraDiag] pole_id=%s fw_version=%s protocol_version=%u protocol_compat=%s lora_init=%s "
@@ -2492,7 +2520,8 @@ std::string formatPoleLoraDiagLine(const PoleMeshNode& node, const PoleLoraDiagC
                   "last_rx_rssi=%d last_rx_snr=%.2f last_decoded_msg_type=%s last_rx_ms=%lu "
                   "parent=%s backup_parent=%s parent_rssi=%d parent_snr=%.2f "
                   "parent_age_ms=%s parent_timeout_status=%s "
-                  "discovery_queued_count=%lu route_assign_rx_count=%lu route_assign_ack_sent_count=%lu "
+                  "discovery_queued_count=%lu discovery_tx_started_count=%lu discovery_tx_ok_count=%lu discovery_tx_fail_count=%lu last_discovery_tx_result=%s "
+                  "route_assign_rx_count=%lu route_assign_accepted_count=%lu route_assign_rejected_count=%lu route_assign_ack_sent_count=%lu "
                   "route_assign_ack_enqueued=%lu route_assign_ack_tx_started=%lu route_assign_ack_tx_ok=%lu route_assign_ack_tx_fail=%lu "
                   "route_assign_ack_retry=%lu route_assign_ack_queue_full=%lu route_assign_ack_dropped=%lu route_assign_stale_rejected=%lu "
                   "last_route_assign_epoch=%lu last_route_assign_ack_packet_id=%lu "
@@ -2577,7 +2606,13 @@ std::string formatPoleLoraDiagLine(const PoleMeshNode& node, const PoleLoraDiagC
                   ageBuf,
                   node.parentTimeoutStatus(ctx.nowMs),
                   static_cast<unsigned long>(node.discoveryQueuedCount()),
+                  static_cast<unsigned long>(node.discoveryTxStartedCount()),
+                  static_cast<unsigned long>(node.discoveryTxOkCount()),
+                  static_cast<unsigned long>(node.discoveryTxFailCount()),
+                  node.lastDiscoveryTxResult(),
                   static_cast<unsigned long>(node.routeAssignRxCount()),
+                  static_cast<unsigned long>(node.routeAssignAcceptedCount()),
+                  static_cast<unsigned long>(node.routeAssignRejectedCount()),
                   static_cast<unsigned long>(node.routeAssignAckSentCount()),
                   static_cast<unsigned long>(node.routeAssignAckEnqueuedCount()),
                   static_cast<unsigned long>(node.routeAssignAckTxStartedCount()),

@@ -637,6 +637,21 @@ bool PoleRegistry::confirmRouteAssign(uint64_t poleId,
                                         const std::vector<uint64_t>& confirmedRouteHops) {
     PoleRecord* rec = findMutable(poleId);
     if (!rec) return false;
+    if (rec->state != PoleRegState::DELETED &&
+        confirmedParentId != 0 &&
+        confirmedParentId != poleId) {
+        std::string dummyErr;
+        if (validateParentChoice(poleId, confirmedParentId, dummyErr)) {
+            rec->parentId = confirmedParentId;
+        }
+    }
+    std::vector<uint64_t> effectiveHops = confirmedRouteHops;
+    if (rec->state != PoleRegState::DELETED) {
+        std::vector<uint64_t> computed;
+        if (computeRouteTo(poleId, computed) && !computed.empty()) {
+            effectiveHops = std::move(computed);
+        }
+    }
     rec->routeAssignStatus            = RouteAssignStatus::DESTINATION_CONFIRMED;
     if (routeEpoch != 0) {
         rec->routeEpoch = routeEpoch;
@@ -647,7 +662,7 @@ bool PoleRegistry::confirmRouteAssign(uint64_t poleId,
     rec->pendingRouteAssignUnresolved    = false;
     rec->confirmedRegState               = appliedRegState;
     rec->confirmedParentId               = confirmedParentId;
-    rec->confirmedRouteHops              = confirmedRouteHops;
+    rec->confirmedRouteHops              = effectiveHops;
     rec->routeAssignRetryCooldownUntilMs = 0;
     rec->routeAssignRecoveryCycles       = 0;
     return true;

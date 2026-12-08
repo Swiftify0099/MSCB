@@ -71,10 +71,19 @@ bool LoraRadio::begin() {
         LoRa.disableCrc();
     }
 
+    LoRa.setGain(0);
     LoRa.receive();
     status_ = LoraInitStatus::READY;
 
-    Serial.printf("[LoRa] LoRa.begin() SUCCESS -> Ready: freq=%ld Hz SF%u BW=%ld Hz CR=4/%u Preamble=%u CRC=%s TX=%u dBm Sync=0x%02X\n",
+    lora::ArduinoSx1278RxBus regBus(pins.nss);
+    const uint8_t regVer  = regBus.readRegister(lora::sx1278::kRegVersion);
+    const uint8_t regMode = regBus.readRegister(lora::sx1278::kRegOpMode);
+    const uint8_t regMc1  = regBus.readRegister(0x1DU);
+    const uint8_t regMc2  = regBus.readRegister(0x1EU);
+    const uint8_t regSync = regBus.readRegister(0x39U);
+
+    Serial.printf("[LoRa] LoRa.begin() SUCCESS -> Ready: freq=%ld Hz SF%u BW=%ld Hz CR=4/%u Preamble=%u CRC=%s TX=%u dBm Sync=0x%02X "
+                  "(reg_ver=0x%02X op_mode=0x%02X mc1=0x%02X mc2=0x%02X sync_rb=0x%02X)\n",
                   rf.frequencyHz,
                   rf.spreadingFactor,
                   rf.signalBandwidth,
@@ -82,7 +91,12 @@ bool LoraRadio::begin() {
                   static_cast<unsigned>(rf.preambleSymbols),
                   rf.crcEnabled ? "ON" : "OFF",
                   rf.txPowerDbm,
-                  rf.syncWord);
+                  rf.syncWord,
+                  static_cast<unsigned>(regVer),
+                  static_cast<unsigned>(regMode),
+                  static_cast<unsigned>(regMc1),
+                  static_cast<unsigned>(regMc2),
+                  static_cast<unsigned>(regSync));
     return true;
 }
 
@@ -92,12 +106,14 @@ void LoraRadio::poll() {
 
 bool LoraRadio::receiveFrame(LoraRxFrame& outFrame) {
     if (status_ != LoraInitStatus::READY) {
+        lastPollOutcome_ = lora::Sx1278PollOutcome::NO_RX_DONE;
         return false;
     }
     lora::ArduinoSx1278RxBus rxBus(hardware::kGatewayLoraPins.nss);
     size_t readLen = 0;
     const lora::Sx1278PollOutcome outcome =
         lora::pollSx1278OneFrame(rxBus, outFrame.data, sizeof(outFrame.data), readLen, rxDiag_);
+    lastPollOutcome_ = outcome;
     if (outcome != lora::Sx1278PollOutcome::FRAME_READ_OK) {
         return false;
     }

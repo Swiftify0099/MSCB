@@ -27,12 +27,12 @@ public:
         if (nssPin_ < 0) {
             return 0;
         }
-        digitalWrite(static_cast<uint8_t>(nssPin_), LOW);
         SPI.beginTransaction(SPISettings(8000000UL, MSBFIRST, SPI_MODE0));
+        digitalWrite(static_cast<uint8_t>(nssPin_), LOW);
         SPI.transfer(static_cast<uint8_t>(reg & 0x7FU));
         const uint8_t resp = SPI.transfer(0x00U);
-        SPI.endTransaction();
         digitalWrite(static_cast<uint8_t>(nssPin_), HIGH);
+        SPI.endTransaction();
         return resp;
     }
 
@@ -40,12 +40,12 @@ public:
         if (nssPin_ < 0) {
             return;
         }
-        digitalWrite(static_cast<uint8_t>(nssPin_), LOW);
         SPI.beginTransaction(SPISettings(8000000UL, MSBFIRST, SPI_MODE0));
+        digitalWrite(static_cast<uint8_t>(nssPin_), LOW);
         SPI.transfer(static_cast<uint8_t>(reg | 0x80U));
         SPI.transfer(value);
-        SPI.endTransaction();
         digitalWrite(static_cast<uint8_t>(nssPin_), HIGH);
+        SPI.endTransaction();
     }
 
     int parsePacket() override {

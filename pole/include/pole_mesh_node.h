@@ -267,7 +267,13 @@ public:
     uint32_t gatewayBeaconRxCount() const { return gatewayBeaconRxCount_; }
     uint32_t discoveryQueuedCount() const { return discoveryQueuedCount_; }
     uint32_t discoveryRetryCount() const { return discoveryRetryCount_; }
+    uint32_t discoveryTxStartedCount() const { return discoveryTxStartedCount_; }
+    uint32_t discoveryTxOkCount() const { return discoveryTxOkCount_; }
+    uint32_t discoveryTxFailCount() const { return discoveryTxFailCount_; }
+    const char* lastDiscoveryTxResult() const { return lastDiscoveryTxResult_; }
     uint32_t routeAssignRxCount() const { return routeAssignRxCount_; }
+    uint32_t routeAssignAcceptedCount() const { return routeAssignAcceptedCount_; }
+    uint32_t routeAssignRejectedCount() const { return routeAssignRejectedCount_; }
     uint32_t parentLossCount() const { return parentLossCount_; }
     uint32_t parentChangeCount() const { return parentChangeCount_; }
     size_t txQueueSize() const { return txQueue_.size(); }
@@ -428,7 +434,14 @@ private:
     uint32_t gatewayBeaconRxCount_ = 0;
     uint32_t discoveryQueuedCount_ = 0;
     uint32_t discoveryRetryCount_  = 0;
+    uint32_t discoveryTxStartedCount_ = 0;
+    uint32_t discoveryTxOkCount_      = 0;
+    uint32_t discoveryTxFailCount_    = 0;
+    bool     lastDiscoveryTxOk_       = true;
+    char     lastDiscoveryTxResult_[24] = "NONE";
     uint32_t routeAssignRxCount_   = 0;
+    uint32_t routeAssignAcceptedCount_ = 0;
+    uint32_t routeAssignRejectedCount_ = 0;
     uint32_t parentLossCount_      = 0;
     uint32_t parentChangeCount_    = 0;
     uint32_t rawRxPacketCount_     = 0;

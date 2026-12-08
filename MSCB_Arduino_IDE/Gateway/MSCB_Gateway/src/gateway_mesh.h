@@ -46,6 +46,7 @@ struct GatewayPoleRouteDiag {
 
 struct GatewayPoleCmdDiag {
     uint64_t poleId               = 0;
+    uint64_t lastDestPoleId       = 0;
     uint32_t cmdTxCount           = 0;
     uint32_t cmdRetryCount        = 0;
     uint32_t ackRxCount           = 0;
@@ -59,11 +60,14 @@ struct GatewayPoleCmdDiag {
     uint8_t  lastHopCount         = 0;
     uint32_t lastPacketId         = 0;
     uint32_t lastTimeoutMs        = 0;
+    uint8_t  lastRelayState       = static_cast<uint8_t>(security::RelayOutputState::UNKNOWN);
+    uint8_t  lastGpioReadback     = 0xFF;
     char     lastTxResult[24]     = "NONE";
     char     lastRetrySched[28]   = "NONE";
     char     lastAckAuth[28]      = "NONE";
     char     lastAckMatch[32]     = "NONE";
     char     lastFinalResult[32]  = "NONE";
+    char     lastFailureReason[48] = "NONE";
 };
 
 class GatewayMesh {
@@ -112,6 +116,8 @@ public:
     uint32_t rxPacketCount() const { return rxCount_; }
     uint32_t txPacketCount() const { return txCount_; }
     uint32_t meshPollCount() const { return meshPollCount_; }
+    uint32_t rawRxPacketCount() const { return rxStats_.rawRxPacketCount; }
+    uint32_t rawRxByteCount() const { return rxStats_.rawRxByteCount; }
     uint32_t beaconTxCount() const { return beaconScheduler_.txOkCount(); }
     uint32_t beaconAttemptCount() const { return beaconScheduler_.attemptCount(); }
     uint32_t beaconEncodeOkCount() const { return beaconScheduler_.encodeOkCount(); }
@@ -130,24 +136,30 @@ public:
         if (schedReason != "NONE" && schedReason != "NOT_SCHEDULED") {
             return schedReason;
         }
-        if (packetDecodeFailCount_ > 0) {
+        if (rxStats_.packetDecodeFailCount > 0) {
             return "PACKET_DECODE_FAILED";
         }
         return schedReason;
     }
     const std::string& lastRadioTxDetail() const { return beaconScheduler_.lastRadioTxDetail(); }
-    uint32_t packetDecodeOkCount() const { return packetDecodeOkCount_; }
-    uint32_t packetDecodeFailCount() const { return packetDecodeFailCount_; }
-    uint32_t wrongProtocolVersionCount() const { return wrongProtocolVersionCount_; }
-    uint32_t invalidPacketLenCount() const { return invalidPacketLenCount_; }
-    uint32_t decodeInvalidMagicCount() const { return decodeInvalidMagicCount_; }
-    uint32_t decodeCrc16FailCount() const { return decodeCrc16FailCount_; }
-    uint32_t duplicatePacketCount() const { return duplicatePacketCount_; }
+    uint32_t packetDecodeOkCount() const { return rxStats_.packetDecodeOkCount; }
+    uint32_t packetDecodeFailCount() const { return rxStats_.packetDecodeFailCount; }
+    uint32_t wrongProtocolVersionCount() const { return rxStats_.wrongProtocolVersionCount; }
+    uint32_t invalidPacketLenCount() const { return rxStats_.invalidPacketLenCount; }
+    uint32_t decodeInvalidMagicCount() const { return rxStats_.invalidMagicCount; }
+    uint32_t decodeCrc16FailCount() const { return rxStats_.decodeCrc16FailCount; }
+    uint32_t protocolRejectionCount() const { return rxStats_.protocolRejectionCount; }
+    uint32_t duplicatePacketCount() const { return rxStats_.duplicatePacketCount; }
     uint32_t authFailCount() const { return authFailCount_; }
     uint32_t txFailCount() const { return txFailCount_; }
     bool hasLastRxPacket() const { return hasLastRxPacket_; }
-    int16_t lastRxRssi() const { return lastRxRssi_; }
-    float lastRxSnrDb() const { return lastRxSnrDb_; }
+    int16_t lastRxRssi() const { return rxStats_.lastRxRssi; }
+    float lastRxSnrDb() const { return rxStats_.lastRxSnrDb; }
+    bool hasLastRxMsg() const { return rxStats_.hasLastRxMsg; }
+    uint8_t lastRxMsgType() const { return rxStats_.lastRxMsgType; }
+    const char* lastRejectionReason() const { return rxStats_.lastRejectionReason; }
+    uint32_t lastRejectionMs() const { return rxStats_.lastRejectionMs; }
+    const GatewayRxPipelineStats& rxPipelineStats() const { return rxStats_; }
     const BootSessionCorrelation& bootSession() const { return bootSession_; }
     const char* bootSessionIdStr() const { return bootSession_.sessionId; }
     uint32_t routeAssignAckRxCount() const { return routeAssignAckRxCount_; }
@@ -169,7 +181,16 @@ public:
     size_t routeAssignQueueDepth() const;
     size_t routeAssignAwaitingAckCount() const;
     void noteBootValidationHalted() { beaconScheduler_.noteBootValidationBlocked(); }
-    uint32_t discoveryRxCount() const { return discoveryRxCount_; }
+    uint32_t discoveryRxCount() const { return rxStats_.discoveryRxCount; }
+    uint32_t discoveryAcceptedCount() const { return rxStats_.discoveryAcceptedCount; }
+    uint32_t discoveryRejectedCount() const { return rxStats_.discoveryRejectedCount; }
+    uint32_t registryUpdateOkCount() const { return rxStats_.registryUpdateOkCount; }
+    uint32_t registryUpdateFailCount() const { return rxStats_.registryUpdateFailCount; }
+    bool hasLastDiscovery() const { return rxStats_.hasLastDiscovery; }
+    uint64_t lastDiscoveryPoleId() const { return rxStats_.lastDiscoveryPoleId; }
+    int16_t lastDiscoveryRssi() const { return rxStats_.lastDiscoveryRssi; }
+    float lastDiscoverySnrDb() const { return rxStats_.lastDiscoverySnrDb; }
+    uint32_t lastDiscoveryMs() const { return rxStats_.lastDiscoveryMs; }
     uint32_t discoveryDecodeFailCount() const { return discoveryDecodeFailCount_; }
     uint32_t registryNewPendingCount() const { return registryNewPendingCount_; }
     uint32_t noticeQueueOkCount() const { return noticeQueueOkCount_; }
@@ -213,18 +234,10 @@ private:
     uint32_t meshPollCount_ = 0;
     uint32_t rxCount_ = 0;
     uint32_t txCount_ = 0;
-    uint32_t packetDecodeOkCount_ = 0;
-    uint32_t packetDecodeFailCount_ = 0;
-    uint32_t wrongProtocolVersionCount_ = 0;
-    uint32_t invalidPacketLenCount_ = 0;
-    uint32_t decodeInvalidMagicCount_ = 0;
-    uint32_t decodeCrc16FailCount_ = 0;
-    uint32_t duplicatePacketCount_ = 0;
+    GatewayRxPipelineStats rxStats_{};
     uint32_t authFailCount_ = 0;
     uint32_t txFailCount_ = 0;
     bool     hasLastRxPacket_ = false;
-    int16_t  lastRxRssi_ = -127;
-    float    lastRxSnrDb_ = 0.0f;
     BootSessionCorrelation bootSession_{};
     uint32_t routeAssignAckRxCount_ = 0;
     uint32_t routeAssignSentCount_ = 0;
@@ -235,7 +248,6 @@ private:
     uint32_t routeAssignAckMismatchExtraCount_ = 0;
     uint32_t routeAssignRecoveryCount_ = 0;
     bool     routeDispatchTurn_ = true;
-    uint32_t discoveryRxCount_ = 0;
     uint32_t discoveryDecodeFailCount_ = 0;
     uint32_t registryNewPendingCount_ = 0;
     uint32_t noticeQueueOkCount_ = 0;

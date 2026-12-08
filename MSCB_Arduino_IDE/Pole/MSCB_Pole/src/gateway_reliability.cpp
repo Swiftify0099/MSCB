@@ -646,7 +646,8 @@ DiscoveryRouteAssignDecision evaluateDiscoveryRouteAssignDecision(const Discover
         (in.hasRouteAfter && !in.confirmedRouteHops.empty() && in.routeAfter != in.confirmedRouteHops));
 
     if (in.hasActiveTxnInQueue) {
-        if (stateChanged || parentChanged || routeChanged) {
+        if (stateChanged ||
+            (in.currState != PoleRegState::PENDING && (parentChanged || routeChanged))) {
             out.shouldInitiate   = true;
             out.allocateNewEpoch = true;
             out.trackNotice      = true;
@@ -1163,6 +1164,164 @@ size_t TelegramDispatchController::p3Depth() const {
         }
     }
     return c;
+}
+
+void GatewayRxPipelineStats::recordRejection(const char* reason, uint32_t nowMs) {
+    std::snprintf(lastRejectionReason,
+                  sizeof(lastRejectionReason),
+                  "%s",
+                  (reason && reason[0] != '\0') ? reason : "UNKNOWN");
+    lastRejectionMs = nowMs;
+}
+
+GatewayRawDecodeOutcome decodeAndValidateGatewayFrame(const uint8_t* frame,
+                                                      size_t len,
+                                                      int16_t rxRssi,
+                                                      float rxSnrDb,
+                                                      uint32_t nowMs,
+                                                      mesh::PacketDeduplicator& dedup,
+                                                      GatewayRxPipelineStats& stats,
+                                                      mesh::MeshPacket& outPkt) {
+    ++stats.rawRxPacketCount;
+    stats.rawRxByteCount += static_cast<uint32_t>(len);
+    stats.lastRxRssi  = rxRssi;
+    stats.lastRxSnrDb = rxSnrDb;
+
+    mesh::PacketDecodeDetail detail{};
+    if (!mesh::decodePacketDetailed(frame, len, outPkt, &detail)) {
+        ++stats.packetDecodeFailCount;
+        switch (detail.status) {
+            case mesh::PacketDecodeStatus::WRONG_PROTOCOL_VERSION:
+                ++stats.wrongProtocolVersionCount;
+                stats.recordRejection("WRONG_PROTOCOL_VERSION", nowMs);
+                break;
+            case mesh::PacketDecodeStatus::INVALID_MAGIC:
+                ++stats.invalidMagicCount;
+                stats.recordRejection("INVALID_MAGIC", nowMs);
+                break;
+            case mesh::PacketDecodeStatus::CRC16_FAIL:
+                ++stats.decodeCrc16FailCount;
+                stats.recordRejection("PACKET_CRC16_FAIL", nowMs);
+                break;
+            case mesh::PacketDecodeStatus::NULL_OR_ZERO_LEN:
+            case mesh::PacketDecodeStatus::TOO_SHORT:
+            case mesh::PacketDecodeStatus::TOO_LONG:
+            case mesh::PacketDecodeStatus::WRONG_PAYLOAD_LEN:
+            default:
+                ++stats.invalidPacketLenCount;
+                stats.recordRejection(mesh::packetDecodeStatusToString(detail.status), nowMs);
+                break;
+        }
+        return GatewayRawDecodeOutcome::DECODE_FAILED;
+    }
+
+    ++stats.packetDecodeOkCount;
+    stats.hasLastRxMsg  = true;
+    stats.lastRxMsgType = static_cast<uint8_t>(outPkt.msgType);
+
+    if (outPkt.msgType == mesh::MeshMsgType::GATEWAY_BEACON ||
+        outPkt.msgType == mesh::MeshMsgType::POLE_BEACON) {
+        return GatewayRawDecodeOutcome::PROTOCOL_REJECTED;
+    }
+
+    if (outPkt.originId == 0 || outPkt.originId == mesh::kBroadcastNodeId) {
+        ++stats.protocolRejectionCount;
+        if (outPkt.msgType == mesh::MeshMsgType::DISCOVERY_REPORT) {
+            ++stats.discoveryRejectedCount;
+        }
+        stats.recordRejection("INVALID_ORIGIN_ID", nowMs);
+        return GatewayRawDecodeOutcome::PROTOCOL_REJECTED;
+    }
+
+    if (outPkt.nextHopId != mesh::kGatewayNodeId &&
+        outPkt.nextHopId != mesh::kBroadcastNodeId) {
+        ++stats.protocolRejectionCount;
+        if (outPkt.msgType == mesh::MeshMsgType::DISCOVERY_REPORT) {
+            ++stats.discoveryRejectedCount;
+        }
+        stats.recordRejection("NEXT_HOP_NOT_GATEWAY", nowMs);
+        return GatewayRawDecodeOutcome::PROTOCOL_REJECTED;
+    }
+
+    if (outPkt.hopCount > outPkt.maxHops || outPkt.maxHops == 0) {
+        ++stats.protocolRejectionCount;
+        if (outPkt.msgType == mesh::MeshMsgType::DISCOVERY_REPORT) {
+            ++stats.discoveryRejectedCount;
+        }
+        stats.recordRejection("INVALID_HOP_BOUNDS", nowMs);
+        return GatewayRawDecodeOutcome::PROTOCOL_REJECTED;
+    }
+
+    if (dedup.seenAndRecord(outPkt.originId, outPkt.packetId)) {
+        ++stats.duplicatePacketCount;
+        return GatewayRawDecodeOutcome::DUPLICATE_DROPPED;
+    }
+
+    return GatewayRawDecodeOutcome::DECODE_OK;
+}
+
+bool processGatewayDiscoveryReport(const mesh::MeshPacket& pkt,
+                                   int16_t rxRssi,
+                                   float rxSnrDb,
+                                   uint32_t nowMs,
+                                   PoleRegistry& registry,
+                                   GatewayRxPipelineStats& stats,
+                                   mesh::DiscoveryReportPayload& outReport,
+                                   DiscoveryOutcome& outOutcome,
+                                   bool persistOk) {
+    outOutcome = DiscoveryOutcome::IGNORED_INVALID;
+    if (pkt.msgType != mesh::MeshMsgType::DISCOVERY_REPORT) {
+        return false;
+    }
+    if (pkt.finalDestId != mesh::kGatewayNodeId) {
+        ++stats.protocolRejectionCount;
+        ++stats.discoveryRejectedCount;
+        stats.recordRejection("DISCOVERY_WRONG_DEST", nowMs);
+        return false;
+    }
+    if (!mesh::decodeDiscoveryReport(pkt.payload, pkt.payloadLen, outReport)) {
+        ++stats.discoveryRejectedCount;
+        stats.recordRejection("DISCOVERY_PAYLOAD_DECODE_FAIL", nowMs);
+        return false;
+    }
+    if (outReport.poleId != pkt.originId || outReport.poleId <= mesh::kGatewayNodeId) {
+        ++stats.protocolRejectionCount;
+        ++stats.discoveryRejectedCount;
+        stats.recordRejection("DISCOVERY_ORIGIN_MISMATCH", nowMs);
+        return false;
+    }
+
+    ++stats.discoveryRxCount;
+    stats.hasLastDiscovery    = true;
+    stats.lastDiscoveryPoleId = outReport.poleId;
+    stats.lastDiscoveryRssi   = rxRssi;
+    stats.lastDiscoverySnrDb  = rxSnrDb;
+    stats.lastDiscoveryMs     = nowMs;
+
+    if (outReport.hopCount == 1 && outReport.selectedParentId == mesh::kGatewayNodeId) {
+        outReport.parentRssi = rxRssi;
+        long snrScaled = static_cast<long>(rxSnrDb * 4.0f);
+        if (snrScaled < -128L) snrScaled = -128L;
+        if (snrScaled > 127L) snrScaled = 127L;
+        outReport.parentSnrX4 = static_cast<int8_t>(snrScaled);
+    }
+
+    outOutcome = registry.onDiscoveryReport(outReport, nowMs);
+    if (outOutcome == DiscoveryOutcome::IGNORED_INVALID) {
+        ++stats.discoveryRejectedCount;
+        ++stats.registryUpdateFailCount;
+        stats.recordRejection("REGISTRY_IGNORED_INVALID", nowMs);
+        return false;
+    }
+
+    ++stats.discoveryAcceptedCount;
+    if (persistOk) {
+        ++stats.registryUpdateOkCount;
+    } else {
+        ++stats.registryUpdateFailCount;
+        stats.recordRejection("REGISTRY_PERSIST_FAILED", nowMs);
+    }
+    return true;
 }
 
 } // namespace mscb

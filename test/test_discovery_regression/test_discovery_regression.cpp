@@ -6,6 +6,7 @@
 #include <vector>
 
 #include "gateway_pins.h"
+#include "gateway_reliability.h"
 #include "link_quality.h"
 #include "lora_radio_config.h"
 #include "mesh_protocol.h"
@@ -711,6 +712,186 @@ void test_telegram_lora_reply_reports_active_esp32s3_pins() {
     TEST_ASSERT_TRUE(out.replyText.find("AES-128-GCM Active") != std::string::npos);
 }
 
+void test_gateway_rx_pipeline_stages_rejections_and_discovery_diagnostics() {
+    PoleRegistry reg;
+    mesh::PacketDeduplicator dedup;
+    GatewayRxPipelineStats rxStats{};
+
+    const uint64_t poleId = 0x50D3F8F57630ULL;
+
+    auto makeRawDiscovery = [&](uint64_t origin, uint64_t dest, uint64_t nextHop, uint64_t rptPole, uint32_t pktId,
+                                std::vector<uint8_t>& outWire) {
+        mesh::DiscoveryReportPayload rpt{};
+        rpt.poleId           = rptPole;
+        rpt.selectedParentId = mesh::kGatewayNodeId;
+        rpt.hopCount         = 1;
+        rpt.parentRssi       = -41;
+        rpt.parentSnrX4      = 36;
+        rpt.parentLinkScore  = 96;
+        rpt.pathScore        = 96;
+
+        mesh::MeshPacket pkt{};
+        pkt.msgType     = mesh::MeshMsgType::DISCOVERY_REPORT;
+        pkt.originId    = origin;
+        pkt.finalDestId = dest;
+        pkt.prevHopId   = origin;
+        pkt.nextHopId   = nextHop;
+        pkt.packetId    = pktId;
+        pkt.hopCount    = 0;
+        pkt.maxHops     = mesh::kMaxMeshHops;
+        TEST_ASSERT_TRUE(mesh::encodeDiscoveryReport(rpt, pkt.payload, sizeof(pkt.payload), pkt.payloadLen));
+        uint8_t raw[mesh::kMaxPacketBytes]{};
+        size_t len = 0;
+        TEST_ASSERT_TRUE(mesh::encodePacket(pkt, raw, sizeof(raw), len));
+        outWire.assign(raw, raw + len);
+    };
+
+    // 1. Corrupt CRC -> DECODE_FAILED + PACKET_CRC16_FAIL
+    std::vector<uint8_t> badCrc;
+    makeRawDiscovery(poleId, mesh::kGatewayNodeId, mesh::kGatewayNodeId, poleId, 1, badCrc);
+    badCrc.back() ^= 0xFF;
+    mesh::MeshPacket parsed{};
+    TEST_ASSERT_EQUAL_UINT8(static_cast<uint8_t>(GatewayRawDecodeOutcome::DECODE_FAILED),
+                            static_cast<uint8_t>(decodeAndValidateGatewayFrame(
+                                badCrc.data(), badCrc.size(), -55, 8.0f, 1000, dedup, rxStats, parsed)));
+    TEST_ASSERT_EQUAL_UINT32(1, rxStats.rawRxPacketCount);
+    TEST_ASSERT_EQUAL_UINT32(1, rxStats.packetDecodeFailCount);
+    TEST_ASSERT_EQUAL_UINT32(1, rxStats.decodeCrc16FailCount);
+    TEST_ASSERT_EQUAL_STRING("PACKET_CRC16_FAIL", rxStats.lastRejectionReason);
+    TEST_ASSERT_EQUAL_UINT32(1000, rxStats.lastRejectionMs);
+
+    // 2. Wrong protocol version -> DECODE_FAILED + WRONG_PROTOCOL_VERSION
+    std::vector<uint8_t> badVer;
+    makeRawDiscovery(poleId, mesh::kGatewayNodeId, mesh::kGatewayNodeId, poleId, 2, badVer);
+    badVer[2] = 99;
+    TEST_ASSERT_EQUAL_UINT8(static_cast<uint8_t>(GatewayRawDecodeOutcome::DECODE_FAILED),
+                            static_cast<uint8_t>(decodeAndValidateGatewayFrame(
+                                badVer.data(), badVer.size(), -54, 8.0f, 1100, dedup, rxStats, parsed)));
+    TEST_ASSERT_EQUAL_UINT32(1, rxStats.wrongProtocolVersionCount);
+    TEST_ASSERT_EQUAL_STRING("WRONG_PROTOCOL_VERSION", rxStats.lastRejectionReason);
+
+    // 3. Invalid originId (0) -> PROTOCOL_REJECTED + discoveryRejectedCount
+    std::vector<uint8_t> badOrigin;
+    makeRawDiscovery(0, mesh::kGatewayNodeId, mesh::kGatewayNodeId, poleId, 3, badOrigin);
+    TEST_ASSERT_EQUAL_UINT8(static_cast<uint8_t>(GatewayRawDecodeOutcome::PROTOCOL_REJECTED),
+                            static_cast<uint8_t>(decodeAndValidateGatewayFrame(
+                                badOrigin.data(), badOrigin.size(), -53, 8.0f, 1200, dedup, rxStats, parsed)));
+    TEST_ASSERT_EQUAL_UINT32(1, rxStats.protocolRejectionCount);
+    TEST_ASSERT_EQUAL_UINT32(1, rxStats.discoveryRejectedCount);
+    TEST_ASSERT_EQUAL_STRING("INVALID_ORIGIN_ID", rxStats.lastRejectionReason);
+
+    // 4. Discovery payload origin mismatch -> rejected by processGatewayDiscoveryReport
+    std::vector<uint8_t> rptMismatch;
+    makeRawDiscovery(poleId, mesh::kGatewayNodeId, mesh::kGatewayNodeId, 0xF8E8E5FE8CE0ULL, 4, rptMismatch);
+    TEST_ASSERT_EQUAL_UINT8(static_cast<uint8_t>(GatewayRawDecodeOutcome::DECODE_OK),
+                            static_cast<uint8_t>(decodeAndValidateGatewayFrame(
+                                rptMismatch.data(), rptMismatch.size(), -52, 8.0f, 1300, dedup, rxStats, parsed)));
+    mesh::DiscoveryReportPayload outRpt{};
+    DiscoveryOutcome outOutcome = DiscoveryOutcome::IGNORED_INVALID;
+    TEST_ASSERT_FALSE(processGatewayDiscoveryReport(
+        parsed, -52, 8.0f, 1300, reg, rxStats, outRpt, outOutcome, true));
+    TEST_ASSERT_EQUAL_UINT32(2, rxStats.discoveryRejectedCount);
+    TEST_ASSERT_EQUAL_STRING("DISCOVERY_ORIGIN_MISMATCH", rxStats.lastRejectionReason);
+
+    // 5. Valid DISCOVERY_REPORT -> accepted, registry updated, telemetry recorded
+    std::vector<uint8_t> validWire;
+    makeRawDiscovery(poleId, mesh::kGatewayNodeId, mesh::kGatewayNodeId, poleId, 5, validWire);
+    TEST_ASSERT_EQUAL_UINT8(static_cast<uint8_t>(GatewayRawDecodeOutcome::DECODE_OK),
+                            static_cast<uint8_t>(decodeAndValidateGatewayFrame(
+                                validWire.data(), validWire.size(), -39, 9.75f, 1400, dedup, rxStats, parsed)));
+    TEST_ASSERT_TRUE(processGatewayDiscoveryReport(
+        parsed, -39, 9.75f, 1400, reg, rxStats, outRpt, outOutcome, true));
+    TEST_ASSERT_EQUAL_UINT8(static_cast<uint8_t>(DiscoveryOutcome::NEW_PENDING),
+                            static_cast<uint8_t>(outOutcome));
+    TEST_ASSERT_EQUAL_UINT32(1, rxStats.discoveryRxCount);
+    TEST_ASSERT_EQUAL_UINT32(1, rxStats.discoveryAcceptedCount);
+    TEST_ASSERT_EQUAL_UINT32(1, rxStats.registryUpdateOkCount);
+    TEST_ASSERT_TRUE(rxStats.hasLastDiscovery);
+    TEST_ASSERT_EQUAL_UINT64(poleId, rxStats.lastDiscoveryPoleId);
+    TEST_ASSERT_EQUAL_INT16(-39, rxStats.lastDiscoveryRssi);
+    TEST_ASSERT_EQUAL_UINT8(static_cast<uint8_t>(mesh::MeshMsgType::DISCOVERY_REPORT), rxStats.lastRxMsgType);
+    TEST_ASSERT_NOT_NULL(reg.find(poleId));
+
+    // 6. Exact same wire packet replayed -> DUPLICATE_DROPPED
+    TEST_ASSERT_EQUAL_UINT8(static_cast<uint8_t>(GatewayRawDecodeOutcome::DUPLICATE_DROPPED),
+                            static_cast<uint8_t>(decodeAndValidateGatewayFrame(
+                                validWire.data(), validWire.size(), -39, 9.75f, 1450, dedup, rxStats, parsed)));
+    TEST_ASSERT_EQUAL_UINT32(1, rxStats.duplicatePacketCount);
+
+    // 7. Registry confirmation aligns parent & hops cleanly
+    std::string err;
+    TEST_ASSERT_TRUE(reg.registerPendingPole(poleId, "50D3-Pole", "Sector 1", mesh::kGatewayNodeId, 1700000100, err));
+    TEST_ASSERT_TRUE(reg.confirmRouteAssign(
+        poleId, 77, 1600, 1, static_cast<uint8_t>(PoleRegState::ACTIVE), mesh::kGatewayNodeId, {}));
+    const PoleRecord* rec = reg.find(poleId);
+    TEST_ASSERT_NOT_NULL(rec);
+    TEST_ASSERT_EQUAL_UINT64(mesh::kGatewayNodeId, rec->confirmedParentId);
+    TEST_ASSERT_EQUAL_UINT32(1, static_cast<uint32_t>(rec->confirmedRouteHops.size()));
+    TEST_ASSERT_EQUAL_UINT64(poleId, rec->confirmedRouteHops[0]);
+}
+
+void test_pole_discovery_time_sync_collision_avoidance_and_tx_counters() {
+    const uint64_t poleId = 0x50D3F8F57630ULL;
+    pole::PoleMeshConfig cfg{};
+    cfg.txStaggerMs = 1180;
+    pole::PoleMeshNode poleNode(poleId, cfg);
+
+    mesh::MeshPacket gwB{};
+    gwB.msgType     = mesh::MeshMsgType::GATEWAY_BEACON;
+    gwB.originId    = mesh::kGatewayNodeId;
+    gwB.finalDestId = mesh::kBroadcastNodeId;
+    gwB.prevHopId   = mesh::kGatewayNodeId;
+    gwB.nextHopId   = mesh::kBroadcastNodeId;
+    gwB.packetId    = 1;
+    gwB.maxHops     = 1;
+    mesh::GatewayBeaconPayload gbp{1};
+    TEST_ASSERT_TRUE(mesh::encodeGatewayBeacon(gbp, gwB.payload, sizeof(gwB.payload), gwB.payloadLen));
+
+    poleNode.onReceivePacket(gwB, -39, 9.5f, 1000);
+    poleNode.tick(1000);
+    TEST_ASSERT_EQUAL_UINT32(0, poleNode.discoveryQueuedCount());
+
+    // Stagger opens at t=2180: DISCOVERY_REPORT queues, TIME_SYNC_REQ MUST remain deferred
+    poleNode.tick(2180);
+    TEST_ASSERT_EQUAL_UINT32(1, poleNode.discoveryQueuedCount());
+    mesh::MeshPacket discPkt{};
+    TEST_ASSERT_TRUE(poleNode.popTxPacket(discPkt));
+    TEST_ASSERT_EQUAL_UINT8(static_cast<uint8_t>(mesh::MeshMsgType::DISCOVERY_REPORT),
+                            static_cast<uint8_t>(discPkt.msgType));
+    mesh::MeshPacket extra{};
+    TEST_ASSERT_FALSE(poleNode.popTxPacket(extra)); // TIME_SYNC_REQ did NOT co-queue!
+
+    // Local TX failure increments discoveryTxFailCount and marks TX_FAIL
+    poleNode.reportTxPacketStarted(discPkt, 2180);
+    TEST_ASSERT_EQUAL_UINT32(1, poleNode.discoveryTxStartedCount());
+    TEST_ASSERT_EQUAL_STRING("TX_STARTED", poleNode.lastDiscoveryTxResult());
+    poleNode.reportTxPacketCompleted(discPkt, false, 2360);
+    TEST_ASSERT_EQUAL_UINT32(1, poleNode.discoveryTxFailCount());
+    TEST_ASSERT_EQUAL_STRING("TX_FAIL", poleNode.lastDiscoveryTxResult());
+
+    // Next tick retries discovery & succeeds local TX -> TIME_SYNC_REQ stays held past Gateway ROUTE_ASSIGN window
+    poleNode.tick(2400);
+    TEST_ASSERT_EQUAL_UINT32(2, poleNode.discoveryQueuedCount());
+    TEST_ASSERT_TRUE(poleNode.discoveryRetryCount() >= 1);
+    TEST_ASSERT_TRUE(poleNode.popTxPacket(discPkt));
+    poleNode.reportTxPacketStarted(discPkt, 2400);
+    poleNode.reportTxPacketCompleted(discPkt, true, 2580);
+    TEST_ASSERT_EQUAL_UINT32(1, poleNode.discoveryTxOkCount());
+    TEST_ASSERT_EQUAL_STRING("TX_OK", poleNode.lastDiscoveryTxResult());
+
+    // During Gateway ROUTE_ASSIGN window (t=2800..4579), TIME_SYNC_REQ stays quiet so no half-duplex self-collision
+    poleNode.tick(2800);
+    TEST_ASSERT_FALSE(poleNode.popTxPacket(extra));
+    poleNode.tick(3850);
+    TEST_ASSERT_FALSE(poleNode.popTxPacket(extra));
+
+    // After initial +2400ms stagger window opens (t=1000+1180+2400=4580), TIME_SYNC_REQ transmits normally
+    poleNode.tick(4600);
+    TEST_ASSERT_TRUE(poleNode.popTxPacket(extra));
+    TEST_ASSERT_EQUAL_UINT8(static_cast<uint8_t>(mesh::MeshMsgType::TIME_SYNC_REQ),
+                            static_cast<uint8_t>(extra.msgType));
+}
+
 int main(int argc, char** argv) {
     UNITY_BEGIN();
     RUN_TEST(test_gateway_candidate_pins_valid_and_legacy_rejected);
@@ -721,5 +902,7 @@ int main(int argc, char** argv) {
     RUN_TEST(test_invalid_packets_rejected_and_gateway_radio_health_required);
     RUN_TEST(test_pole_discovery_tx_stagger_prevents_multi_pole_collision);
     RUN_TEST(test_telegram_lora_reply_reports_active_esp32s3_pins);
+    RUN_TEST(test_gateway_rx_pipeline_stages_rejections_and_discovery_diagnostics);
+    RUN_TEST(test_pole_discovery_time_sync_collision_avoidance_and_tx_counters);
     return UNITY_END();
 }

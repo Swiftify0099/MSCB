@@ -26,6 +26,19 @@ struct RelayApplyResult {
     uint8_t gpioReadback                     = 0xFF;
 };
 
+struct RelaySelfTestResult {
+    bool                    attempted               = false;
+    bool                    passed                  = false;
+    bool                    step1OffOk              = false;
+    uint8_t                 step1OffReadback        = 0xFF;
+    bool                    step2OnOk               = false;
+    uint8_t                 step2OnReadback         = 0xFF;
+    bool                    step3ReturnOffOk        = false;
+    uint8_t                 step3ReturnOffReadback  = 0xFF;
+    security::AckExecStatus failureReason           = security::AckExecStatus::RELAY_UNCONFIGURED;
+    char                    summary[160]            = "NOT_RUN";
+};
+
 struct RelayPolarityResolution {
     RelayPolarity savedNvsPolarity    = RelayPolarity::UNCONFIRMED;
     RelayPolarity effectivePolarity   = RelayPolarity::ACTIVE_HIGH;
@@ -47,6 +60,9 @@ public:
 
     bool begin();
     RelayApplyResult applyCommand(bool turnOn);
+    RelaySelfTestResult runControlledSelfTest(bool explicitLocalRequest,
+                                              bool liveLoadDisconnectedAck);
+    const RelaySelfTestResult& lastSelfTestResult() const { return lastSelfTestResult_; }
 
     static bool isValidEsp32OutputGpio(int8_t gpio);
     static const char* polarityToString(RelayPolarity polarity);
@@ -71,6 +87,7 @@ private:
     bool initialized_ = false;
     security::RelayOutputState state_ = security::RelayOutputState::UNKNOWN;
     uint8_t simulatedPinLevel_ = 0;
+    RelaySelfTestResult lastSelfTestResult_{};
 #if defined(MSCB_NATIVE_TEST)
     bool simulatedReadOverride_ = false;
     uint8_t simulatedReadOverrideLevel_ = 0xFF;

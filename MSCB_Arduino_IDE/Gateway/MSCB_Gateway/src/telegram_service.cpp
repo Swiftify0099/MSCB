@@ -32,7 +32,7 @@ bool TelegramService::begin() {
     activeToken_ = configStore_.get().telegramBotToken;
     bot_ = new UniversalTelegramBot(String(activeToken_.c_str()), securedClient_);
     bot_->longPoll = 0;
-    bot_->waitForResponse = 1500;
+    bot_->waitForResponse = 1000;
     bot_->maxMessageLength = 4096;
 
     const BaseType_t created = xTaskCreatePinnedToCore(

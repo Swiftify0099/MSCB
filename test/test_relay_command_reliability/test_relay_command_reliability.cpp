@@ -1202,6 +1202,92 @@ void test_retry_not_double_counted_direct_ack_bounded_rf_retries_and_diag_trace(
     TEST_ASSERT_EQUAL_STRING("DROPPED_MAX_RETRIES", p1.lastRelayCmdDiag().ackRetryStatus);
 }
 
+void test_relay_driver_controlled_local_selftest_and_timeout_truth() {
+    // 1. Controlled self-test refuses implicit execution or missing live-load disconnection ack
+    pole::RelayDriver drv(26, pole::RelayPolarity::ACTIVE_HIGH);
+    TEST_ASSERT_EQUAL_STRING("NOT_RUN", drv.lastSelfTestResult().summary);
+
+    auto rBlocked1 = drv.runControlledSelfTest(false, false);
+    TEST_ASSERT_FALSE(rBlocked1.attempted);
+    TEST_ASSERT_FALSE(rBlocked1.passed);
+    TEST_ASSERT_FALSE(drv.isInitialized());
+
+    auto rBlocked2 = drv.runControlledSelfTest(true, false);
+    TEST_ASSERT_FALSE(rBlocked2.attempted);
+    TEST_ASSERT_FALSE(rBlocked2.passed);
+    TEST_ASSERT_FALSE(drv.isInitialized());
+
+    // 2. Rejects non-GPIO26 and non-ACTIVE_HIGH polarity
+    pole::RelayDriver wrongPin(27, pole::RelayPolarity::ACTIVE_HIGH);
+    auto rWrongPin = wrongPin.runControlledSelfTest(true, true);
+    TEST_ASSERT_TRUE(rWrongPin.attempted);
+    TEST_ASSERT_FALSE(rWrongPin.passed);
+    TEST_ASSERT_EQUAL_UINT8(static_cast<uint8_t>(security::AckExecStatus::INVALID_GPIO),
+                            static_cast<uint8_t>(rWrongPin.failureReason));
+
+    pole::RelayDriver wrongPol(26, pole::RelayPolarity::ACTIVE_LOW);
+    auto rWrongPol = wrongPol.runControlledSelfTest(true, true);
+    TEST_ASSERT_TRUE(rWrongPol.attempted);
+    TEST_ASSERT_FALSE(rWrongPol.passed);
+    TEST_ASSERT_EQUAL_UINT8(static_cast<uint8_t>(security::AckExecStatus::RELAY_UNCONFIGURED),
+                            static_cast<uint8_t>(rWrongPol.failureReason));
+
+    // 3. Valid GPIO26 ACTIVE_HIGH self-test checks OFF->LOW, ON->HIGH, returns OFF->LOW and records steps
+    TEST_ASSERT_TRUE(drv.begin());
+    auto rPass = drv.runControlledSelfTest(true, true);
+    TEST_ASSERT_TRUE(rPass.attempted);
+    TEST_ASSERT_TRUE(rPass.passed);
+    TEST_ASSERT_TRUE(rPass.step1OffOk);
+    TEST_ASSERT_EQUAL_UINT8(0, rPass.step1OffReadback);
+    TEST_ASSERT_TRUE(rPass.step2OnOk);
+    TEST_ASSERT_EQUAL_UINT8(1, rPass.step2OnReadback);
+    TEST_ASSERT_TRUE(rPass.step3ReturnOffOk);
+    TEST_ASSERT_EQUAL_UINT8(0, rPass.step3ReturnOffReadback);
+    TEST_ASSERT_EQUAL_UINT8(0, drv.readbackLevel());
+    TEST_ASSERT_EQUAL_UINT8(static_cast<uint8_t>(security::RelayOutputState::OFF),
+                            static_cast<uint8_t>(drv.currentState()));
+
+    // 4. Readback failure during Step 2 fails closed AND restores OFF before returning
+    drv.setSimulatedReadbackOverride(true, 0);
+    auto rFailStep2 = drv.runControlledSelfTest(true, true);
+    TEST_ASSERT_TRUE(rFailStep2.attempted);
+    TEST_ASSERT_FALSE(rFailStep2.passed);
+    TEST_ASSERT_TRUE(rFailStep2.step1OffOk);
+    TEST_ASSERT_FALSE(rFailStep2.step2OnOk);
+    TEST_ASSERT_TRUE(rFailStep2.step3ReturnOffOk);
+    drv.setSimulatedReadbackOverride(false, 0);
+
+    // 5. Running local self-test never bypasses authenticated remote command validation
+    pole::PoleMeshNode node(kPole1Id);
+    node.relay().setConfig(26, pole::RelayPolarity::ACTIVE_HIGH);
+    TEST_ASSERT_TRUE(node.relay().runControlledSelfTest(true, true).passed);
+
+    security::MemoryNonceStore gwNonce;
+    security::SecureMeshCodec gwCodec;
+    gwCodec.setNonceStore(&gwNonce);
+    TEST_ASSERT_TRUE(gwCodec.provisionNewKeyHex(kSharedKeyHex, mesh::kGatewayNodeId));
+    const mesh::MeshPacket unauthCmd = buildRelayCmdPacket(gwCodec, {kPole1Id}, kPole1Id, kPole1Id, 77, 1, 1);
+    node.onReceivePacket(unauthCmd, -55, 9.0f, 5000);
+    TEST_ASSERT_EQUAL_UINT32(0, node.relayExecSuccessCount());
+    TEST_ASSERT_EQUAL_UINT32(1, node.relayCmdAuthFailCount());
+    TEST_ASSERT_EQUAL_UINT8(0, node.relay().readbackLevel());
+
+    // 6. Command timeout never fabricates GPIO readback or Relay ON/OFF state
+    CommandManager cmdMgr;
+    const auto enq = cmdMgr.enqueueTargets({{kPole1Id, "P1"}}, 1, CommandScope::INDIVIDUAL, 1000, 1);
+    TEST_ASSERT_EQUAL_UINT32(1, enq.queuedCount);
+    PoleCommandRecord popped{};
+    TEST_ASSERT_TRUE(cmdMgr.popNextReadyToSend(popped, 1000));
+    TEST_ASSERT_TRUE(cmdMgr.markSent(popped.commandId, 1010, 1, 2400));
+    std::vector<PoleCommandRecord> retrySched, timedOut;
+    cmdMgr.evaluateRetriesAndTimeouts(3500, retrySched, timedOut);
+    TEST_ASSERT_EQUAL_UINT32(1, static_cast<uint32_t>(timedOut.size()));
+    TEST_ASSERT_EQUAL_UINT8(static_cast<uint8_t>(CommandStatus::TIMEOUT), static_cast<uint8_t>(timedOut[0].status));
+    TEST_ASSERT_EQUAL_UINT8(static_cast<uint8_t>(security::RelayOutputState::UNKNOWN),
+                            static_cast<uint8_t>(timedOut[0].confirmedRelay));
+    TEST_ASSERT_EQUAL_UINT8(0xFF, timedOut[0].gpioReadback);
+}
+
 int main(int argc, char** argv) {
     UNITY_BEGIN();
     RUN_TEST(test_authenticated_on_off_and_fingerprint_match);
@@ -1214,5 +1300,6 @@ int main(int argc, char** argv) {
     RUN_TEST(test_pole_tx_fail_backup_parent_and_intermediate_queue_full_3hop);
     RUN_TEST(test_no_hardcoded_secrets_and_key_provisioning_lifecycle);
     RUN_TEST(test_retry_not_double_counted_direct_ack_bounded_rf_retries_and_diag_trace);
+    RUN_TEST(test_relay_driver_controlled_local_selftest_and_timeout_truth);
     return UNITY_END();
 }

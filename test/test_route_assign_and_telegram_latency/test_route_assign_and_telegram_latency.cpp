@@ -1184,6 +1184,22 @@ void test_rx_crc_stage_separation_and_brownout_session_correlation() {
     snap.routeAssignAckStaleCount     = 3;
     snap.routeAssignAckDuplicateCount = 2;
     snap.routeAssignAckMalformedCount = 1;
+    snap.rawRxPacketCount             = 14;
+    snap.rawRxByteCount               = 910;
+    snap.protocolRejectionCount       = 2;
+    snap.discoveryRxCount             = 7;
+    snap.discoveryAcceptedCount       = 6;
+    snap.discoveryRejectedCount       = 1;
+    snap.registryUpdateOkCount        = 6;
+    snap.registryUpdateFailCount      = 1;
+    snap.hasLastDiscovery             = true;
+    snap.lastDiscoveryPoleId          = kPole1Id;
+    snap.lastDiscoveryRssi            = -41;
+    snap.lastDiscoverySnrDb           = 9.25f;
+    snap.hasLastRxMsg                 = true;
+    snap.lastRxMsgType                = static_cast<uint8_t>(mesh::MeshMsgType::DISCOVERY_REPORT);
+    snap.lastRejectionReason          = "DISCOVERY_ORIGIN_MISMATCH";
+    snap.lastRejectionMs              = 4200;
     snap.sx1278.rxDoneIrqCount        = 9;
     const std::string cfgLine   = formatGatewayConfigLine(snap);
     const std::string routeLine = formatGatewayRouteDiagLine(snap);
@@ -1193,6 +1209,13 @@ void test_rx_crc_stage_separation_and_brownout_session_correlation() {
     TEST_ASSERT_NOT_NULL(std::strstr(cfgLine.c_str(), "brownout=YES"));
     TEST_ASSERT_NOT_NULL(std::strstr(routeLine.c_str(), "ra_ack_stale=3 ra_ack_dup=2 ra_ack_malformed=1"));
     TEST_ASSERT_NOT_NULL(std::strstr(loraLine.c_str(), "gw_rx_done_irq=9"));
+    TEST_ASSERT_NOT_NULL(std::strstr(loraLine.c_str(), "raw_rx_packet_count=14 raw_rx_byte_count=910"));
+    TEST_ASSERT_NOT_NULL(std::strstr(loraLine.c_str(), "protocol_rejection_count=2"));
+    TEST_ASSERT_NOT_NULL(std::strstr(loraLine.c_str(), "discovery_rx_count=7 discovery_accepted_count=6 discovery_rejected_count=1"));
+    TEST_ASSERT_NOT_NULL(std::strstr(loraLine.c_str(), "registry_update_ok_count=6 registry_update_fail_count=1"));
+    TEST_ASSERT_NOT_NULL(std::strstr(loraLine.c_str(), "last_discovery_pole_id=111111111111 last_discovery_rssi=-41 last_discovery_snr=9.25"));
+    TEST_ASSERT_NOT_NULL(std::strstr(loraLine.c_str(), "last_rx_packet_type=DISCOVERY_REPORT"));
+    TEST_ASSERT_NOT_NULL(std::strstr(loraLine.c_str(), "last_rejection_reason=\"DISCOVERY_ORIGIN_MISMATCH\" last_rejection_ms=4200"));
 
     TelegramRouter router;
     RouterInputContext rctx{};
@@ -1203,6 +1226,29 @@ void test_rx_crc_stage_separation_and_brownout_session_correlation() {
     const std::string onlineTxt = router.buildOnlineNotificationText(rctx);
     TEST_ASSERT_NOT_NULL(std::strstr(onlineTxt.c_str(), "B11-AABBCCDD"));
     TEST_ASSERT_NOT_NULL(std::strstr(onlineTxt.c_str(), "BROWNOUT"));
+}
+
+void test_pending_pole_jitter_does_not_spawn_duplicate_route_epoch_or_timeout_spam() {
+    DiscoveryRouteAssignInput din{};
+    din.outcome           = DiscoveryOutcome::UPDATED_PENDING;
+    din.existedBefore     = true;
+    din.prevState         = PoleRegState::PENDING;
+    din.currState         = PoleRegState::PENDING;
+    din.prevParentId      = mesh::kGatewayNodeId;
+    din.currParentId      = kPole2Id;
+    din.hadRouteBefore    = true;
+    din.routeBefore       = {kPole1Id};
+    din.hasRouteAfter     = true;
+    din.routeAfter        = {kPole2Id, kPole1Id};
+    din.currAssignStatus  = RouteAssignStatus::LOCAL_TX_OK;
+    din.hasActiveTxnInQueue = true;
+    din.nowMs             = 2500;
+
+    const DiscoveryRouteAssignDecision dec = evaluateDiscoveryRouteAssignDecision(din);
+    TEST_ASSERT_FALSE(dec.shouldInitiate);
+    TEST_ASSERT_FALSE(dec.allocateNewEpoch);
+    TEST_ASSERT_EQUAL_UINT8(static_cast<uint8_t>(RouteAssignTrigger::NONE_IN_FLIGHT_UNCHANGED),
+                            static_cast<uint8_t>(dec.trigger));
 }
 
 int main() {
@@ -1226,5 +1272,6 @@ int main() {
     RUN_TEST(test_pole_ack_tx_lifecycle_and_stale_origin_guards);
     RUN_TEST(test_telegram_unchanged_active_notice_suppression_and_statuses);
     RUN_TEST(test_rx_crc_stage_separation_and_brownout_session_correlation);
+    RUN_TEST(test_pending_pole_jitter_does_not_spawn_duplicate_route_epoch_or_timeout_spam);
     return UNITY_END();
 }
