@@ -437,10 +437,18 @@ void test_phase4_route_assign_ack_and_pending_queue_hardening() {
     pole.onReceivePacket(raPkt, -62, 9.0f, 1200);
     TEST_ASSERT_EQUAL_UINT8(static_cast<uint8_t>(mesh::RegStateWire::ACTIVE), static_cast<uint8_t>(pole.regState()));
     TEST_ASSERT_EQUAL_UINT32(1, pole.routeAssignRxCount());
-    TEST_ASSERT_EQUAL_UINT32(1, pole.routeAssignAckSentCount());
+    TEST_ASSERT_EQUAL_UINT32(1, pole.routeAssignAckEnqueuedCount());
+    TEST_ASSERT_EQUAL_UINT32(0, pole.routeAssignAckTxStartedCount());
+    TEST_ASSERT_EQUAL_UINT32(0, pole.routeAssignAckSentCount());
 
     mesh::MeshPacket ackPkt{};
     TEST_ASSERT_TRUE(pole.popTxPacket(ackPkt));
+    pole.reportTxPacketStarted(ackPkt, 1210);
+    TEST_ASSERT_EQUAL_UINT32(1, pole.routeAssignAckTxStartedCount());
+    TEST_ASSERT_EQUAL_UINT32(0, pole.routeAssignAckSentCount());
+    pole.reportTxPacketCompleted(ackPkt, true, 1220);
+    TEST_ASSERT_EQUAL_UINT32(1, pole.routeAssignAckTxOkCount());
+    TEST_ASSERT_EQUAL_UINT32(1, pole.routeAssignAckSentCount());
     TEST_ASSERT_EQUAL_UINT8(static_cast<uint8_t>(mesh::MeshMsgType::ROUTE_ASSIGN_ACK), static_cast<uint8_t>(ackPkt.msgType));
     mesh::RouteAssignAckPayload ackPayload{};
     TEST_ASSERT_TRUE(mesh::decodeRouteAssignAck(ackPkt.payload, ackPkt.payloadLen, ackPayload));

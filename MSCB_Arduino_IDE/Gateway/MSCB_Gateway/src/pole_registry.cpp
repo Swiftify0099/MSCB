@@ -237,8 +237,19 @@ DiscoveryOutcome PoleRegistry::onDiscoveryReport(const mesh::DiscoveryReportPayl
     applyReportMetrics(*existing, report, nowMs);
 
     switch (existing->state) {
-        case PoleRegState::PENDING:
+        case PoleRegState::PENDING: {
+            const uint64_t reportedParent = report.selectedParentId;
+            if (reportedParent != 0 && reportedParent != existing->poleId) {
+                const bool parentValid =
+                    (reportedParent == mesh::kGatewayNodeId) ||
+                    (find(reportedParent) != nullptr &&
+                     find(reportedParent)->state == PoleRegState::ACTIVE);
+                if (parentValid && !wouldCreateCycle(existing->poleId, reportedParent)) {
+                    existing->parentId = reportedParent;
+                }
+            }
             return DiscoveryOutcome::UPDATED_PENDING;
+        }
 
         case PoleRegState::ACTIVE: {
             // Update active routing parent if the Pole recovered via a valid loop-free active parent
@@ -339,6 +350,17 @@ bool PoleRegistry::validateParentChoice(uint64_t poleId,
     return true;
 }
 
+void PoleRegistry::resetRouteAssignPending(PoleRecord& rec) {
+    rec.routeAssignStatus               = RouteAssignStatus::QUEUED;
+    rec.pendingRouteAssignUnresolved    = true;
+    rec.routeAssignLastFailure          = "NONE";
+    rec.confirmedRegState               = 0xFF;
+    rec.confirmedParentId               = 0;
+    rec.confirmedRouteHops.clear();
+    rec.routeAssignRetryCooldownUntilMs = 0;
+    rec.routeAssignRecoveryCycles       = 0;
+}
+
 bool PoleRegistry::registerPendingPole(uint64_t poleId,
                                        const std::string& name,
                                        const std::string& location,
@@ -376,9 +398,7 @@ bool PoleRegistry::registerPendingPole(uint64_t poleId,
     rec->redetectNotified              = false;
     rec->pendingNoticeQueued           = false;
     rec->redetectNoticeQueued          = false;
-    rec->routeAssignStatus             = RouteAssignStatus::QUEUED;
-    rec->pendingRouteAssignUnresolved  = true;
-    rec->routeAssignLastFailure        = "NONE";
+    resetRouteAssignPending(*rec);
     return true;
 }
 
@@ -413,9 +433,7 @@ bool PoleRegistry::deletePole(uint64_t poleId, uint32_t epochSec, std::string& o
     rec->redetectNoticeDelivered         = false;
     rec->redetectNoticeLastFailure       = "NONE";
     rec->redetectNoticeRetryCount        = 0;
-    rec->routeAssignStatus               = RouteAssignStatus::QUEUED;
-    rec->pendingRouteAssignUnresolved    = true;
-    rec->routeAssignLastFailure          = "NONE";
+    resetRouteAssignPending(*rec);
     return true;
 }
 
@@ -459,9 +477,7 @@ bool PoleRegistry::restoreDeletedPole(uint64_t poleId, uint32_t epochSec, std::s
     rec->redetectNotified              = false;
     rec->pendingNoticeQueued           = false;
     rec->redetectNoticeQueued          = false;
-    rec->routeAssignStatus             = RouteAssignStatus::QUEUED;
-    rec->pendingRouteAssignUnresolved  = true;
-    rec->routeAssignLastFailure        = "NONE";
+    resetRouteAssignPending(*rec);
     return true;
 }
 
@@ -502,9 +518,7 @@ bool PoleRegistry::reregisterDeletedPole(uint64_t poleId,
     rec->redetectNotified              = false;
     rec->pendingNoticeQueued           = false;
     rec->redetectNoticeQueued          = false;
-    rec->routeAssignStatus             = RouteAssignStatus::QUEUED;
-    rec->pendingRouteAssignUnresolved  = true;
-    rec->routeAssignLastFailure        = "NONE";
+    resetRouteAssignPending(*rec);
     return true;
 }
 
@@ -611,6 +625,43 @@ bool PoleRegistry::updateRouteAssignLifecycle(uint64_t poleId,
     rec->routeAssignTxAttempts        = attempts;
     rec->routeAssignLastFailure       = failureReason.empty() ? "NONE" : failureReason;
     rec->pendingRouteAssignUnresolved = unresolved;
+    return true;
+}
+
+bool PoleRegistry::confirmRouteAssign(uint64_t poleId,
+                                        uint32_t routeEpoch,
+                                        uint32_t nowMs,
+                                        uint8_t attempts,
+                                        uint8_t appliedRegState,
+                                        uint64_t confirmedParentId,
+                                        const std::vector<uint64_t>& confirmedRouteHops) {
+    PoleRecord* rec = findMutable(poleId);
+    if (!rec) return false;
+    rec->routeAssignStatus            = RouteAssignStatus::DESTINATION_CONFIRMED;
+    if (routeEpoch != 0) {
+        rec->routeEpoch = routeEpoch;
+    }
+    rec->lastRouteAssignAckMs            = nowMs;
+    rec->routeAssignTxAttempts           = attempts;
+    rec->routeAssignLastFailure          = "NONE";
+    rec->pendingRouteAssignUnresolved    = false;
+    rec->confirmedRegState               = appliedRegState;
+    rec->confirmedParentId               = confirmedParentId;
+    rec->confirmedRouteHops              = confirmedRouteHops;
+    rec->routeAssignRetryCooldownUntilMs = 0;
+    rec->routeAssignRecoveryCycles       = 0;
+    return true;
+}
+
+bool PoleRegistry::setRouteAssignCooldown(uint64_t poleId,
+                                          uint32_t cooldownUntilMs,
+                                          bool incrementRecoveryCycle) {
+    PoleRecord* rec = findMutable(poleId);
+    if (!rec) return false;
+    rec->routeAssignRetryCooldownUntilMs = cooldownUntilMs;
+    if (incrementRecoveryCycle && rec->routeAssignRecoveryCycles < 250) {
+        ++rec->routeAssignRecoveryCycles;
+    }
     return true;
 }
 

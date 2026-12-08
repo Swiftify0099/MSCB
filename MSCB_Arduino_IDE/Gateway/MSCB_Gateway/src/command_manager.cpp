@@ -57,8 +57,8 @@ uint32_t CommandManager::calculateAttemptTimeoutMs(uint8_t hopCount,
     const size_t ackWireBytes = mesh::kPacketHeaderBytes + 52 + mesh::kPacketCrcBytes;
     const uint32_t cmdAirMs = ota::calculateLoRaAirtimeMs(cmdWireBytes, cfg);
     const uint32_t ackAirMs = ota::calculateLoRaAirtimeMs(ackWireBytes, cfg);
-    uint32_t timeoutMs = static_cast<uint32_t>(hops) * (cmdAirMs + ackAirMs + 150UL) + 1200UL;
-    if (timeoutMs < 2000UL) timeoutMs = 2000UL;
+    uint32_t timeoutMs = static_cast<uint32_t>(hops) * (cmdAirMs + ackAirMs + 250UL) + 1800UL;
+    if (timeoutMs < 2400UL) timeoutMs = 2400UL;
     if (timeoutMs > 8000UL) timeoutMs = 8000UL;
     return timeoutMs;
 }
@@ -571,15 +571,15 @@ std::vector<PoleCommandRecord> CommandManager::snapshotLatestPerPole() const {
 
 const char* CommandManager::statusToString(CommandStatus st) {
     switch (st) {
-        case CommandStatus::QUEUED:            return "Command Queued";
-        case CommandStatus::SENT_AWAITING_ACK: return "Awaiting Target Pole ACK";
-        case CommandStatus::RETRY_PENDING:     return "Retry In Progress";
-        case CommandStatus::CONFIRMED_ON:      return "Confirmed ON";
-        case CommandStatus::CONFIRMED_OFF:     return "Confirmed OFF";
+        case CommandStatus::QUEUED:            return "Command Queued (QUEUED)";
+        case CommandStatus::SENT_AWAITING_ACK: return "SENT (Awaiting Destination ACK)";
+        case CommandStatus::RETRY_PENDING:     return "Retry Pending (QUEUED)";
+        case CommandStatus::CONFIRMED_ON:      return "Confirmed ON (CONFIRMED)";
+        case CommandStatus::CONFIRMED_OFF:     return "Confirmed OFF (CONFIRMED)";
         case CommandStatus::SUPERSEDED:        return "Command Superseded";
-        case CommandStatus::TIMEOUT:           return "Command Timeout";
+        case CommandStatus::TIMEOUT:           return "Command Timeout (TIMEOUT)";
         case CommandStatus::FAILED:
-        default:                               return "Command Failed";
+        default:                               return "Command Failed (FAILED)";
     }
 }
 

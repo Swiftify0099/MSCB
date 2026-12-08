@@ -56,6 +56,17 @@ public:
                                     const std::string& failureReason,
                                     bool unresolved,
                                     bool persistToFlash = false);
+    bool confirmRouteAssign(uint64_t poleId,
+                            uint32_t routeEpoch,
+                            uint32_t nowMs,
+                            uint8_t attempts,
+                            uint8_t appliedRegState,
+                            uint64_t confirmedParentId,
+                            const std::vector<uint64_t>& confirmedRouteHops,
+                            bool persistToFlash = true);
+    bool setRouteAssignCooldown(uint64_t poleId,
+                                uint32_t cooldownUntilMs,
+                                bool incrementRecoveryCycle = false);
 
     std::vector<PoleRecord> snapshotAll() const;
     std::vector<PoleRecord> snapshotByState(PoleRegState state) const;

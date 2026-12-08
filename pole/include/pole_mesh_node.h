@@ -92,7 +92,12 @@ enum class PoleDiagEvent : uint8_t {
     RELAY_ACK_TX_FAIL_RETAINED,
     RELAY_ACK_FWD_QUEUE_FULL_RETAINED,
     RELAY_ACK_RETRY_QUEUED,
-    RELAY_ACK_DROPPED_MAX_RETRIES
+    RELAY_ACK_DROPPED_MAX_RETRIES,
+    ROUTE_ASSIGN_ACK_QUEUE_FULL_RETAINED,
+    ROUTE_ASSIGN_ACK_TX_DONE,
+    ROUTE_ASSIGN_ACK_TX_FAIL_RETAINED,
+    ROUTE_ASSIGN_ACK_RETRY_QUEUED,
+    ROUTE_ASSIGN_ACK_DROPPED
 };
 
 struct RelayCmdDiagTrace {
@@ -136,10 +141,13 @@ using PoleDiagCallback = void (*)(PoleDiagEvent ev,
 
 class PoleMeshNode {
 public:
-    static constexpr size_t  kMaxTrackedChildren       = 16;
-    static constexpr size_t  kMaxTxQueueSize           = 32;
-    static constexpr size_t  kMaxPendingRelayAckQueue  = 4;
-    static constexpr uint8_t kMaxPendingRelayAckRetries = 16;
+    static constexpr size_t  kMaxTrackedChildren         = 16;
+    static constexpr size_t  kMaxTxQueueSize             = 32;
+    static constexpr size_t  kMaxPendingRelayAckQueue    = 4;
+    static constexpr uint8_t kMaxPendingRelayAckRetries  = 16;
+    static constexpr size_t  kMaxPendingRouteAckQueue    = 4;
+    static constexpr uint8_t kMaxPendingRouteAckRetries  = 6;
+    static constexpr uint8_t kMaxConsecutiveHighPrioTx   = 4;
 
     explicit PoleMeshNode(uint64_t selfId, PoleMeshConfig cfg = PoleMeshConfig{});
 
@@ -147,6 +155,7 @@ public:
     bool ingestRawFrame(const uint8_t* frame, size_t len, int16_t rxRssi, float rxSnrDb, uint32_t nowMs);
     void onReceivePacket(const mesh::MeshPacket& pkt, int16_t rxRssi, float rxSnrDb, uint32_t nowMs);
     void reportParentTxFailure(uint32_t nowMs);
+    void reportTxPacketStarted(const mesh::MeshPacket& pkt, uint32_t nowMs);
     void reportTxPacketCompleted(const mesh::MeshPacket& pkt, bool ok, uint32_t nowMs);
 
     bool popTxPacket(mesh::MeshPacket& outPkt);
@@ -280,7 +289,29 @@ public:
     uint16_t lastDecodeObservedMagic() const { return lastDecodeObservedMagic_; }
     uint32_t ineligibleParentRejectCount() const { return ineligibleParentRejectCount_; }
     uint32_t forwardedBlockedNonActiveCount() const { return forwardedBlockedNonActiveCount_; }
+    uint32_t duplicatePacketCount() const { return duplicatePacketCount_; }
+    uint32_t authFailCount() const { return authFailCount_; }
+    uint32_t txCompletedCount() const { return txCompletedCount_; }
+    uint32_t txFailCount() const { return txFailCount_; }
+    uint32_t invalidPacketLenCount() const {
+        return decodeNullOrZeroCount_ + decodeTooShortCount_ + decodeTooLongCount_ + decodeWrongPayloadLenCount_;
+    }
     uint32_t routeAssignAckSentCount() const { return routeAssignAckSentCount_; }
+    uint32_t routeAssignAckEnqueuedCount() const { return routeAssignAckEnqueuedCount_; }
+    uint32_t routeAssignAckTxStartedCount() const { return routeAssignAckTxStartedCount_; }
+    uint32_t routeAssignAckTxOkCount() const { return routeAssignAckTxOkCount_; }
+    uint32_t routeAssignAckTxFailCount() const { return routeAssignAckTxFailCount_; }
+    uint32_t routeAssignAckRetryCount() const { return routeAssignAckRetryCount_; }
+    uint32_t routeAssignAckQueueFullCount() const { return routeAssignAckQueueFullCount_; }
+    uint32_t routeAssignAckDroppedCount() const { return routeAssignAckDroppedCount_; }
+    uint32_t routeAssignStaleRejectedCount() const { return routeAssignStaleRejectedCount_; }
+    uint32_t lastRouteAssignEpoch() const { return lastRouteAssignEpoch_; }
+    uint32_t lastRouteAssignAckPacketId() const { return lastRouteAssignAckPacketId_; }
+    size_t pendingRouteAckCount() const { return pendingRouteAcks_.size(); }
+    const char* lastRouteAssignStateStr() const { return lastRouteAssignStateStr_; }
+    const char* lastRouteAssignAckQueueResult() const { return lastRouteAssignAckQueueResult_; }
+    const char* lastRouteAssignAckTxResult() const { return lastRouteAssignAckTxResult_; }
+    const char* lastRouteAssignAckDropReason() const { return lastRouteAssignAckDropReason_; }
     uint32_t decodedGatewayBeaconCount() const { return decodedGatewayBeaconCount_; }
     uint32_t gatewayBeaconValidCount() const { return gatewayBeaconValidCount_; }
     uint32_t gatewayBeaconRejectOriginCount() const { return gatewayBeaconRejectOriginCount_; }
@@ -365,6 +396,8 @@ private:
     uint32_t beaconNotBeforeMs_      = 0;
     bool     hasHeartbeatWindowGate_ = false;
     uint32_t heartbeatNotBeforeMs_   = 0;
+    bool     hasTimeSyncWindowGate_  = false;
+    uint32_t timeSyncNotBeforeMs_    = 0;
 
     // Time synchronization state (invalid until Gateway replies with valid NTP time)
     bool     timeValid_          = false;
@@ -414,7 +447,28 @@ private:
     uint16_t lastDecodeObservedMagic_   = 0;
     uint32_t ineligibleParentRejectCount_ = 0;
     uint32_t forwardedBlockedNonActiveCount_ = 0;
+    uint32_t duplicatePacketCount_ = 0;
+    uint32_t authFailCount_ = 0;
+    uint32_t txCompletedCount_ = 0;
+    uint32_t txFailCount_ = 0;
     uint32_t routeAssignAckSentCount_ = 0;
+    uint32_t routeAssignAckEnqueuedCount_ = 0;
+    uint32_t routeAssignAckTxStartedCount_ = 0;
+    uint32_t routeAssignAckTxOkCount_ = 0;
+    uint32_t routeAssignAckTxFailCount_ = 0;
+    uint32_t routeAssignAckRetryCount_ = 0;
+    uint32_t routeAssignAckQueueFullCount_ = 0;
+    uint32_t routeAssignAckDroppedCount_ = 0;
+    uint32_t routeAssignStaleRejectedCount_ = 0;
+    uint32_t lastRouteAssignEpoch_ = 0;
+    uint32_t lastRouteAssignAckPacketId_ = 0;
+    bool     hasLastRouteAssign_ = false;
+    uint8_t  lastRouteAssignRegState_ = 0;
+    uint64_t lastRouteAssignParentId_ = 0;
+    char     lastRouteAssignStateStr_[24] = "NONE";
+    char     lastRouteAssignAckQueueResult_[24] = "NONE";
+    char     lastRouteAssignAckTxResult_[24] = "NONE";
+    char     lastRouteAssignAckDropReason_[32] = "NONE";
     bool     bootRelayRestoreAttempted_ = false;
     bool     bootRelayRestoreFailed_    = false;
     const char* bootRelayRestoreReason_ = "NONE";
@@ -462,9 +516,20 @@ private:
         bool     wasAlreadyCounted  = false;
     };
 
+    struct PendingRouteAckEntry {
+        mesh::MeshPacket pkt{};
+        uint32_t routeEpoch         = 0;
+        uint8_t  retryCount         = 0;
+        uint32_t lastAttemptMs      = 0;
+        uint32_t nextRetryMs        = 0;
+        bool     needsFreshPacketId = false;
+        bool     wasAlreadyCounted  = false;
+    };
+
     struct TxQueueItem {
         mesh::MeshPacket pkt{};
         uint8_t ackRetryCount = 0;
+        bool    highPriority  = false;
     };
 
     struct PoppedAckRetryEntry {
@@ -475,12 +540,28 @@ private:
     };
 
     std::vector<TxQueueItem> txQueue_;
+    uint8_t consecutiveHighPrioPops_ = 0;
     std::vector<PendingRelayAckEntry> pendingRelayAcks_;
+    std::vector<PendingRouteAckEntry> pendingRouteAcks_;
     PoppedAckRetryEntry recentPoppedAckRetries_[8]{};
     size_t poppedAckWriteIdx_ = 0;
+    PoppedAckRetryEntry recentPoppedRouteAckRetries_[8]{};
+    size_t poppedRouteAckWriteIdx_ = 0;
 
     void recordPoppedAckRetryCount(uint64_t originId, uint32_t packetId, uint8_t retryCount);
     uint8_t consumePoppedAckRetryCount(uint64_t originId, uint32_t packetId);
+    void recordPoppedRouteAckRetryCount(uint64_t originId, uint32_t packetId, uint8_t retryCount);
+    uint8_t consumePoppedRouteAckRetryCount(uint64_t originId, uint32_t packetId);
+    static uint32_t calculateRouteAckRetryBackoffMs(uint8_t retryCount);
+    bool retainRouteAckForRetry(const mesh::MeshPacket& pkt,
+                                uint32_t routeEpoch,
+                                bool needsFreshPacketId,
+                                bool wasAlreadyCounted,
+                                uint32_t nowMs,
+                                uint8_t initialRetryCount,
+                                uint32_t nextRetryMs);
+    void flushPendingRouteAcks(uint32_t nowMs);
+    bool hasQueuedOrPendingSelfRouteAck(uint32_t routeEpoch, uint32_t nowMs);
 
     void evaluateParents(uint32_t nowMs);
     void enqueueBeacon();

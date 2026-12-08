@@ -28,51 +28,20 @@
 
 namespace mscb {
 
-enum class MeshNoticeType : uint8_t {
-    NONE = 0,
-    NEW_PENDING_POLE,
-    REDETECTED_DELETED_POLE,
-    MESH_PING_REPLY,
-    CMD_ACK_RESULT,
-    CMD_TIMEOUT_RESULT,
-    POLE_OFFLINE_ALERT,
-    POLE_RECOVERY_ALERT,
-    SCHEDULE_ACK_RESULT,
-    POLE_OTA_EVENT,
-    ROUTE_ASSIGN_RESULT
-};
-
-struct MeshAdminNotice {
-    MeshNoticeType type = MeshNoticeType::NONE;
-    uint64_t poleId     = 0;
-    uint64_t parentId   = 0;
-    uint8_t  hopCount   = 0;
-    int16_t  rssi       = -127;
-    int8_t   snrX4      = 0;
-    uint8_t  linkScore  = 0;
-    uint32_t rttMs      = 0;
-
-    // Phase 3 command feedback
-    uint32_t commandId  = 0;
-    uint32_t seq        = 0;
-    CommandStatus cmdStatus = CommandStatus::QUEUED;
-    uint8_t actualRelayState = 2;
-    uint8_t gpioReadback = 0xFF;
-
-    // Phase 4 health & schedule feedback
-    uint32_t lastCommEpochSec      = 0;
-    uint32_t offlineDurationSec    = 0;
-    bool     hasLastKnownVoltage   = false;
-    uint16_t lastKnownVoltageDeciV = 0;
-    uint8_t  schedAckStatus        = 0;
-    bool     schedEnabled          = false;
-    uint8_t  schedOnHour           = 0;
-    uint8_t  schedOnMinute         = 0;
-    uint8_t  schedOffHour          = 0;
-    uint8_t  schedOffMinute        = 0;
-    RouteAssignStatus routeAssignStatus = RouteAssignStatus::NONE;
-    uint8_t  appliedRegState       = 0;
-    char detail[96]{};
+struct GatewayPoleRouteDiag {
+    uint64_t poleId               = 0;
+    uint32_t routeAssignTxCount   = 0;
+    uint32_t routeAssignRetryCount = 0;
+    uint32_t ackRxCount           = 0;
+    uint32_t ackMismatchCount     = 0;
+    uint32_t timeoutCount         = 0;
+    uint32_t dupSuppressedCount   = 0;
+    uint32_t lastEpoch            = 0;
+    uint32_t lastAckEpoch         = 0;
+    uint32_t lastTimeoutMs        = 0;
+    uint8_t  lastHopCount         = 1;
+    char     lastTrigger[28]      = "NONE";
+    char     lastResult[32]       = "NONE";
 };
 
 struct GatewayPoleCmdDiag {
@@ -106,6 +75,7 @@ public:
 
     void setNonceStore(security::INonceStore* store) { codec_.setNonceStore(store); }
     void setCommandIdStore(ICommandIdStore* store);
+    void setBootSessionContext(uint32_t bootEpoch, uint32_t sessionNonce, ResetReasonCode resetReason);
     void begin();
     void poll();
 
@@ -131,12 +101,13 @@ public:
     std::vector<PoleCommandRecord> snapshotRecentCommands(size_t maxItems = 32) const;
     std::vector<PoleCommandRecord> snapshotLatestCommandsPerPole() const;
     std::vector<GatewayPoleCmdDiag> snapshotPoleCmdDiags() const;
+    std::vector<GatewayPoleRouteDiag> snapshotPoleRouteDiags() const;
     void syncSecurityKeyNow() { syncSecurityKey(); }
     bool dequeueAdminNotice(MeshAdminNotice& outNotice);
     bool isSecurityReady() const;
     std::string keyFingerprint() const;
     security::NonceManagerStatus securityNonceStatus() const { return codec_.nonceStatus(); }
-    bool isOperational() const { return cmdMutex_ != nullptr && noticeQueue_ != nullptr; }
+    bool isOperational() const { return cmdMutex_ != nullptr && noticeMutex_ != nullptr; }
 
     uint32_t rxPacketCount() const { return rxCount_; }
     uint32_t txPacketCount() const { return txCount_; }
@@ -168,8 +139,35 @@ public:
     uint32_t packetDecodeOkCount() const { return packetDecodeOkCount_; }
     uint32_t packetDecodeFailCount() const { return packetDecodeFailCount_; }
     uint32_t wrongProtocolVersionCount() const { return wrongProtocolVersionCount_; }
+    uint32_t invalidPacketLenCount() const { return invalidPacketLenCount_; }
+    uint32_t decodeInvalidMagicCount() const { return decodeInvalidMagicCount_; }
+    uint32_t decodeCrc16FailCount() const { return decodeCrc16FailCount_; }
+    uint32_t duplicatePacketCount() const { return duplicatePacketCount_; }
+    uint32_t authFailCount() const { return authFailCount_; }
+    uint32_t txFailCount() const { return txFailCount_; }
+    bool hasLastRxPacket() const { return hasLastRxPacket_; }
+    int16_t lastRxRssi() const { return lastRxRssi_; }
+    float lastRxSnrDb() const { return lastRxSnrDb_; }
+    const BootSessionCorrelation& bootSession() const { return bootSession_; }
+    const char* bootSessionIdStr() const { return bootSession_.sessionId; }
     uint32_t routeAssignAckRxCount() const { return routeAssignAckRxCount_; }
     uint32_t routeAssignTimeoutCount() const { return pendingRouteAssigns_.totalAckTimeouts(); }
+    uint32_t routeAssignSentCount() const { return routeAssignSentCount_; }
+    uint32_t routeAssignDuplicateSuppressedCount() const { return routeAssignDuplicateSuppressedCount_; }
+    uint32_t routeAssignAckStaleCount() const { return routeAssignAckStaleCount_; }
+    uint32_t routeAssignAckDuplicateCount() const { return routeAssignAckDuplicateCount_; }
+    uint32_t routeAssignAckMalformedCount() const { return routeAssignAckMalformedCount_; }
+    uint32_t routeAssignAckMismatchCount() const {
+        return pendingRouteAssigns_.totalAckEpochMismatch() + routeAssignAckMismatchExtraCount_;
+    }
+    uint32_t routeAssignRecoveryCount() const { return routeAssignRecoveryCount_; }
+    uint32_t routeNoticeSuppressedCount() const { return routeNoticeTracker_.suppressedCount(); }
+    uint32_t meshNoticeDroppedCount() const;
+    uint32_t meshNoticeCoalescedCount() const;
+    uint32_t meshNoticeCancelledCount() const;
+    size_t meshNoticeBufferDepth() const;
+    size_t routeAssignQueueDepth() const;
+    size_t routeAssignAwaitingAckCount() const;
     void noteBootValidationHalted() { beaconScheduler_.noteBootValidationBlocked(); }
     uint32_t discoveryRxCount() const { return discoveryRxCount_; }
     uint32_t discoveryDecodeFailCount() const { return discoveryDecodeFailCount_; }
@@ -195,7 +193,9 @@ private:
     OfflineMonitor offlineMonitor_;
     ota::OtaCampaignManager otaCampaign_;
     mutable SemaphoreHandle_t cmdMutex_ = nullptr;
-    QueueHandle_t noticeQueue_ = nullptr;
+    mutable SemaphoreHandle_t noticeMutex_ = nullptr;
+    PriorityMeshNoticeBuffer noticeBuffer_;
+    RouteAssignNoticeTracker routeNoticeTracker_;
 
     std::string activeKeyHex_;
     uint32_t activeKeyRevision_ = 0xFFFFFFFFUL;
@@ -216,7 +216,24 @@ private:
     uint32_t packetDecodeOkCount_ = 0;
     uint32_t packetDecodeFailCount_ = 0;
     uint32_t wrongProtocolVersionCount_ = 0;
+    uint32_t invalidPacketLenCount_ = 0;
+    uint32_t decodeInvalidMagicCount_ = 0;
+    uint32_t decodeCrc16FailCount_ = 0;
+    uint32_t duplicatePacketCount_ = 0;
+    uint32_t authFailCount_ = 0;
+    uint32_t txFailCount_ = 0;
+    bool     hasLastRxPacket_ = false;
+    int16_t  lastRxRssi_ = -127;
+    float    lastRxSnrDb_ = 0.0f;
+    BootSessionCorrelation bootSession_{};
     uint32_t routeAssignAckRxCount_ = 0;
+    uint32_t routeAssignSentCount_ = 0;
+    uint32_t routeAssignDuplicateSuppressedCount_ = 0;
+    uint32_t routeAssignAckStaleCount_ = 0;
+    uint32_t routeAssignAckDuplicateCount_ = 0;
+    uint32_t routeAssignAckMalformedCount_ = 0;
+    uint32_t routeAssignAckMismatchExtraCount_ = 0;
+    uint32_t routeAssignRecoveryCount_ = 0;
     bool     routeDispatchTurn_ = true;
     uint32_t discoveryRxCount_ = 0;
     uint32_t discoveryDecodeFailCount_ = 0;
@@ -235,11 +252,19 @@ private:
     uint32_t lastRxDecodeFailLogMs_ = 0;
     PendingRouteAssignQueue pendingRouteAssigns_;
     std::vector<GatewayPoleCmdDiag> poleCmdDiags_;
+    std::vector<GatewayPoleRouteDiag> poleRouteDiags_;
 
     GatewayPoleCmdDiag& findOrAddPoleDiagLocked(uint64_t poleId);
+    GatewayPoleRouteDiag& findOrAddPoleRouteDiagLocked(uint64_t poleId);
     void syncSecurityKey();
     void sendGatewayBeacon();
     void dispatchNextQueuedCommand();
+    bool initiateRouteAssign(uint64_t poleId,
+                             uint32_t reuseEpoch,
+                             bool trackNotice,
+                             RouteAssignTrigger trigger,
+                             uint32_t initialDelayMs,
+                             std::string* outDetail = nullptr);
     void dispatchPendingRouteAssigns();
     void pollRouteAssignAckTimeouts(uint32_t nowMs);
     bool buildRouteAssignPacket(uint64_t poleId, uint32_t routeEpoch, mesh::MeshPacket& outPkt);

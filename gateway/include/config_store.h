@@ -17,6 +17,7 @@
 #endif
 
 #include <string>
+#include "gateway_reliability.h"
 #include "mesh_protocol.h"
 #include "nonce_manager.h"
 #include "sx1278_rx_diag.h"
@@ -167,6 +168,53 @@ struct GatewayRuntimeDiagSnapshot {
     lora::Sx1278RxDiagState sx1278{};
     std::string lastFailureReason = "NOT_SCHEDULED";
     std::string lastRadioTxDetail = "NONE";
+
+    // Route-assign & priority Telegram diagnostic fields
+    uint32_t    routeAssignSentCount = 0;
+    uint32_t    routeAssignAckRxCount = 0;
+    uint32_t    routeAssignTimeoutCount = 0;
+    uint32_t    routeAssignAckMismatchCount = 0;
+    uint32_t    routeAssignDuplicateSuppressedCount = 0;
+    uint32_t    routeAssignRecoveryCount = 0;
+    uint32_t    routeAssignQueueDepth = 0;
+    uint32_t    routeAssignAwaitingAckCount = 0;
+    uint32_t    routeNoticeSuppressedCount = 0;
+    uint32_t    meshNoticeBufferDepth = 0;
+    uint32_t    meshNoticeCoalescedCount = 0;
+    uint32_t    meshNoticeCancelledCount = 0;
+    uint32_t    meshNoticeDroppedCount = 0;
+    uint32_t    tgP1QueueDepth = 0;
+    uint32_t    tgP2QueueDepth = 0;
+    uint32_t    tgP3QueueDepth = 0;
+    uint32_t    tgNoticeCoalescedCount = 0;
+    uint32_t    tgNoticeCancelledCount = 0;
+    uint32_t    tgNoticeDroppedCount = 0;
+    uint32_t    tgDeliveryFailCount = 0;
+    uint32_t    tgLastNoticeLatencyMs = 0;
+    uint32_t    tgMaxNoticeLatencyMs = 0;
+    uint32_t    tgPollDurationMs = 0;
+    uint32_t    tgGetUpdatesDelayMs = 0;
+    uint32_t    tgMaxGetUpdatesDelayMs = 0;
+    uint32_t    tgNoticeDispatchDurationMs = 0;
+    uint32_t    tgMaxNoticeDispatchDurationMs = 0;
+
+    // Boot/Reset/Brownout session correlation & extended LoRa/ACK diagnostics
+    std::string bootSessionId = "B0-00000000";
+    std::string resetReason = "UNKNOWN";
+    bool        brownoutDetected = false;
+    uint32_t    bootEpoch = 0;
+    uint32_t    interruptedRouteAssignCount = 0;
+    uint32_t    invalidPacketLenCount = 0;
+    uint32_t    decodeInvalidMagicCount = 0;
+    uint32_t    decodeCrc16FailCount = 0;
+    uint32_t    duplicatePacketCount = 0;
+    uint32_t    authFailCount = 0;
+    uint32_t    txFailCount = 0;
+    int16_t     lastRxRssi = -127;
+    float       lastRxSnrDb = 0.0f;
+    uint32_t    routeAssignAckStaleCount = 0;
+    uint32_t    routeAssignAckDuplicateCount = 0;
+    uint32_t    routeAssignAckMalformedCount = 0;
 };
 
 enum class GatewayBeaconStage : uint8_t {
@@ -243,6 +291,8 @@ std::string formatProvisionConfigLine(const GatewayConfig& cfg);
 std::string formatGatewayConfigLine(const GatewayRuntimeDiagSnapshot& snap);
 std::string formatGatewayMeshDiagLine(const GatewayRuntimeDiagSnapshot& snap);
 std::string formatGatewayLoraDiagLine(const GatewayRuntimeDiagSnapshot& snap);
+std::string formatGatewayRouteDiagLine(const GatewayRuntimeDiagSnapshot& snap);
+std::string formatGatewayTelegramDiagLine(const GatewayRuntimeDiagSnapshot& snap);
 std::string formatGatewayCmdLine(uint64_t targetPoleId,
                                  uint32_t commandId,
                                  uint32_t seq,

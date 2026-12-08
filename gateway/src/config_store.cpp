@@ -265,15 +265,18 @@ std::string formatProvisionConfigLine(const GatewayConfig& cfg) {
 }
 
 std::string formatGatewayConfigLine(const GatewayRuntimeDiagSnapshot& snap) {
-    char buf[640];
+    char buf[768];
     std::snprintf(buf,
                   sizeof(buf),
-                  "[GatewayConfig] gw_id=%s fw=%s config_store=%s "
+                  "[GatewayConfig] gw_id=%s fw=%s boot_session=%s reset_reason=%s brownout=%s config_store=%s "
                   "pole_registry=%s(active=%lu,pending=%lu,deleted=%lu) "
                   "lora=%s lora_detail=\"%s\" %s KEY_FINGERPRINT=%s %s NONCE_FAILURE_REASON=%s "
                   "ota_boot_state=%s(%s) ota_failure_reason=\"%s\" gw_health=%s",
                   snap.gatewayId.empty() ? "<unset>" : snap.gatewayId.c_str(),
                   snap.firmwareVersion.empty() ? "<unset>" : snap.firmwareVersion.c_str(),
+                  snap.bootSessionId.empty() ? "B0-00000000" : snap.bootSessionId.c_str(),
+                  snap.resetReason.empty() ? "UNKNOWN" : snap.resetReason.c_str(),
+                  snap.brownoutDetected ? "YES" : "NO",
                   snap.configStoreOk ? "OK" : "FAILED",
                   snap.poleRegistryOk ? "OK" : "FAILED",
                   static_cast<unsigned long>(snap.registryActiveCount),
@@ -293,14 +296,16 @@ std::string formatGatewayConfigLine(const GatewayRuntimeDiagSnapshot& snap) {
 }
 
 std::string formatGatewayMeshDiagLine(const GatewayRuntimeDiagSnapshot& snap) {
-    char buf[640];
+    char buf[1024];
     std::snprintf(buf,
                   sizeof(buf),
                   "[GatewayMeshDiag] %s KEY_FINGERPRINT=%s %s NONCE_FAILURE_REASON=%s "
                   "sec_ready=%s lora_ready=%s lora=\"%s\" "
                   "beacon_tx=%lu discovery_rx=%lu discovery_fail=%lu new_pending=%lu "
                   "reg_persist_fail=%lu tg_notice_ok=%lu tg_notice_fail=%lu "
-                  "cmd_tx=%lu cmd_retry=%lu cmd_timeout=%lu ack_rx=%lu ack_auth_fail=%lu ack_unmatched=%lu",
+                  "cmd_tx=%lu cmd_retry=%lu cmd_timeout=%lu ack_rx=%lu ack_auth_fail=%lu ack_unmatched=%lu "
+                  "route_assign_sent=%lu route_assign_ack_rx=%lu route_assign_timeout=%lu route_assign_ack_mismatch=%lu "
+                  "route_dup_suppressed=%lu tg_p1_q=%lu tg_p2_q=%lu tg_p3_q=%lu tg_getupdates_delay_ms=%lu",
                   snap.keyPresent ? "KEY_PRESENT" : "KEY_MISSING",
                   snap.keyFingerprint.empty() ? "NONE" : snap.keyFingerprint.c_str(),
                   snap.nonceManagerReady ? "NONCE_MANAGER_READY" : "NONCE_MANAGER_FAILED",
@@ -320,7 +325,16 @@ std::string formatGatewayMeshDiagLine(const GatewayRuntimeDiagSnapshot& snap) {
                   static_cast<unsigned long>(snap.cmdTimeoutCount),
                   static_cast<unsigned long>(snap.ackRxCount),
                   static_cast<unsigned long>(snap.ackAuthFailCount),
-                  static_cast<unsigned long>(snap.ackUnmatchedCount));
+                  static_cast<unsigned long>(snap.ackUnmatchedCount),
+                  static_cast<unsigned long>(snap.routeAssignSentCount),
+                  static_cast<unsigned long>(snap.routeAssignAckRxCount),
+                  static_cast<unsigned long>(snap.routeAssignTimeoutCount),
+                  static_cast<unsigned long>(snap.routeAssignAckMismatchCount),
+                  static_cast<unsigned long>(snap.routeAssignDuplicateSuppressedCount),
+                  static_cast<unsigned long>(snap.tgP1QueueDepth),
+                  static_cast<unsigned long>(snap.tgP2QueueDepth),
+                  static_cast<unsigned long>(snap.tgP3QueueDepth),
+                  static_cast<unsigned long>(snap.tgGetUpdatesDelayMs));
     return std::string(buf);
 }
 
@@ -455,10 +469,10 @@ void GatewayBeaconScheduler::recordTxResult(bool txOk,
 
 std::string formatGatewayLoraDiagLine(const GatewayRuntimeDiagSnapshot& snap) {
     const std::string protoCompat = mesh::formatProtocolCompatSummary();
-    char buf[1536];
+    char buf[3200];
     std::snprintf(buf,
                   sizeof(buf),
-                  "[GatewayLoraDiag] fw_version=%s protocol_version=%u protocol_compat=%s "
+                  "[GatewayLoraDiag] fw_version=%s boot_session=%s reset_reason=%s protocol_version=%u protocol_compat=%s "
                   "gateway_lora_ready=%s gateway_boot_state=%s gateway_normal_loop_active=%s "
                   "gateway_mesh_poll_count=%lu gateway_pins=NSS:%d,RST:%d,DIO0:%d,SCK:%d,MISO:%d,MOSI:%d "
                   "gateway_radio_frequency_hz=%ld gateway_radio_sf=%u gateway_radio_bw_hz=%ld "
@@ -468,10 +482,17 @@ std::string formatGatewayLoraDiagLine(const GatewayRuntimeDiagSnapshot& snap) {
                   "beacon_tx_ok=%lu beacon_tx_fail=%lu beacon_pacer_blocked=%lu beacon_last_seq=%lu "
                   "beacon_last_tx_result=%s beacon_last_tx_ms=%lu "
                   "last_beacon_sequence=%lu last_beacon_tx_timestamp=%lu last_beacon_tx_status=%s "
-                  "mesh_tx_count=%lu mesh_rx_count=%lu packet_decode_ok=%lu packet_decode_fail=%lu wrong_protocol_version_count=%lu "
-                  "gw_REG_VERSION=0x%02X gw_REG_OP_MODE=0x%02X gw_crc_error_irq=%lu gw_trunc_fifo=%lu "
+                  "mesh_tx_count=%lu tx_fail_count=%lu mesh_rx_count=%lu packet_decode_ok=%lu packet_decode_fail=%lu "
+                  "wrong_protocol_version_count=%lu invalid_packet_len_count=%lu invalid_magic_count=%lu app_crc16_fail_count=%lu "
+                  "duplicate_packet_count=%lu auth_fail_count=%lu last_rx_rssi=%d last_rx_snr=%.2f "
+                  "route_assign_sent=%lu route_assign_ack_rx=%lu route_assign_timeout=%lu route_assign_ack_mismatch=%lu "
+                  "ra_ack_stale=%lu ra_ack_dup=%lu ra_ack_malformed=%lu "
+                  "route_dup_suppressed=%lu route_recovery=%lu ra_q=%lu ra_await=%lu "
+                  "gw_REG_VERSION=0x%02X gw_REG_OP_MODE=0x%02X gw_rx_done_irq=%lu gw_crc_error_irq=%lu gw_trunc_fifo=%lu "
                   "last_failure_reason=%s radio_tx_detail=%s",
                   snap.firmwareVersion.empty() ? "UNKNOWN" : snap.firmwareVersion.c_str(),
+                  snap.bootSessionId.empty() ? "B0-00000000" : snap.bootSessionId.c_str(),
+                  snap.resetReason.empty() ? "UNKNOWN" : snap.resetReason.c_str(),
                   static_cast<unsigned>(snap.protocolVersion),
                   protoCompat.c_str(),
                   snap.loraReady ? "YES" : "NO",
@@ -506,16 +527,94 @@ std::string formatGatewayLoraDiagLine(const GatewayRuntimeDiagSnapshot& snap) {
                   static_cast<unsigned long>(snap.beaconLastTxMs),
                   snap.beaconLastTxResult.empty() ? "NOT_SCHEDULED" : snap.beaconLastTxResult.c_str(),
                   static_cast<unsigned long>(snap.meshTxCount),
+                  static_cast<unsigned long>(snap.txFailCount),
                   static_cast<unsigned long>(snap.meshRxCount),
                   static_cast<unsigned long>(snap.packetDecodeOkCount),
                   static_cast<unsigned long>(snap.packetDecodeFailCount),
                   static_cast<unsigned long>(snap.wrongProtocolVersionCount),
+                  static_cast<unsigned long>(snap.invalidPacketLenCount),
+                  static_cast<unsigned long>(snap.decodeInvalidMagicCount),
+                  static_cast<unsigned long>(snap.decodeCrc16FailCount),
+                  static_cast<unsigned long>(snap.duplicatePacketCount),
+                  static_cast<unsigned long>(snap.authFailCount),
+                  static_cast<int>(snap.lastRxRssi),
+                  static_cast<double>(snap.lastRxSnrDb),
+                  static_cast<unsigned long>(snap.routeAssignSentCount),
+                  static_cast<unsigned long>(snap.routeAssignAckRxCount),
+                  static_cast<unsigned long>(snap.routeAssignTimeoutCount),
+                  static_cast<unsigned long>(snap.routeAssignAckMismatchCount),
+                  static_cast<unsigned long>(snap.routeAssignAckStaleCount),
+                  static_cast<unsigned long>(snap.routeAssignAckDuplicateCount),
+                  static_cast<unsigned long>(snap.routeAssignAckMalformedCount),
+                  static_cast<unsigned long>(snap.routeAssignDuplicateSuppressedCount),
+                  static_cast<unsigned long>(snap.routeAssignRecoveryCount),
+                  static_cast<unsigned long>(snap.routeAssignQueueDepth),
+                  static_cast<unsigned long>(snap.routeAssignAwaitingAckCount),
                   static_cast<unsigned>(snap.sx1278.liveRegVersion),
                   static_cast<unsigned>(snap.sx1278.liveRegOpMode),
+                  static_cast<unsigned long>(snap.sx1278.rxDoneIrqCount),
                   static_cast<unsigned long>(snap.sx1278.crcErrorIrqCount),
                   static_cast<unsigned long>(snap.sx1278.truncatedSpiFifoReadCount),
                   snap.lastFailureReason.empty() ? "NONE" : snap.lastFailureReason.c_str(),
                   snap.lastRadioTxDetail.empty() ? "NONE" : snap.lastRadioTxDetail.c_str());
+    return std::string(buf);
+}
+
+std::string formatGatewayRouteDiagLine(const GatewayRuntimeDiagSnapshot& snap) {
+    char buf[1024];
+    std::snprintf(buf,
+                  sizeof(buf),
+                  "[GatewayRouteDiag] boot_session=%s reset_reason=%s interrupted_ra=%lu "
+                  "route_assign_sent=%lu route_assign_ack_rx=%lu "
+                  "route_assign_timeout=%lu route_assign_ack_mismatch=%lu "
+                  "ra_ack_stale=%lu ra_ack_dup=%lu ra_ack_malformed=%lu "
+                  "dup_suppressed=%lu recovery=%lu notice_dedup_suppressed=%lu "
+                  "ra_q=%lu awaiting_ack=%lu mesh_buf=%lu mesh_coalesced=%lu mesh_cancelled=%lu mesh_dropped=%lu",
+                  snap.bootSessionId.empty() ? "B0-00000000" : snap.bootSessionId.c_str(),
+                  snap.resetReason.empty() ? "UNKNOWN" : snap.resetReason.c_str(),
+                  static_cast<unsigned long>(snap.interruptedRouteAssignCount),
+                  static_cast<unsigned long>(snap.routeAssignSentCount),
+                  static_cast<unsigned long>(snap.routeAssignAckRxCount),
+                  static_cast<unsigned long>(snap.routeAssignTimeoutCount),
+                  static_cast<unsigned long>(snap.routeAssignAckMismatchCount),
+                  static_cast<unsigned long>(snap.routeAssignAckStaleCount),
+                  static_cast<unsigned long>(snap.routeAssignAckDuplicateCount),
+                  static_cast<unsigned long>(snap.routeAssignAckMalformedCount),
+                  static_cast<unsigned long>(snap.routeAssignDuplicateSuppressedCount),
+                  static_cast<unsigned long>(snap.routeAssignRecoveryCount),
+                  static_cast<unsigned long>(snap.routeNoticeSuppressedCount),
+                  static_cast<unsigned long>(snap.routeAssignQueueDepth),
+                  static_cast<unsigned long>(snap.routeAssignAwaitingAckCount),
+                  static_cast<unsigned long>(snap.meshNoticeBufferDepth),
+                  static_cast<unsigned long>(snap.meshNoticeCoalescedCount),
+                  static_cast<unsigned long>(snap.meshNoticeCancelledCount),
+                  static_cast<unsigned long>(snap.meshNoticeDroppedCount));
+    return std::string(buf);
+}
+
+std::string formatGatewayTelegramDiagLine(const GatewayRuntimeDiagSnapshot& snap) {
+    char buf[768];
+    std::snprintf(buf,
+                  sizeof(buf),
+                  "[GatewayTelegramDiag] p1_q=%lu p2_q=%lu p3_q=%lu "
+                  "coalesced=%lu cancelled=%lu dropped=%lu delivery_fail=%lu "
+                  "last_latency_ms=%lu max_latency_ms=%lu "
+                  "last_poll_ms=%lu last_getupdates_delay_ms=%lu max_getupdates_delay_ms=%lu "
+                  "notice_dispatch_ms=%lu max_notice_dispatch_ms=%lu",
+                  static_cast<unsigned long>(snap.tgP1QueueDepth),
+                  static_cast<unsigned long>(snap.tgP2QueueDepth),
+                  static_cast<unsigned long>(snap.tgP3QueueDepth),
+                  static_cast<unsigned long>(snap.tgNoticeCoalescedCount),
+                  static_cast<unsigned long>(snap.tgNoticeCancelledCount),
+                  static_cast<unsigned long>(snap.tgNoticeDroppedCount),
+                  static_cast<unsigned long>(snap.tgDeliveryFailCount),
+                  static_cast<unsigned long>(snap.tgLastNoticeLatencyMs),
+                  static_cast<unsigned long>(snap.tgMaxNoticeLatencyMs),
+                  static_cast<unsigned long>(snap.tgPollDurationMs),
+                  static_cast<unsigned long>(snap.tgGetUpdatesDelayMs),
+                  static_cast<unsigned long>(snap.tgMaxGetUpdatesDelayMs),
+                  static_cast<unsigned long>(snap.tgNoticeDispatchDurationMs),
+                  static_cast<unsigned long>(snap.tgMaxNoticeDispatchDurationMs));
     return std::string(buf);
 }
 

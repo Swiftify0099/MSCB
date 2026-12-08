@@ -9,6 +9,7 @@
 #include <string>
 
 #include "ota_boot_validator.h"
+#include "gateway_reliability.h"
 
 #if !defined(MSCB_NATIVE_TEST)
 #include "app_config.h"
@@ -92,6 +93,7 @@ private:
     bool     telegramServiceOk_ = false;
     bool     bootFailureLogged_ = false;
     bool     normalLoopActive_  = false;
+    ResetReasonCode bootResetReason_ = ResetReasonCode::UNKNOWN;
 
     void evaluateGatewayBootValidation();
     void processPendingTelegramActions();

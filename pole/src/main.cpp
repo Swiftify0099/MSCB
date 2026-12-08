@@ -5,8 +5,10 @@
 #include <Update.h>
 #include <cstring>
 #include <esp_ota_ops.h>
+#include <esp_system.h>
 
 #include "arduino_lora_rx_bus.h"
+#include "gateway_reliability.h"
 #include "lora_radio_config.h"
 #include "mesh_protocol.h"
 #include "pole_mesh_node.h"
@@ -89,6 +91,35 @@ std::string gLoadedMeshKeyFingerprint = "NONE";
 bool gLoadedMeshKeyCorrupt = false;
 bool gRelayReadyAtBoot = false;
 std::string gSelfPoleIdHex = "UNINIT";
+mscb::ResetReasonCode gPoleResetReason = mscb::ResetReasonCode::UNKNOWN;
+
+mscb::ResetReasonCode mapPoleEspResetReason(esp_reset_reason_t reason) {
+    switch (reason) {
+        case ESP_RST_POWERON:    return mscb::ResetReasonCode::POWERON;
+        case ESP_RST_EXT:        return mscb::ResetReasonCode::EXT;
+        case ESP_RST_SW:         return mscb::ResetReasonCode::SW;
+        case ESP_RST_PANIC:      return mscb::ResetReasonCode::PANIC;
+        case ESP_RST_INT_WDT:    return mscb::ResetReasonCode::INT_WDT;
+        case ESP_RST_TASK_WDT:   return mscb::ResetReasonCode::TASK_WDT;
+        case ESP_RST_WDT:        return mscb::ResetReasonCode::WDT;
+        case ESP_RST_DEEPSLEEP:  return mscb::ResetReasonCode::DEEPSLEEP;
+        case ESP_RST_BROWNOUT:   return mscb::ResetReasonCode::BROWNOUT;
+        case ESP_RST_SDIO:       return mscb::ResetReasonCode::SDIO;
+#ifdef ESP_RST_USB
+        case ESP_RST_USB:        return mscb::ResetReasonCode::USB;
+#endif
+#ifdef ESP_RST_JTAG
+        case ESP_RST_JTAG:       return mscb::ResetReasonCode::JTAG;
+#endif
+#ifdef ESP_RST_PWR_GLITCH
+        case ESP_RST_PWR_GLITCH: return mscb::ResetReasonCode::PWR_GLITCH;
+#endif
+#ifdef ESP_RST_CPU_LOCKUP
+        case ESP_RST_CPU_LOCKUP: return mscb::ResetReasonCode::CPU_LOCKUP;
+#endif
+        default:                 return mscb::ResetReasonCode::UNKNOWN;
+    }
+}
 
 mscb::pole::PoleLoraDiagContext buildPoleLoraDiagContext(uint32_t nowMs) {
     const auto& pins = mscb::pole::kConfigurablePoleLoraPins;
@@ -340,6 +371,38 @@ void onPoleDiagEvent(mscb::pole::PoleDiagEvent ev,
             break;
         case mscb::pole::PoleDiagEvent::RELAY_ACK_DROPPED_MAX_RETRIES:
             Serial.printf("[PoleAck] id=%s ERROR: Pending RELAY_ACK dropped after max retries (%d).\n",
+                          selfIdStr(),
+                          static_cast<int>(rssi));
+            break;
+        case mscb::pole::PoleDiagEvent::ROUTE_ASSIGN_ACK_QUEUE_FULL_RETAINED:
+            if (gLastAckDiagLogMs == 0 || (now - gLastAckDiagLogMs >= 2000UL)) {
+                gLastAckDiagLogMs = now;
+                Serial.printf("[PoleRoute] id=%s ROUTE_ASSIGN_ACK retained: TX queue full/busy (pending=%d).\n",
+                              selfIdStr(),
+                              static_cast<int>(rssi));
+            }
+            break;
+        case mscb::pole::PoleDiagEvent::ROUTE_ASSIGN_ACK_TX_DONE:
+            Serial.printf("[PoleRoute] id=%s ROUTE_ASSIGN_ACK RF TX completed (next_hop=%s, tx_ok=%d).\n",
+                          selfIdStr(),
+                          mscb::mesh::formatNodeId(primaryParentId).c_str(),
+                          static_cast<int>(rssi));
+            break;
+        case mscb::pole::PoleDiagEvent::ROUTE_ASSIGN_ACK_TX_FAIL_RETAINED:
+            if (gLastAckDiagLogMs == 0 || (now - gLastAckDiagLogMs >= 2000UL)) {
+                gLastAckDiagLogMs = now;
+                Serial.printf("[PoleRoute] id=%s ROUTE_ASSIGN_ACK RF TX failed; retained for retry (pending=%d).\n",
+                              selfIdStr(),
+                              static_cast<int>(rssi));
+            }
+            break;
+        case mscb::pole::PoleDiagEvent::ROUTE_ASSIGN_ACK_RETRY_QUEUED:
+            Serial.printf("[PoleRoute] id=%s Retained ROUTE_ASSIGN_ACK retry queued (retries=%d).\n",
+                          selfIdStr(),
+                          static_cast<int>(rssi));
+            break;
+        case mscb::pole::PoleDiagEvent::ROUTE_ASSIGN_ACK_DROPPED:
+            Serial.printf("[PoleRoute] id=%s ERROR: Pending ROUTE_ASSIGN_ACK dropped after max retries (%d).\n",
                           selfIdStr(),
                           static_cast<int>(rssi));
             break;
@@ -887,6 +950,29 @@ void pollSerialProvisioning() {
                     static_cast<unsigned long>(gNode->voltageSensors().stats().rejectedWindows),
                     static_cast<unsigned long>(gNode->voltageSensors().stats().deferredPolls));
 
+                Serial.printf(
+                    "[PoleRouteDiag] id=%s route_assign_rx_count=%lu route_assign_ack_enqueued=%lu "
+                    "route_assign_ack_tx_ok=%lu route_assign_ack_tx_fail=%lu route_assign_ack_retry=%lu "
+                    "route_assign_ack_queue_full=%lu route_assign_ack_dropped=%lu pending_route_ack=%u/%u "
+                    "last_route_assign_epoch=%lu last_route_assign_ack_packet_id=%lu "
+                    "state=%s ack_q=%s ack_tx=%s drop_reason=%s\n",
+                    mscb::mesh::formatNodeId(gNode->selfId()).c_str(),
+                    static_cast<unsigned long>(gNode->routeAssignRxCount()),
+                    static_cast<unsigned long>(gNode->routeAssignAckEnqueuedCount()),
+                    static_cast<unsigned long>(gNode->routeAssignAckTxOkCount()),
+                    static_cast<unsigned long>(gNode->routeAssignAckTxFailCount()),
+                    static_cast<unsigned long>(gNode->routeAssignAckRetryCount()),
+                    static_cast<unsigned long>(gNode->routeAssignAckQueueFullCount()),
+                    static_cast<unsigned long>(gNode->routeAssignAckDroppedCount()),
+                    static_cast<unsigned>(gNode->pendingRouteAckCount()),
+                    static_cast<unsigned>(mscb::pole::PoleMeshNode::kMaxPendingRouteAckQueue),
+                    static_cast<unsigned long>(gNode->lastRouteAssignEpoch()),
+                    static_cast<unsigned long>(gNode->lastRouteAssignAckPacketId()),
+                    gNode->lastRouteAssignStateStr(),
+                    gNode->lastRouteAssignAckQueueResult(),
+                    gNode->lastRouteAssignAckTxResult(),
+                    gNode->lastRouteAssignAckDropReason());
+
                 Serial.println(mscb::pole::formatPoleLoraDiagLine(*gNode, buildPoleLoraDiagContext(millis())).c_str());
 
                 if (gSerialBuf == "SHOW_RELAY_DIAG") {
@@ -1055,6 +1141,7 @@ void evaluatePoleBootValidation() {
 void setup() {
     Serial.begin(115200);
     delay(200);
+    gPoleResetReason = mapPoleEspResetReason(esp_reset_reason());
 
     const uint64_t poleId = mscb::mesh::normalizePoleIdFromMac(ESP.getEfuseMac());
     gSelfPoleIdHex = mscb::mesh::formatNodeId(poleId);
@@ -1071,6 +1158,12 @@ void setup() {
 
     Serial.printf("Pole %s | ====================================================\n", selfIdStr());
     Serial.printf("Pole %s | MSCB Smart Street Light Pole (%s)\n", selfIdStr(), MSCB_FW_VERSION);
+    Serial.printf("Pole %s | ResetReason=%s%s\n",
+                  selfIdStr(),
+                  mscb::resetReasonToString(gPoleResetReason),
+                  mscb::isBrownoutResetReason(gPoleResetReason)
+                      ? " [BROWNOUT_WARNING: inspect physical 5V/3.3V power rail]"
+                      : "");
     Serial.printf("Pole %s | Build: %s %s | Slot: %s (0x%06lX)\n",
                   selfIdStr(),
                   __DATE__,
@@ -1304,6 +1397,7 @@ void loop() {
             size_t wireLen = 0;
             if (mscb::mesh::encodePacket(txPkt, wire, sizeof(wire), wireLen)) {
                 if (LoRa.beginPacket()) {
+                    gNode->reportTxPacketStarted(txPkt, now);
                     LoRa.write(wire, wireLen);
                     const bool ok = (LoRa.endPacket() == 1);
                     LoRa.receive();

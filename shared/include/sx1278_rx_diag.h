@@ -66,6 +66,7 @@ struct Sx1278RxDiagState {
     bool     suspiciousRssiZero        = false;
 
     // Cumulative stage counters
+    uint32_t rxDoneIrqCount            = 0;
     uint32_t noRxDoneCount             = 0;
     uint32_t crcErrorIrqCount          = 0;
     uint32_t zeroBytePacketCount       = 0;

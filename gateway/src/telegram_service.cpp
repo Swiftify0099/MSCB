@@ -5,14 +5,6 @@
 
 namespace mscb {
 
-namespace {
-struct OutboundNotice {
-    char chatId[32];
-    char text[768];
-    bool withMainMenu;
-};
-} // namespace
-
 TelegramService::TelegramService(ConfigStore& configStore,
                                  WifiManager& wifiManager,
                                  LoraRadio& loraRadio,
@@ -28,7 +20,7 @@ TelegramService::TelegramService(ConfigStore& configStore,
 
 bool TelegramService::begin() {
     actionQueue_ = xQueueCreate(24, sizeof(PendingGatewayAction));
-    outboundNoticeQueue_ = xQueueCreate(24, sizeof(OutboundNotice));
+    outboundNoticeQueue_ = xQueueCreate(24, sizeof(OutboundActionNotice));
     if (!actionQueue_ || !outboundNoticeQueue_) {
         Serial.println("[Telegram] ERROR: Failed to create FreeRTOS queues.");
         return false;
@@ -86,12 +78,13 @@ void TelegramService::sendActionNotice(const char* chatId, const std::string& te
     if (!outboundNoticeQueue_ || !chatId) {
         return;
     }
-    OutboundNotice notice{};
+    OutboundActionNotice notice{};
     snprintf(notice.chatId, sizeof(notice.chatId), "%s", chatId);
     const std::string truncatedText =
         telegram::TelegramPaginator::truncateUtf8Bytes(text, sizeof(notice.text) - 1);
     snprintf(notice.text, sizeof(notice.text), "%s", truncatedText.c_str());
     notice.withMainMenu = withMainMenu;
+    notice.enqueuedAtMs = millis();
     if (xQueueSend(outboundNoticeQueue_, &notice, pdMS_TO_TICKS(50)) != pdTRUE) {
         ++outboundNoticeDropCount_;
         Serial.printf("[Telegram] ERROR: outboundNoticeQueue full; dropped notice (drops=%lu): %s\n",
@@ -121,6 +114,9 @@ RouterInputContext TelegramService::buildContext(const WifiSnapshot& wifiSnap) c
     ctx.gatewayUnixEpochSec = gwEpoch;
     ctx.tzOffsetSec = cfg.tzOffsetSec;
     ctx.currentMillis = millis();
+    ctx.bootSessionId = gatewayMesh_.bootSessionIdStr();
+    ctx.resetReason = resetReasonToString(gatewayMesh_.bootSession().resetReason);
+    ctx.brownoutDetected = gatewayMesh_.bootSession().brownoutDetected;
     const auto staged = otaMgr_.stagedPoleInfo();
     ctx.stagedPoleOtaReady = staged.ready;
     ctx.stagedPoleOtaBytes = staged.totalBytes;
@@ -161,6 +157,7 @@ bool TelegramService::sendChunkedMessage(const std::string& chatId,
         }
         if (!sent) {
             allOk = false;
+            break;
         }
     }
     return allOk;
@@ -169,7 +166,7 @@ bool TelegramService::sendChunkedMessage(const std::string& chatId,
 bool TelegramService::deliverMeshNotice(const std::string& adminChatId,
                                         const RouterInputContext& ctx,
                                         const MeshAdminNotice& notice) {
-    char buf[384];
+    char buf[640];
     if (notice.type == MeshNoticeType::NEW_PENDING_POLE) {
         snprintf(buf, sizeof(buf),
                  "New Pole Detected (Pending Registration)\n"
@@ -316,131 +313,170 @@ bool TelegramService::deliverMeshNotice(const std::string& adminChatId,
             : ((notice.appliedRegState == static_cast<uint8_t>(mesh::RegStateWire::DELETED))
                    ? "DELETED"
                    : "PENDING");
+        const char* statusTag =
+            (notice.routeAssignStatus == RouteAssignStatus::DESTINATION_CONFIRMED)
+                ? "CONFIRMED"
+                : ((notice.routeAssignStatus == RouteAssignStatus::TIMED_OUT)
+                       ? "TIMEOUT"
+                       : PoleRegistry::routeAssignStatusToString(notice.routeAssignStatus));
         snprintf(buf, sizeof(buf),
-                 "Route Assignment %s\n"
+                 "Route Assignment [%s]\n"
                  "Pole: %s [%s]\n"
                  "State: %s | Parent: %s (Hops: %u)\n"
-                 "Epoch: %lu | Detail: %s",
-                 PoleRegistry::routeAssignStatusToString(notice.routeAssignStatus),
+                 "Epoch: %lu | Session: %s\n"
+                 "Detail: %s",
+                 statusTag,
                  pName.c_str(),
                  mesh::formatNodeId(notice.poleId).c_str(),
                  stateStr,
                  mesh::formatNodeId(notice.parentId).c_str(),
                  static_cast<unsigned>(notice.hopCount),
                  static_cast<unsigned long>(notice.seq),
+                 gatewayMesh_.bootSessionIdStr(),
                  notice.detail);
         return sendChunkedMessage(adminChatId, buf, "");
     }
     return true;
 }
 
-void TelegramService::upsertRetryNotice(const MeshAdminNotice& notice,
-                                        uint32_t nextAttemptMs,
-                                        uint8_t attempts) {
-    for (auto& existing : noticeRetries_) {
-        if (existing.notice.type == notice.type && existing.notice.poleId == notice.poleId) {
-            existing.notice        = notice;
-            existing.nextAttemptMs = nextAttemptMs;
-            return;
+void TelegramService::syncDiagCounters() {
+    cachedP1Depth_          = dispatchCtrl_.p1Depth();
+    cachedP2Depth_          = dispatchCtrl_.p2Depth();
+    cachedP3Depth_          = dispatchCtrl_.p3Depth();
+    cachedCoalescedCount_   = dispatchCtrl_.coalescedCount();
+    cachedCancelledCount_   = dispatchCtrl_.cancelledCount();
+    cachedDroppedCount_     = dispatchCtrl_.droppedCount();
+    cachedDeliveryFailCount_ = dispatchCtrl_.deliveryFailCount();
+    cachedLastLatencyMs_    = dispatchCtrl_.lastLatencyMs();
+    cachedMaxLatencyMs_     = dispatchCtrl_.maxLatencyMs();
+}
+
+void TelegramService::ingestQueuedNotices(uint32_t nowMs, const std::string* offlineReason) {
+    if (outboundNoticeQueue_) {
+        OutboundActionNotice act{};
+        while (xQueueReceive(outboundNoticeQueue_, &act, 0) == pdTRUE) {
+            if (act.enqueuedAtMs == 0) {
+                act.enqueuedAtMs = nowMs;
+            }
+            dispatchCtrl_.enqueueActionReply(act);
         }
     }
-    if (noticeRetries_.size() >= 24) {
-        // Never evict an undelivered NEW_PENDING_POLE or REDETECTED_DELETED_POLE when capping queue
-        for (size_t i = 0; i < noticeRetries_.size(); ++i) {
-            if (noticeRetries_[i].notice.type != MeshNoticeType::NEW_PENDING_POLE &&
-                noticeRetries_[i].notice.type != MeshNoticeType::REDETECTED_DELETED_POLE) {
-                noticeRetries_.erase(noticeRetries_.begin() + static_cast<ptrdiff_t>(i));
-                break;
+    MeshAdminNotice notice;
+    while (gatewayMesh_.dequeueAdminNotice(notice)) {
+        if (notice.enqueuedAtMs == 0) {
+            notice.enqueuedAtMs = nowMs;
+        }
+        if (offlineReason != nullptr) {
+            if (notice.type == MeshNoticeType::NEW_PENDING_POLE) {
+                poleRegistry_.recordPendingNoticeResult(notice.poleId, false, *offlineReason);
+            } else if (notice.type == MeshNoticeType::REDETECTED_DELETED_POLE) {
+                poleRegistry_.recordRedetectNoticeResult(notice.poleId, false, *offlineReason);
             }
         }
+        dispatchCtrl_.enqueueMeshNotice(notice, nowMs);
     }
-    if (noticeRetries_.size() < 24) {
-        RetryableMeshNotice r{};
-        r.notice        = notice;
-        r.nextAttemptMs = nextAttemptMs;
-        r.attempts      = attempts;
-        noticeRetries_.push_back(r);
+    syncDiagCounters();
+}
+
+bool TelegramService::isMeshNoticeStillValid(const MeshAdminNotice& notice, bool& outKeepIndefinitely) {
+    outKeepIndefinitely = false;
+    PoleRecord rec;
+    if (notice.type == MeshNoticeType::NEW_PENDING_POLE) {
+        outKeepIndefinitely = true;
+        return poleRegistry_.findCopy(notice.poleId, rec) &&
+               rec.state == PoleRegState::PENDING &&
+               !rec.pendingNoticeDelivered;
     }
+    if (notice.type == MeshNoticeType::REDETECTED_DELETED_POLE) {
+        outKeepIndefinitely = true;
+        return poleRegistry_.findCopy(notice.poleId, rec) &&
+               rec.state == PoleRegState::DELETED &&
+               rec.redetectedAfterDelete &&
+               !rec.redetectNoticeDelivered;
+    }
+    if (notice.type == MeshNoticeType::ROUTE_ASSIGN_RESULT &&
+        notice.routeAssignStatus != RouteAssignStatus::DESTINATION_CONFIRMED) {
+        if (poleRegistry_.findCopy(notice.poleId, rec) &&
+            rec.routeAssignStatus == RouteAssignStatus::DESTINATION_CONFIRMED &&
+            !rec.pendingRouteAssignUnresolved) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool TelegramService::flushPriority1Replies(uint32_t nowMs, uint8_t maxCount) {
+    OutboundActionNotice reply{};
+    uint8_t sentCount = 0;
+    const TelegramDispatchBudget budget{};
+    const uint32_t startMs = nowMs;
+    while (sentCount < maxCount &&
+           (millis() - startMs) < budget.p1TimeBudgetMs &&
+           dispatchCtrl_.popNextPriority1(millis(), reply)) {
+        const RouterInputContext freshCtx = buildContext(wifiManager_.getSnapshot());
+        const bool ok = sendChunkedMessage(
+            reply.chatId,
+            reply.text,
+            reply.withMainMenu ? router_.buildMainMenuKeyboardJson(freshCtx) : "");
+        const uint32_t doneMs = millis();
+        if (ok) {
+            dispatchCtrl_.recordNoticeDelivered(reply.enqueuedAtMs, doneMs);
+            ++sentCount;
+        } else {
+            dispatchCtrl_.requeuePriority1Failure(reply, doneMs, budget.maxActionNoticeRetries);
+            syncDiagCounters();
+            return false;
+        }
+    }
+    syncDiagCounters();
+    return true;
 }
 
 void TelegramService::drainNoticesWhileOffline(const std::string& reason) {
-    const uint32_t now = millis();
-    MeshAdminNotice notice;
-    while (gatewayMesh_.dequeueAdminNotice(notice)) {
-        if (notice.type == MeshNoticeType::NEW_PENDING_POLE) {
-            poleRegistry_.recordPendingNoticeResult(notice.poleId, false, reason);
-            upsertRetryNotice(notice, now + 5000UL, 0);
-        } else if (notice.type == MeshNoticeType::REDETECTED_DELETED_POLE) {
-            poleRegistry_.recordRedetectNoticeResult(notice.poleId, false, reason);
-            upsertRetryNotice(notice, now + 5000UL, 0);
-        } else {
-            upsertRetryNotice(notice, now + 5000UL, 0);
-        }
-    }
+    ingestQueuedNotices(millis(), &reason);
 }
 
 void TelegramService::dispatchMeshNotices(const std::string& adminChatId, const RouterInputContext& ctx) {
-    const uint32_t now = millis();
-    auto backoffMs = [](uint8_t attempts) -> uint32_t {
-        const uint8_t shift = (attempts > 2) ? 2 : attempts;
-        const uint32_t ms = 10000UL << shift;
-        return (ms > 60000UL) ? 60000UL : ms;
-    };
+    const uint32_t startMs = millis();
+    const TelegramDispatchBudget budget{};
+    ingestQueuedNotices(startMs, nullptr);
 
-    for (size_t i = 0; i < noticeRetries_.size();) {
-        auto& item = noticeRetries_[i];
-        if (static_cast<int32_t>(now - item.nextAttemptMs) >= 0) {
-            PoleRecord rec;
-            if (item.notice.type == MeshNoticeType::NEW_PENDING_POLE) {
-                if (!poleRegistry_.findCopy(item.notice.poleId, rec) ||
-                    rec.state != PoleRegState::PENDING ||
-                    rec.pendingNoticeDelivered) {
-                    noticeRetries_.erase(noticeRetries_.begin() + static_cast<ptrdiff_t>(i));
-                    continue;
-                }
-            } else if (item.notice.type == MeshNoticeType::REDETECTED_DELETED_POLE) {
-                if (!poleRegistry_.findCopy(item.notice.poleId, rec) ||
-                    rec.state != PoleRegState::DELETED ||
-                    !rec.redetectedAfterDelete ||
-                    rec.redetectNoticeDelivered) {
-                    noticeRetries_.erase(noticeRetries_.begin() + static_cast<ptrdiff_t>(i));
-                    continue;
-                }
-            }
-
-            const bool ok = deliverMeshNotice(adminChatId, ctx, item.notice);
-            const bool keepIndefinitely =
-                (item.notice.type == MeshNoticeType::NEW_PENDING_POLE ||
-                 item.notice.type == MeshNoticeType::REDETECTED_DELETED_POLE);
-            if (ok || (!keepIndefinitely && item.attempts + 1 >= 5)) {
-                noticeRetries_.erase(noticeRetries_.begin() + static_cast<ptrdiff_t>(i));
+    auto processPriorityTier = [&](NoticePriority tier, uint8_t maxPerStep) -> bool {
+        uint8_t sentInTier = 0;
+        TelegramDispatchController::QueuedMeshItem item{};
+        while (sentInTier < maxPerStep &&
+               (millis() - startMs) < budget.backgroundTimeBudgetMs &&
+               dispatchCtrl_.popNextDueMeshNotice(tier, millis(), item)) {
+            bool keepIndef = false;
+            if (!isMeshNoticeStillValid(item.notice, keepIndef)) {
+                dispatchCtrl_.recordNoticeCancelled();
                 continue;
             }
-            if (item.attempts < 250) {
-                ++item.attempts;
+            const bool ok = deliverMeshNotice(adminChatId, ctx, item.notice);
+            const uint32_t doneMs = millis();
+            const uint8_t retryCap = keepIndef ? 250 : budget.maxNonCriticalRetries;
+            dispatchCtrl_.reportMeshNoticeOutcome(item, ok, doneMs, retryCap);
+            if (!ok) {
+                syncDiagCounters();
+                return false;
             }
-            item.nextAttemptMs = now + backoffMs(item.attempts);
+            ++sentInTier;
         }
-        ++i;
+        return true;
+    };
+
+    if (processPriorityTier(NoticePriority::PRIORITY_2_IMPORTANT, budget.maxPriority2PerStep)) {
+        if ((millis() - startMs) < budget.backgroundTimeBudgetMs && dispatchCtrl_.p1Depth() == 0) {
+            (void)processPriorityTier(NoticePriority::PRIORITY_3_BACKGROUND, budget.maxPriority3PerStep);
+        }
     }
 
-    MeshAdminNotice notice;
-    while (gatewayMesh_.dequeueAdminNotice(notice)) {
-        PoleRecord rec;
-        if (notice.type == MeshNoticeType::NEW_PENDING_POLE &&
-            poleRegistry_.findCopy(notice.poleId, rec) &&
-            (rec.state != PoleRegState::PENDING || rec.pendingNoticeDelivered)) {
-            continue;
-        }
-        if (notice.type == MeshNoticeType::REDETECTED_DELETED_POLE &&
-            poleRegistry_.findCopy(notice.poleId, rec) &&
-            (rec.state != PoleRegState::DELETED || !rec.redetectedAfterDelete || rec.redetectNoticeDelivered)) {
-            continue;
-        }
-        if (!deliverMeshNotice(adminChatId, ctx, notice)) {
-            upsertRetryNotice(notice, now + backoffMs(0), 0);
-        }
+    const uint32_t dur = millis() - startMs;
+    lastNoticeDispatchDurationMs_ = dur;
+    if (dur > maxNoticeDispatchDurationMs_) {
+        maxNoticeDispatchDurationMs_ = dur;
     }
+    syncDiagCounters();
 }
 
 void TelegramService::step() {
@@ -470,6 +506,7 @@ void TelegramService::step() {
         lastSessionSeen_ = wifiSnap.sessionId;
         apiVerified_ = false;
         lastVerifyAttemptMs_ = 0;
+        lastOnlineAttemptMs_ = 0;
     }
 
     const uint32_t now = millis();
@@ -492,21 +529,25 @@ void TelegramService::step() {
 
     const RouterInputContext ctx = buildContext(wifiSnap);
 
-    // 2. Send single Gateway Online notification per verified session
-    if (onlineTracker_.shouldSend(wifiSnap.connected, wifiSnap.sessionId, apiVerified_)) {
+    // 2. Send single Gateway Online notification per verified session (rate-limited, never blocking polling)
+    bool onlineSendAttemptFailed = false;
+    if (onlineTracker_.shouldSend(wifiSnap.connected, wifiSnap.sessionId, apiVerified_) &&
+        (lastOnlineAttemptMs_ == 0 || (now - lastOnlineAttemptMs_) >= config::kTelegramVerifyRetryMs)) {
+        lastOnlineAttemptMs_ = now;
         const std::string onlineMsg = router_.buildOnlineNotificationText(ctx);
         const std::string menuJson = router_.buildMainMenuKeyboardJson(ctx);
         if (sendChunkedMessage(cfg.telegramAdminChatId, onlineMsg, menuJson)) {
             onlineTracker_.markSent(wifiSnap.sessionId);
-            Serial.printf("[Telegram] Gateway Online notification sent (session=%lu).\n",
-                          static_cast<unsigned long>(wifiSnap.sessionId));
+            Serial.printf("[Telegram] Gateway Online notification sent (session=%lu boot=%s).\n",
+                          static_cast<unsigned long>(wifiSnap.sessionId),
+                          ctx.bootSessionId.c_str());
             std::string otaVerifiedMsg;
             if (otaMgr_.confirmBootIfPending(otaVerifiedMsg)) {
                 sendChunkedMessage(cfg.telegramAdminChatId, otaVerifiedMsg, menuJson);
             }
         } else {
-            Serial.println("[Telegram] Failed to send Gateway Online notification; will retry.");
-            return;
+            onlineSendAttemptFailed = true;
+            Serial.println("[Telegram] Failed to send Gateway Online notification; polling continues and online notice will retry.");
         }
     }
 
@@ -530,145 +571,157 @@ void TelegramService::step() {
         sendChunkedMessage(cfg.telegramAdminChatId, msg, router_.buildMainMenuKeyboardJson(ctx));
     }
 
-    // 4. Deliver mesh discovery / ping alerts & Core 1 action results
-    dispatchMeshNotices(cfg.telegramAdminChatId, ctx);
+    // 4. Priority 1: Ingest & flush immediate action replies BEFORE polling/background notices
+    const TelegramDispatchBudget budget{};
+    ingestQueuedNotices(millis(), nullptr);
+    const bool p1SendHealthy = flushPriority1Replies(millis(), budget.maxPriority1PerStep);
 
-    OutboundNotice notice{};
-    while (xQueueReceive(outboundNoticeQueue_, &notice, 0) == pdTRUE) {
-        const RouterInputContext freshCtx = buildContext(wifiManager_.getSnapshot());
-        sendChunkedMessage(notice.chatId,
-                           notice.text,
-                           notice.withMainMenu ? router_.buildMainMenuKeyboardJson(freshCtx) : "");
-    }
-
-    // 5. Poll Telegram updates at ~800 ms interval (non-blocking relative to Core 1 LoRa loop)
-    if (now - lastPollMs_ < config::kTelegramPollIntervalMs) {
-        return;
-    }
-    lastPollMs_ = now;
-
-    const uint32_t pollStart = millis();
-    int numNewMessages = bot_->getUpdates(bot_->last_message_received + 1);
-    while (numNewMessages > 0) {
-        const RouterInputContext liveCtx = buildContext(wifiManager_.getSnapshot());
-        for (int i = 0; i < numNewMessages; ++i) {
-            const auto& msg = bot_->messages[i];
-            const bool isCallback = (msg.type == "callback_query");
-            const std::string chatId = msg.chat_id.c_str();
-            const std::string text = msg.text.c_str();
-
-            if (isCallback && msg.query_id.length() > 0 &&
-                callbackDedup_.seenOrRecord(msg.query_id.c_str())) {
-                bot_->answerCallbackQuery(msg.query_id);
-                continue;
-            }
-
-            // Handle Telegram document (.bin) upload for Gateway OTA or Pole Firmware Staging
-            if (!isCallback && msg.hasDocument &&
-                router_.isAuthorized(chatId, liveCtx.authorizedAdminChatId) &&
-                (router_.inputState() == AdminInputState::AWAITING_GW_OTA_SOURCE ||
-                 router_.inputState() == AdminInputState::AWAITING_POLE_OTA_SOURCE)) {
-                const bool isGw = (router_.inputState() == AdminInputState::AWAITING_GW_OTA_SOURCE);
-                router_.resetInputState();
-                std::string shaCaption = msg.file_caption.c_str();
-                while (!shaCaption.empty() && shaCaption.front() == ' ') shaCaption.erase(shaCaption.begin());
-                while (!shaCaption.empty() && shaCaption.back() == ' ') shaCaption.pop_back();
-
-                sendChunkedMessage(
-                    chatId,
-                    isGw ? "Downloading & verifying Gateway ESP32-S3 binary from Telegram..."
-                         : "Downloading & staging Pole ESP32 binary from Telegram...",
-                    "");
-
-                const GatewayOtaResult otaRes = isGw
-                    ? otaMgr_.performGatewayOta(msg.file_path.c_str(), shaCaption, true)
-                    : otaMgr_.stagePoleFirmware(msg.file_path.c_str(), shaCaption, true);
-
-                sendChunkedMessage(chatId,
-                                   (otaRes.ok ? "OTA OK: " : "OTA FAILED: ") + otaRes.message,
-                                   otaRes.rebootPending ? "" : router_.buildMainMenuKeyboardJson(liveCtx));
-                if (otaRes.ok && otaRes.rebootPending) {
-                    delay(800);
-                    ESP.restart();
-                }
-                continue;
-            }
-
-            const RouterOutput out = router_.handleIncoming(chatId, text, isCallback, liveCtx);
-
-            if (isCallback) {
-                bot_->answerCallbackQuery(msg.query_id);
-            }
-
-            if (out.action == RouterActionType::START_GW_OTA_URL) {
-                if (out.shouldReply && !out.replyText.empty()) {
-                    sendChunkedMessage(chatId, out.replyText, out.inlineKeyboardJson);
-                }
-                const GatewayOtaResult otaRes = otaMgr_.performGatewayOta(
-                    out.otaUrl, out.otaExpectedSha256, false);
-                if (otaRes.ok) {
-                    configStore_.saveGwOtaUrl(out.otaUrl);
-                }
-                sendChunkedMessage(chatId,
-                                   (otaRes.ok ? "Gateway OTA OK: " : "Gateway OTA FAILED: ") + otaRes.message,
-                                   otaRes.rebootPending ? "" : router_.buildMainMenuKeyboardJson(liveCtx));
-                if (otaRes.ok && otaRes.rebootPending) {
-                    delay(800);
-                    ESP.restart();
-                }
-                continue;
-            }
-
-            if (out.action == RouterActionType::STAGE_POLE_OTA_URL) {
-                if (out.shouldReply && !out.replyText.empty()) {
-                    sendChunkedMessage(chatId, out.replyText, out.inlineKeyboardJson);
-                }
-                const GatewayOtaResult otaRes = otaMgr_.stagePoleFirmware(
-                    out.otaUrl, out.otaExpectedSha256, false);
-                if (otaRes.ok) {
-                    configStore_.savePoleOtaUrl(out.otaUrl);
-                }
-                sendChunkedMessage(chatId,
-                                   (otaRes.ok ? "Pole Staging OK: " : "Pole Staging FAILED: ") + otaRes.message,
-                                   router_.buildMainMenuKeyboardJson(liveCtx));
-                continue;
-            }
-
-            bool enqueueFailed = false;
-            if (out.action != RouterActionType::NONE) {
-                PendingGatewayAction action{};
-                action.type = out.action;
-                action.keepExistingPassword = out.keepExistingPassword;
-                snprintf(action.chatId, sizeof(action.chatId), "%s", chatId.c_str());
-                snprintf(action.ssid, sizeof(action.ssid), "%s", out.newWifiSsid.c_str());
-                snprintf(action.password, sizeof(action.password), "%s", out.newWifiPassword.c_str());
-                action.targetPoleId     = out.targetPoleId;
-                action.selectedParentId = out.selectedParentId;
-                snprintf(action.poleName, sizeof(action.poleName), "%s", out.poleName.c_str());
-                snprintf(action.poleLocation, sizeof(action.poleLocation), "%s", out.poleLocation.c_str());
-                action.schedule         = out.schedule;
-                if (xQueueSend(actionQueue_, &action, pdMS_TO_TICKS(50)) != pdTRUE) {
-                    enqueueFailed = true;
-                    ++actionQueueDropCount_;
-                    Serial.printf("[Telegram] ERROR: actionQueue full; dropped action=%u pole=%s (drops=%lu)\n",
-                                  static_cast<unsigned>(action.type),
-                                  mesh::formatNodeId(action.targetPoleId).c_str(),
-                                  static_cast<unsigned long>(actionQueueDropCount_));
-                }
-            }
-
-            if (enqueueFailed) {
-                sendChunkedMessage(
-                    chatId,
-                    "Gateway busy: action queue is full; request was NOT accepted. Please wait a moment and retry.",
-                    router_.buildMainMenuKeyboardJson(liveCtx));
-            } else if (out.shouldReply && !out.replyText.empty()) {
-                sendChunkedMessage(chatId, out.replyText, out.inlineKeyboardJson);
+    // 5. Poll Telegram updates BEFORE bounded background P2/P3 notices so incoming commands
+    //    never wait behind a route/status notification backlog.
+    const bool pollDue = immediatePollPending_ || (lastPollMs_ == 0) ||
+                         ((now - lastPollMs_) >= config::kTelegramPollIntervalMs);
+    bool handledUserUpdate = false;
+    if (pollDue) {
+        if (lastGetUpdatesAttemptMs_ != 0) {
+            const uint32_t delayMs = now - lastGetUpdatesAttemptMs_;
+            lastGetUpdatesDelayMs_ = delayMs;
+            if (delayMs > maxGetUpdatesDelayMs_) {
+                maxGetUpdatesDelayMs_ = delayMs;
             }
         }
-        numNewMessages = bot_->getUpdates(bot_->last_message_received + 1);
+        lastGetUpdatesAttemptMs_ = now;
+        lastPollMs_ = now;
+
+        const uint32_t pollStart = millis();
+        const int numNewMessages = bot_->getUpdates(bot_->last_message_received + 1);
+        immediatePollPending_ = (numNewMessages > 0);
+        if (numNewMessages > 0) {
+            handledUserUpdate = true;
+            const RouterInputContext liveCtx = buildContext(wifiManager_.getSnapshot());
+            for (int i = 0; i < numNewMessages; ++i) {
+                const auto& msg = bot_->messages[i];
+                const bool isCallback = (msg.type == "callback_query");
+                const std::string chatId = msg.chat_id.c_str();
+                const std::string text = msg.text.c_str();
+
+                if (isCallback && msg.query_id.length() > 0 &&
+                    callbackDedup_.seenOrRecord(msg.query_id.c_str())) {
+                    bot_->answerCallbackQuery(msg.query_id);
+                    continue;
+                }
+
+                // Handle Telegram document (.bin) upload for Gateway OTA or Pole Firmware Staging
+                if (!isCallback && msg.hasDocument &&
+                    router_.isAuthorized(chatId, liveCtx.authorizedAdminChatId) &&
+                    (router_.inputState() == AdminInputState::AWAITING_GW_OTA_SOURCE ||
+                     router_.inputState() == AdminInputState::AWAITING_POLE_OTA_SOURCE)) {
+                    const bool isGw = (router_.inputState() == AdminInputState::AWAITING_GW_OTA_SOURCE);
+                    router_.resetInputState();
+                    std::string shaCaption = msg.file_caption.c_str();
+                    while (!shaCaption.empty() && shaCaption.front() == ' ') shaCaption.erase(shaCaption.begin());
+                    while (!shaCaption.empty() && shaCaption.back() == ' ') shaCaption.pop_back();
+
+                    sendChunkedMessage(
+                        chatId,
+                        isGw ? "Downloading & verifying Gateway ESP32-S3 binary from Telegram..."
+                             : "Downloading & staging Pole ESP32 binary from Telegram...",
+                        "");
+
+                    const GatewayOtaResult otaRes = isGw
+                        ? otaMgr_.performGatewayOta(msg.file_path.c_str(), shaCaption, true)
+                        : otaMgr_.stagePoleFirmware(msg.file_path.c_str(), shaCaption, true);
+
+                    sendChunkedMessage(chatId,
+                                       (otaRes.ok ? "OTA OK: " : "OTA FAILED: ") + otaRes.message,
+                                       otaRes.rebootPending ? "" : router_.buildMainMenuKeyboardJson(liveCtx));
+                    if (otaRes.ok && otaRes.rebootPending) {
+                        delay(800);
+                        ESP.restart();
+                    }
+                    continue;
+                }
+
+                const RouterOutput out = router_.handleIncoming(chatId, text, isCallback, liveCtx);
+
+                if (isCallback) {
+                    bot_->answerCallbackQuery(msg.query_id);
+                }
+
+                if (out.action == RouterActionType::START_GW_OTA_URL) {
+                    if (out.shouldReply && !out.replyText.empty()) {
+                        sendChunkedMessage(chatId, out.replyText, out.inlineKeyboardJson);
+                    }
+                    const GatewayOtaResult otaRes = otaMgr_.performGatewayOta(
+                        out.otaUrl, out.otaExpectedSha256, false);
+                    if (otaRes.ok) {
+                        configStore_.saveGwOtaUrl(out.otaUrl);
+                    }
+                    sendChunkedMessage(chatId,
+                                       (otaRes.ok ? "Gateway OTA OK: " : "Gateway OTA FAILED: ") + otaRes.message,
+                                       otaRes.rebootPending ? "" : router_.buildMainMenuKeyboardJson(liveCtx));
+                    if (otaRes.ok && otaRes.rebootPending) {
+                        delay(800);
+                        ESP.restart();
+                    }
+                    continue;
+                }
+
+                if (out.action == RouterActionType::STAGE_POLE_OTA_URL) {
+                    if (out.shouldReply && !out.replyText.empty()) {
+                        sendChunkedMessage(chatId, out.replyText, out.inlineKeyboardJson);
+                    }
+                    const GatewayOtaResult otaRes = otaMgr_.stagePoleFirmware(
+                        out.otaUrl, out.otaExpectedSha256, false);
+                    if (otaRes.ok) {
+                        configStore_.savePoleOtaUrl(out.otaUrl);
+                    }
+                    sendChunkedMessage(chatId,
+                                       (otaRes.ok ? "Pole Staging OK: " : "Pole Staging FAILED: ") + otaRes.message,
+                                       router_.buildMainMenuKeyboardJson(liveCtx));
+                    continue;
+                }
+
+                bool enqueueFailed = false;
+                if (out.action != RouterActionType::NONE) {
+                    PendingGatewayAction action{};
+                    action.type = out.action;
+                    action.keepExistingPassword = out.keepExistingPassword;
+                    snprintf(action.chatId, sizeof(action.chatId), "%s", chatId.c_str());
+                    snprintf(action.ssid, sizeof(action.ssid), "%s", out.newWifiSsid.c_str());
+                    snprintf(action.password, sizeof(action.password), "%s", out.newWifiPassword.c_str());
+                    action.targetPoleId     = out.targetPoleId;
+                    action.selectedParentId = out.selectedParentId;
+                    snprintf(action.poleName, sizeof(action.poleName), "%s", out.poleName.c_str());
+                    snprintf(action.poleLocation, sizeof(action.poleLocation), "%s", out.poleLocation.c_str());
+                    action.schedule         = out.schedule;
+                    if (xQueueSend(actionQueue_, &action, pdMS_TO_TICKS(50)) != pdTRUE) {
+                        enqueueFailed = true;
+                        ++actionQueueDropCount_;
+                        Serial.printf("[Telegram] ERROR: actionQueue full; dropped action=%u pole=%s (drops=%lu)\n",
+                                      static_cast<unsigned>(action.type),
+                                      mesh::formatNodeId(action.targetPoleId).c_str(),
+                                      static_cast<unsigned long>(actionQueueDropCount_));
+                    }
+                }
+
+                if (enqueueFailed) {
+                    sendChunkedMessage(
+                        chatId,
+                        "Gateway busy: action queue is full; request was NOT accepted. Please wait a moment and retry.",
+                        router_.buildMainMenuKeyboardJson(liveCtx));
+                } else if (out.shouldReply && !out.replyText.empty()) {
+                    sendChunkedMessage(chatId, out.replyText, out.inlineKeyboardJson);
+                }
+            }
+        }
+        lastPollDurationMs_ = millis() - pollStart;
     }
-    lastPollDurationMs_ = millis() - pollStart;
+
+    // 6. Bounded Priority 2 (important results) & Priority 3 (background route status) dispatch
+    //    Skip background notices if P1/online send failed this tick or another update is pending immediately.
+    if (p1SendHealthy && !onlineSendAttemptFailed && !immediatePollPending_ && !handledUserUpdate) {
+        dispatchMeshNotices(cfg.telegramAdminChatId, buildContext(wifiManager_.getSnapshot()));
+    }
 }
 
 } // namespace mscb

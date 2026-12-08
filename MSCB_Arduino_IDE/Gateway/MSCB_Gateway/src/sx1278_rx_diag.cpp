@@ -65,6 +65,10 @@ Sx1278PollOutcome pollSx1278OneFrame(ISx1278RxBus& bus,
     }
     state.spiVersionMismatch = false;
 
+    if ((regIrqFlags & sx1278::kIrqRxDone) != 0) {
+        ++state.rxDoneIrqCount;
+    }
+
     // 2. Check hardware CRC error IRQ BEFORE parsePacket() clears REG_IRQ_FLAGS.
     if ((regIrqFlags & sx1278::kIrqPayloadCrcError) != 0) {
         snapshotEventRegisters(bus, regVersion, regOpMode, regIrqFlags, state);

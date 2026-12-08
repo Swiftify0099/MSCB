@@ -153,6 +153,13 @@ struct PoleRecord {
     std::string       routeAssignLastFailure       = "NONE";
     bool              pendingRouteAssignUnresolved = false;
 
+    // Last destination-confirmed route snapshot (used to suppress redundant periodic ROUTE_ASSIGNs)
+    uint8_t               confirmedRegState            = 0xFF;
+    uint64_t              confirmedParentId            = 0;
+    std::vector<uint64_t> confirmedRouteHops;
+    uint32_t              routeAssignRetryCooldownUntilMs = 0;
+    uint8_t               routeAssignRecoveryCycles    = 0;
+
     std::vector<CandidateParentInfo> candidates;
 };
 
@@ -219,6 +226,16 @@ public:
                                     uint8_t attempts,
                                     const std::string& failureReason,
                                     bool unresolved);
+    bool confirmRouteAssign(uint64_t poleId,
+                            uint32_t routeEpoch,
+                            uint32_t nowMs,
+                            uint8_t attempts,
+                            uint8_t appliedRegState,
+                            uint64_t confirmedParentId,
+                            const std::vector<uint64_t>& confirmedRouteHops);
+    bool setRouteAssignCooldown(uint64_t poleId,
+                                uint32_t cooldownUntilMs,
+                                bool incrementRecoveryCycle = false);
     static const char* routeAssignStatusToString(RouteAssignStatus st);
 
     // Validates whether setting parent of `poleId` to `candidateParentId` is loop-free
@@ -242,6 +259,7 @@ private:
     void applyReportMetrics(PoleRecord& rec,
                             const mesh::DiscoveryReportPayload& report,
                             uint32_t nowMs);
+    void resetRouteAssignPending(PoleRecord& rec);
 };
 
 } // namespace mscb

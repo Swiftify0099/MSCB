@@ -82,6 +82,9 @@ struct RouterInputContext {
     uint32_t gatewayUnixEpochSec = 0;
     int32_t tzOffsetSec = 19800;
     uint32_t currentMillis = 0;
+    std::string bootSessionId = "B0-00000000";
+    std::string resetReason = "UNKNOWN";
+    bool brownoutDetected = false;
 
     // Phase 5 OTA context
     bool stagedPoleOtaReady = false;

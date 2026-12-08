@@ -181,11 +181,12 @@ std::string TelegramRouter::buildOnlineNotificationText(const RouterInputContext
         else if (p.state == PoleRegState::PENDING) ++pendingCount;
     }
 
-    char buf[580];
+    char buf[704];
     std::snprintf(buf, sizeof(buf),
                   "MSCB Gateway Online\n"
                   "Gateway ID: %s\n"
                   "Firmware: %s\n"
+                  "Boot Session: %s (Reset: %s%s)\n"
                   "Wi-Fi SSID: %s\n"
                   "IP Address: %s\n"
                   "Signal: %ld dBm\n"
@@ -194,6 +195,9 @@ std::string TelegramRouter::buildOnlineNotificationText(const RouterInputContext
                   "Poles: %u Active, %u Pending",
                   ctx.gatewayId.c_str(),
                   ctx.firmwareVersion.c_str(),
+                  ctx.bootSessionId.empty() ? "UNKNOWN" : ctx.bootSessionId.c_str(),
+                  ctx.resetReason.empty() ? "UNKNOWN" : ctx.resetReason.c_str(),
+                  ctx.brownoutDetected ? " - BROWNOUT DETECTED: inspect power supply!" : "",
                   ctx.currentSsid.c_str(),
                   ctx.currentIp.c_str(),
                   static_cast<long>(ctx.currentRssi),
@@ -230,11 +234,12 @@ RouterOutput TelegramRouter::buildStatusReply(const RouterInputContext& ctx) con
 
     RouterOutput out;
     out.shouldReply = true;
-    char buf[760];
+    char buf[860];
     std::snprintf(buf, sizeof(buf),
                   "Gateway Status\n"
                   "ID: %s\n"
                   "Firmware: %s\n"
+                  "Boot Session: %s (Reset: %s%s)\n"
                   "Wi-Fi: %s\n"
                   "SSID: %s\n"
                   "IP: %s\n"
@@ -246,6 +251,9 @@ RouterOutput TelegramRouter::buildStatusReply(const RouterInputContext& ctx) con
                   "Free Heap: %lu bytes",
                   ctx.gatewayId.c_str(),
                   ctx.firmwareVersion.c_str(),
+                  ctx.bootSessionId.empty() ? "UNKNOWN" : ctx.bootSessionId.c_str(),
+                  ctx.resetReason.empty() ? "UNKNOWN" : ctx.resetReason.c_str(),
+                  ctx.brownoutDetected ? " - BROWNOUT" : "",
                   ctx.wifiConnected ? "Connected" : "Disconnected",
                   ctx.currentSsid.empty() ? "<unset>" : ctx.currentSsid.c_str(),
                   ctx.currentIp.empty() ? "0.0.0.0" : ctx.currentIp.c_str(),
@@ -1436,14 +1444,14 @@ RouterOutput TelegramRouter::handleIncoming(const std::string& chatId,
             resetInputState();
             out.shouldReply = true;
             out.action = RouterActionType::ALL_ON;
-            out.replyText = "Dispatching latest ON command to All Registered Poles...";
+            out.replyText = "Queueing ON command for All Registered Poles (queued only; awaiting destination ACK)...";
             return out;
         }
         if (text == "cmd:all_off") {
             resetInputState();
             out.shouldReply = true;
             out.action = RouterActionType::ALL_OFF;
-            out.replyText = "Dispatching latest OFF command to All Registered Poles...";
+            out.replyText = "Queueing OFF command for All Registered Poles (queued only; awaiting destination ACK)...";
             return out;
         }
 

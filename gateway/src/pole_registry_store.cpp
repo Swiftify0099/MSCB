@@ -220,11 +220,39 @@ bool PoleRegistryStore::loadFromFlash() {
         rec.routeEpoch                   = obj["ra_ep"] | 0;
         rec.routeAssignLastFailure       = obj["ra_err"] | "NONE";
         rec.pendingRouteAssignUnresolved = obj["ra_unres"] | false;
+        rec.confirmedRegState            = static_cast<uint8_t>(obj["ra_cst"] | 0xFF);
+        if (obj.containsKey("ra_cpar")) {
+            const char* cpStr = obj["ra_cpar"] | "";
+            uint64_t cpId = 0;
+            if (mesh::parseNodeId(cpStr, cpId)) {
+                rec.confirmedParentId = cpId;
+            }
+        }
+        if (rec.routeAssignStatus == RouteAssignStatus::DESTINATION_CONFIRMED) {
+            if (rec.confirmedRegState == 0xFF) {
+                rec.confirmedRegState = static_cast<uint8_t>(rec.state);
+            }
+            if (rec.confirmedParentId == 0 && rec.state == PoleRegState::ACTIVE) {
+                rec.confirmedParentId = rec.parentId;
+            }
+        }
         loaded.push_back(std::move(rec));
     }
 
     xSemaphoreTake(mutex_, portMAX_DELAY);
     registry_.loadRecords(std::move(loaded));
+    for (const auto& r : registry_.all()) {
+        if (r.routeAssignStatus == RouteAssignStatus::DESTINATION_CONFIRMED &&
+            r.state == PoleRegState::ACTIVE) {
+            std::vector<uint64_t> routeHops;
+            if (registry_.computeRouteTo(r.poleId, routeHops)) {
+                PoleRecord* mut = registry_.findMutable(r.poleId);
+                if (mut != nullptr) {
+                    mut->confirmedRouteHops = std::move(routeHops);
+                }
+            }
+        }
+    }
     xSemaphoreGive(mutex_);
     return true;
 }
@@ -236,7 +264,7 @@ bool PoleRegistryStore::saveToFlashLocked() {
         return false;
     }
     const auto& all = registry_.all();
-    DynamicJsonDocument doc(all.size() * 768 + 2048);
+    DynamicJsonDocument doc(all.size() * 896 + 2048);
     doc["version"] = 3;
     JsonArray arr = doc.createNestedArray("poles");
     for (const auto& r : all) {
@@ -289,6 +317,10 @@ bool PoleRegistryStore::saveToFlashLocked() {
         obj["ra_ep"]  = r.routeEpoch;
         obj["ra_err"] = r.routeAssignLastFailure.c_str();
         obj["ra_unres"] = r.pendingRouteAssignUnresolved;
+        obj["ra_cst"] = r.confirmedRegState;
+        if (r.confirmedParentId != 0) {
+            obj["ra_cpar"] = mesh::formatNodeId(r.confirmedParentId).c_str();
+        }
     }
 
     if (doc.overflowed()) {
@@ -484,6 +516,33 @@ bool PoleRegistryStore::updateRouteAssignLifecycle(uint64_t poleId,
     if (ok && persistToFlash) {
         saveToFlashLocked();
     }
+    xSemaphoreGive(mutex_);
+    return ok;
+}
+
+bool PoleRegistryStore::confirmRouteAssign(uint64_t poleId,
+                                             uint32_t routeEpoch,
+                                             uint32_t nowMs,
+                                             uint8_t attempts,
+                                             uint8_t appliedRegState,
+                                             uint64_t confirmedParentId,
+                                             const std::vector<uint64_t>& confirmedRouteHops,
+                                             bool persistToFlash) {
+    xSemaphoreTake(mutex_, portMAX_DELAY);
+    const bool ok = registry_.confirmRouteAssign(
+        poleId, routeEpoch, nowMs, attempts, appliedRegState, confirmedParentId, confirmedRouteHops);
+    if (ok && persistToFlash) {
+        saveToFlashLocked();
+    }
+    xSemaphoreGive(mutex_);
+    return ok;
+}
+
+bool PoleRegistryStore::setRouteAssignCooldown(uint64_t poleId,
+                                                 uint32_t cooldownUntilMs,
+                                                 bool incrementRecoveryCycle) {
+    xSemaphoreTake(mutex_, portMAX_DELAY);
+    const bool ok = registry_.setRouteAssignCooldown(poleId, cooldownUntilMs, incrementRecoveryCycle);
     xSemaphoreGive(mutex_);
     return ok;
 }

@@ -6,6 +6,16 @@
 namespace mscb {
 namespace pole {
 
+#if __cplusplus < 201703L
+constexpr size_t  PoleMeshNode::kMaxTrackedChildren;
+constexpr size_t  PoleMeshNode::kMaxTxQueueSize;
+constexpr size_t  PoleMeshNode::kMaxPendingRelayAckQueue;
+constexpr uint8_t PoleMeshNode::kMaxPendingRelayAckRetries;
+constexpr size_t  PoleMeshNode::kMaxPendingRouteAckQueue;
+constexpr uint8_t PoleMeshNode::kMaxPendingRouteAckRetries;
+constexpr uint8_t PoleMeshNode::kMaxConsecutiveHighPrioTx;
+#endif
+
 PoleMeshNode::PoleMeshNode(uint64_t selfId, PoleMeshConfig cfg)
     : selfId_(selfId), cfg_(cfg) {}
 
@@ -176,11 +186,42 @@ bool PoleMeshNode::popTxPacket(mesh::MeshPacket& outPkt) {
     if (txQueue_.empty()) {
         return false;
     }
-    const TxQueueItem item = txQueue_.front();
-    txQueue_.erase(txQueue_.begin());
+
+    size_t highIdx = txQueue_.size();
+    size_t lowIdx  = txQueue_.size();
+    for (size_t i = 0; i < txQueue_.size(); ++i) {
+        if (txQueue_[i].highPriority) {
+            if (highIdx == txQueue_.size()) {
+                highIdx = i;
+            }
+        } else if (lowIdx == txQueue_.size()) {
+            lowIdx = i;
+        }
+        if (highIdx < txQueue_.size() && lowIdx < txQueue_.size()) {
+            break;
+        }
+    }
+
+    size_t chosenIdx = 0;
+    if (highIdx < txQueue_.size() &&
+        (lowIdx == txQueue_.size() || consecutiveHighPrioPops_ < kMaxConsecutiveHighPrioTx)) {
+        chosenIdx = highIdx;
+        ++consecutiveHighPrioPops_;
+    } else if (lowIdx < txQueue_.size()) {
+        chosenIdx = lowIdx;
+        consecutiveHighPrioPops_ = 0;
+    } else {
+        chosenIdx = 0;
+        consecutiveHighPrioPops_ = 0;
+    }
+
+    const TxQueueItem item = txQueue_[chosenIdx];
+    txQueue_.erase(txQueue_.begin() + static_cast<ptrdiff_t>(chosenIdx));
     outPkt = item.pkt;
     if (outPkt.msgType == mesh::MeshMsgType::RELAY_ACK) {
         recordPoppedAckRetryCount(outPkt.originId, outPkt.packetId, item.ackRetryCount);
+    } else if (outPkt.msgType == mesh::MeshMsgType::ROUTE_ASSIGN_ACK) {
+        recordPoppedRouteAckRetryCount(outPkt.originId, outPkt.packetId, item.ackRetryCount);
     }
     return true;
 }
@@ -198,6 +239,29 @@ uint8_t PoleMeshNode::consumePoppedAckRetryCount(uint64_t originId, uint32_t pac
             recentPoppedAckRetries_[i].packetId == packetId) {
             const uint8_t rc = recentPoppedAckRetries_[i].retryCount;
             recentPoppedAckRetries_[i].valid = false;
+            return rc;
+        }
+    }
+    return 0;
+}
+
+void PoleMeshNode::recordPoppedRouteAckRetryCount(uint64_t originId, uint32_t packetId, uint8_t retryCount) {
+    recentPoppedRouteAckRetries_[poppedRouteAckWriteIdx_] =
+        PoppedAckRetryEntry{originId, packetId, retryCount, true};
+    poppedRouteAckWriteIdx_ =
+        (poppedRouteAckWriteIdx_ + 1) %
+        (sizeof(recentPoppedRouteAckRetries_) / sizeof(recentPoppedRouteAckRetries_[0]));
+}
+
+uint8_t PoleMeshNode::consumePoppedRouteAckRetryCount(uint64_t originId, uint32_t packetId) {
+    constexpr size_t kSlots =
+        sizeof(recentPoppedRouteAckRetries_) / sizeof(recentPoppedRouteAckRetries_[0]);
+    for (size_t i = 0; i < kSlots; ++i) {
+        if (recentPoppedRouteAckRetries_[i].valid &&
+            recentPoppedRouteAckRetries_[i].originId == originId &&
+            recentPoppedRouteAckRetries_[i].packetId == packetId) {
+            const uint8_t rc = recentPoppedRouteAckRetries_[i].retryCount;
+            recentPoppedRouteAckRetries_[i].valid = false;
             return rc;
         }
     }
@@ -224,6 +288,7 @@ void PoleMeshNode::emitRelayDiag() {
 void PoleMeshNode::evaluateParents(uint32_t nowMs) {
     const bool prevHasParent = selection_.hasParent;
     const uint64_t prevParent = selection_.primaryParentId;
+    const uint8_t prevHopCount = selection_.hopCount;
     const auto nextSel = neighbors_.selectParents(prevParent, nowMs, cfg_.neighborTimeoutMs);
     const bool parentChanged = (nextSel.hasParent != prevHasParent) ||
                                (nextSel.primaryParentId != prevParent);
@@ -240,6 +305,10 @@ void PoleMeshNode::evaluateParents(uint32_t nowMs) {
             if (lastHeartbeatMs_ == 0) {
                 hasHeartbeatWindowGate_ = true;
                 heartbeatNotBeforeMs_   = nowMs + (cfg_.txStaggerMs / 3) + 100UL;
+            }
+            if (lastTimeSyncReqMs_ == 0) {
+                hasTimeSyncWindowGate_ = true;
+                timeSyncNotBeforeMs_   = nowMs + cfg_.txStaggerMs + 250UL;
             }
         }
         emitDiag(PoleDiagEvent::PARENT_SELECTED,
@@ -269,7 +338,7 @@ void PoleMeshNode::evaluateParents(uint32_t nowMs) {
                  selection_.hopCount,
                  selection_.primaryRssi,
                  static_cast<uint8_t>(regState_));
-    } else if (parentChanged && selection_.hasParent) {
+    } else if ((parentChanged || selection_.hopCount != prevHopCount) && selection_.hasParent) {
         discoveryPending_ = true;
         if (cfg_.txStaggerMs > 0) {
             hasDiscoveryWindowGate_ = true;
@@ -455,7 +524,7 @@ void PoleMeshNode::enqueueTimeSyncReq(uint32_t nowMs) {
     pkt.maxHops     = mesh::kMaxMeshHops;
 
     if (mesh::encodeTimeSyncReq(req, pkt.payload, sizeof(pkt.payload), pkt.payloadLen)) {
-        if (enqueueTx(pkt, true)) {
+        if (enqueueTx(pkt, false)) {
             lastTimeSyncReqMs_ = nowMs;
         }
     }
@@ -562,6 +631,7 @@ void PoleMeshNode::tick(uint32_t nowMs) {
     }
 
     flushPendingRelayAcks(nowMs);
+    flushPendingRouteAcks(nowMs);
 
     if (selection_.hasParent) {
         const bool discStaggerOk = (cfg_.txStaggerMs == 0) || !hasDiscoveryWindowGate_ ||
@@ -587,7 +657,10 @@ void PoleMeshNode::tick(uint32_t nowMs) {
             enqueueHeartbeat(nowMs);
         }
         const uint32_t syncPeriod = timeValid_ ? cfg_.timeSyncIntervalMs : cfg_.timeSyncRetryMs;
-        if (lastTimeSyncReqMs_ == 0 || (nowMs - lastTimeSyncReqMs_ >= syncPeriod)) {
+        const bool timeSyncStaggerOk = (cfg_.txStaggerMs == 0) || !hasTimeSyncWindowGate_ ||
+                                       (static_cast<int32_t>(nowMs - timeSyncNotBeforeMs_) >= 0);
+        if (timeSyncStaggerOk && (lastTimeSyncReqMs_ == 0 || (nowMs - lastTimeSyncReqMs_ >= syncPeriod))) {
+            hasTimeSyncWindowGate_ = false;
             enqueueTimeSyncReq(nowMs);
         }
         evaluateChildHealth(nowMs);
@@ -660,14 +733,29 @@ void PoleMeshNode::tick(uint32_t nowMs) {
 
 void PoleMeshNode::reportParentTxFailure(uint32_t nowMs) {
     if (!selection_.hasParent) return;
+    const bool prevHasParent = selection_.hasParent;
+    const uint64_t prevParent = selection_.primaryParentId;
     neighbors_.reportTxFailure(selection_.primaryParentId);
     evaluateParents(nowMs);
-    if (selection_.hasParent) {
+    if (selection_.hasParent && (!prevHasParent || selection_.primaryParentId != prevParent)) {
         enqueueDiscoveryReport(nowMs);
     }
 }
 
+void PoleMeshNode::reportTxPacketStarted(const mesh::MeshPacket& pkt, uint32_t nowMs) {
+    (void)nowMs;
+    if (pkt.msgType == mesh::MeshMsgType::ROUTE_ASSIGN_ACK && pkt.originId == selfId_) {
+        ++routeAssignAckTxStartedCount_;
+        std::snprintf(lastRouteAssignAckTxResult_, sizeof(lastRouteAssignAckTxResult_), "TX_STARTED");
+    }
+}
+
 void PoleMeshNode::reportTxPacketCompleted(const mesh::MeshPacket& pkt, bool ok, uint32_t nowMs) {
+    if (ok) {
+        ++txCompletedCount_;
+    } else {
+        ++txFailCount_;
+    }
     if (pkt.msgType == mesh::MeshMsgType::RELAY_ACK) {
         const bool matchesLatestCmdAck = (pkt.originId == selfId_ && pkt.packetId == lastRelayCmdDiag_.ackPacketId);
         if (ok) {
@@ -711,6 +799,64 @@ void PoleMeshNode::reportTxPacketCompleted(const mesh::MeshPacket& pkt, bool ok,
                          0,
                          pkt.hopCount,
                          static_cast<int16_t>(pendingRelayAcks_.size()),
+                         static_cast<uint8_t>(regState_));
+            }
+        }
+    }
+    if (pkt.msgType == mesh::MeshMsgType::ROUTE_ASSIGN_ACK) {
+        mesh::RouteAssignAckPayload ackPayload{};
+        const uint32_t ackEpoch = mesh::decodeRouteAssignAck(pkt.payload, pkt.payloadLen, ackPayload)
+            ? ackPayload.routeEpoch
+            : lastRouteAssignEpoch_;
+        if (ok) {
+            consumePoppedRouteAckRetryCount(pkt.originId, pkt.packetId);
+            if (pkt.originId == selfId_) {
+                ++routeAssignAckTxOkCount_;
+                ++routeAssignAckSentCount_;
+                std::snprintf(lastRouteAssignAckTxResult_, sizeof(lastRouteAssignAckTxResult_), "TX_OK");
+                emitDiag(PoleDiagEvent::ROUTE_ASSIGN_ACK_TX_DONE,
+                         pkt.nextHopId,
+                         0,
+                         pkt.hopCount,
+                         static_cast<int16_t>(routeAssignAckTxOkCount_),
+                         static_cast<uint8_t>(regState_));
+            }
+        } else {
+            if (pkt.originId == selfId_) {
+                ++routeAssignAckTxFailCount_;
+            }
+            const uint8_t prevRetries = consumePoppedRouteAckRetryCount(pkt.originId, pkt.packetId);
+            const uint8_t nextRetryCount = static_cast<uint8_t>(prevRetries + 1);
+            if (nextRetryCount >= kMaxPendingRouteAckRetries) {
+                if (pkt.originId == selfId_) {
+                    ++routeAssignAckDroppedCount_;
+                    std::snprintf(lastRouteAssignAckTxResult_, sizeof(lastRouteAssignAckTxResult_), "DROPPED");
+                    std::snprintf(lastRouteAssignAckDropReason_, sizeof(lastRouteAssignAckDropReason_),
+                                  "MAX_TX_RETRIES_EXHAUSTED");
+                }
+                emitDiag(PoleDiagEvent::ROUTE_ASSIGN_ACK_DROPPED,
+                         pkt.originId,
+                         0,
+                         pkt.hopCount,
+                         static_cast<int16_t>(nextRetryCount),
+                         static_cast<uint8_t>(regState_));
+            } else {
+                const uint32_t backoffMs = calculateRouteAckRetryBackoffMs(nextRetryCount);
+                retainRouteAckForRetry(pkt,
+                                       ackEpoch,
+                                       true /* needsFreshPacketId */,
+                                       true /* wasAlreadyCounted */,
+                                       nowMs,
+                                       nextRetryCount,
+                                       nowMs + backoffMs);
+                if (pkt.originId == selfId_) {
+                    std::snprintf(lastRouteAssignAckTxResult_, sizeof(lastRouteAssignAckTxResult_), "TX_FAIL_RETRY");
+                }
+                emitDiag(PoleDiagEvent::ROUTE_ASSIGN_ACK_TX_FAIL_RETAINED,
+                         pkt.originId,
+                         0,
+                         pkt.hopCount,
+                         static_cast<int16_t>(pendingRouteAcks_.size()),
                          static_cast<uint8_t>(regState_));
             }
         }
@@ -924,6 +1070,160 @@ void PoleMeshNode::flushPendingRelayAcks(uint32_t nowMs) {
     }
 }
 
+uint32_t PoleMeshNode::calculateRouteAckRetryBackoffMs(uint8_t retryCount) {
+    const uint8_t shift = (retryCount > 3) ? 3 : retryCount;
+    const uint32_t ms = 150UL << shift; // 150ms, 300ms, 600ms, 1200ms
+    return (ms > 1500UL) ? 1500UL : ms;
+}
+
+bool PoleMeshNode::retainRouteAckForRetry(const mesh::MeshPacket& pkt,
+                                          uint32_t routeEpoch,
+                                          bool needsFreshPacketId,
+                                          bool wasAlreadyCounted,
+                                          uint32_t nowMs,
+                                          uint8_t initialRetryCount,
+                                          uint32_t nextRetryMs) {
+    // Coalesce pending route ACKs for same (originId, routeEpoch) so duplicate ROUTE_ASSIGNs
+    // or repeated failures never stack competing pending ACK entries.
+    for (auto& existing : pendingRouteAcks_) {
+        if (existing.pkt.originId == pkt.originId && existing.routeEpoch == routeEpoch) {
+            existing.pkt                = pkt;
+            existing.needsFreshPacketId = needsFreshPacketId;
+            existing.wasAlreadyCounted  = existing.wasAlreadyCounted || wasAlreadyCounted;
+            existing.lastAttemptMs      = nowMs;
+            existing.nextRetryMs        = nextRetryMs;
+            if (initialRetryCount > existing.retryCount) {
+                existing.retryCount = initialRetryCount;
+            }
+            return true;
+        }
+    }
+    if (pendingRouteAcks_.size() >= kMaxPendingRouteAckQueue) {
+        if (pkt.originId == selfId_) {
+            ++routeAssignAckDroppedCount_;
+            std::snprintf(lastRouteAssignAckDropReason_, sizeof(lastRouteAssignAckDropReason_),
+                          "PENDING_ROUTE_ACK_FULL");
+        }
+        pendingRouteAcks_.erase(pendingRouteAcks_.begin());
+        emitDiag(PoleDiagEvent::ROUTE_ASSIGN_ACK_DROPPED,
+                 pkt.originId,
+                 0,
+                 pkt.hopCount,
+                 0,
+                 static_cast<uint8_t>(regState_));
+    }
+    PendingRouteAckEntry entry{};
+    entry.pkt                = pkt;
+    entry.routeEpoch         = routeEpoch;
+    entry.retryCount         = initialRetryCount;
+    entry.lastAttemptMs      = nowMs;
+    entry.nextRetryMs        = nextRetryMs;
+    entry.needsFreshPacketId = needsFreshPacketId;
+    entry.wasAlreadyCounted  = wasAlreadyCounted;
+    pendingRouteAcks_.push_back(entry);
+    return true;
+}
+
+void PoleMeshNode::flushPendingRouteAcks(uint32_t nowMs) {
+    if (pendingRouteAcks_.empty()) {
+        return;
+    }
+    for (size_t i = 0; i < pendingRouteAcks_.size();) {
+        PendingRouteAckEntry& entry = pendingRouteAcks_[i];
+        if (entry.nextRetryMs != 0 && static_cast<int32_t>(nowMs - entry.nextRetryMs) < 0) {
+            ++i;
+            continue;
+        }
+        if (selection_.hasParent && selection_.primaryParentId != 0) {
+            if (entry.pkt.originId != selfId_ && selection_.primaryParentId == entry.pkt.originId) {
+                ++i;
+                continue; // Never route a child Pole's ACK back to the child itself
+            }
+            entry.pkt.nextHopId = selection_.primaryParentId;
+        } else if (entry.pkt.nextHopId == 0) {
+            ++i;
+            continue;
+        }
+
+        if (entry.needsFreshPacketId) {
+            if (entry.pkt.originId == selfId_) {
+                entry.pkt.packetId = nextPacketId_++;
+                lastRouteAssignAckPacketId_ = entry.pkt.packetId;
+            } else {
+                entry.pkt.packetId = (entry.pkt.packetId ^ 0x80000000UL) + 1UL;
+            }
+            entry.needsFreshPacketId = false;
+        }
+
+        if (enqueueTx(entry.pkt, true, entry.retryCount)) {
+            if (entry.pkt.originId == selfId_) {
+                ++routeAssignAckRetryCount_;
+                ++routeAssignAckEnqueuedCount_;
+                lastRouteAssignAckPacketId_ = entry.pkt.packetId;
+                std::snprintf(lastRouteAssignAckQueueResult_, sizeof(lastRouteAssignAckQueueResult_), "ENQUEUED_RETRY");
+                std::snprintf(lastRouteAssignAckTxResult_, sizeof(lastRouteAssignAckTxResult_), "PENDING");
+            } else if (!entry.wasAlreadyCounted) {
+                ++forwardedCount_;
+            }
+            emitDiag(PoleDiagEvent::ROUTE_ASSIGN_ACK_RETRY_QUEUED,
+                     entry.pkt.nextHopId,
+                     0,
+                     selection_.hopCount,
+                     static_cast<int16_t>(entry.retryCount),
+                     static_cast<uint8_t>(regState_));
+            pendingRouteAcks_.erase(pendingRouteAcks_.begin() + static_cast<ptrdiff_t>(i));
+            continue;
+        }
+
+        if (entry.pkt.originId == selfId_) {
+            ++routeAssignAckQueueFullCount_;
+            std::snprintf(lastRouteAssignAckQueueResult_, sizeof(lastRouteAssignAckQueueResult_), "QUEUE_FULL");
+        }
+        if (entry.lastAttemptMs == 0 || (nowMs - entry.lastAttemptMs >= 50UL)) {
+            entry.lastAttemptMs = nowMs;
+            ++entry.retryCount;
+        }
+        entry.nextRetryMs = nowMs + calculateRouteAckRetryBackoffMs(entry.retryCount);
+        if (entry.retryCount >= kMaxPendingRouteAckRetries) {
+            if (entry.pkt.originId == selfId_) {
+                ++routeAssignAckDroppedCount_;
+                std::snprintf(lastRouteAssignAckQueueResult_, sizeof(lastRouteAssignAckQueueResult_), "DROPPED");
+                std::snprintf(lastRouteAssignAckTxResult_, sizeof(lastRouteAssignAckTxResult_), "DROPPED");
+                std::snprintf(lastRouteAssignAckDropReason_, sizeof(lastRouteAssignAckDropReason_),
+                              "TX_QUEUE_FULL_MAX_RETRIES");
+            }
+            emitDiag(PoleDiagEvent::ROUTE_ASSIGN_ACK_DROPPED,
+                     entry.pkt.nextHopId,
+                     0,
+                     selection_.hopCount,
+                     static_cast<int16_t>(entry.retryCount),
+                     static_cast<uint8_t>(regState_));
+            pendingRouteAcks_.erase(pendingRouteAcks_.begin() + static_cast<ptrdiff_t>(i));
+        } else {
+            ++i;
+        }
+    }
+}
+
+bool PoleMeshNode::hasQueuedOrPendingSelfRouteAck(uint32_t routeEpoch, uint32_t nowMs) {
+    for (const auto& q : txQueue_) {
+        if (q.pkt.msgType == mesh::MeshMsgType::ROUTE_ASSIGN_ACK && q.pkt.originId == selfId_) {
+            mesh::RouteAssignAckPayload payload{};
+            if (mesh::decodeRouteAssignAck(q.pkt.payload, q.pkt.payloadLen, payload) &&
+                payload.routeEpoch == routeEpoch) {
+                return true;
+            }
+        }
+    }
+    for (auto& p : pendingRouteAcks_) {
+        if (p.pkt.originId == selfId_ && p.routeEpoch == routeEpoch) {
+            p.nextRetryMs = nowMs; // Make immediately eligible on duplicate ROUTE_ASSIGN
+            return true;
+        }
+    }
+    return false;
+}
+
 void PoleMeshNode::sendScheduleAck(const security::ScheduleAckPlain& ack) {
     if (!selection_.hasParent || selection_.primaryParentId == 0 || !codec_.isKeyConfigured()) {
         return;
@@ -960,7 +1260,7 @@ bool PoleMeshNode::enqueueTx(const mesh::MeshPacket& pkt, bool highPriority, uin
         }
         return false;
     }
-    txQueue_.push_back(TxQueueItem{pkt, ackRetryCount});
+    txQueue_.push_back(TxQueueItem{pkt, ackRetryCount, highPriority});
     return true;
 }
 
@@ -1007,13 +1307,14 @@ bool PoleMeshNode::sendOtaStatus(const ota::OtaStatusPlain& st) {
                             reply.payload, sizeof(reply.payload), reply.payloadLen)) {
         return false;
     }
-    txQueue_.push_back(TxQueueItem{reply, 0});
+    txQueue_.push_back(TxQueueItem{reply, 0, true});
     return true;
 }
 
 void PoleMeshNode::handleOtaMeta(const mesh::MeshPacket& pkt) {
     if (!codec_.isKeyConfigured()) {
         ++securityRejectCount_;
+        ++authFailCount_;
         return;
     }
     mesh::RouteEnvelope env;
@@ -1026,6 +1327,7 @@ void PoleMeshNode::handleOtaMeta(const mesh::MeshPacket& pkt) {
     ota::OtaMetaPlain meta;
     if (!ota::openOtaMeta(codec_, sealed, sealedLen, pkt.originId, pkt.finalDestId, meta)) {
         ++securityRejectCount_;
+        ++authFailCount_;
         return;
     }
     if (pkt.originId != mesh::kGatewayNodeId || meta.targetPoleId != selfId_) {
@@ -1123,6 +1425,7 @@ void PoleMeshNode::handleOtaChunk(const mesh::MeshPacket& pkt, uint32_t nowMs) {
 void PoleMeshNode::handleOtaVerifyAck(const mesh::MeshPacket& pkt, uint32_t nowMs) {
     if (!codec_.isKeyConfigured()) {
         ++securityRejectCount_;
+        ++authFailCount_;
         return;
     }
     mesh::RouteEnvelope env;
@@ -1135,6 +1438,7 @@ void PoleMeshNode::handleOtaVerifyAck(const mesh::MeshPacket& pkt, uint32_t nowM
     ota::OtaVerifyAckPlain ack;
     if (!ota::openOtaVerifyAck(codec_, sealed, sealedLen, pkt.originId, pkt.finalDestId, ack)) {
         ++securityRejectCount_;
+        ++authFailCount_;
         return;
     }
     if (pkt.originId != mesh::kGatewayNodeId ||
@@ -1297,6 +1601,7 @@ void PoleMeshNode::handleRelayCommand(const mesh::MeshPacket& pkt, uint32_t nowM
     if (!codec_.isKeyConfigured()) {
         ++securityRejectCount_;
         ++relayCmdAuthFailCount_;
+        ++authFailCount_;
         lastSecurityRejectReason_ = hasSuppliedMeshKey() ? "NONCE_MANAGER_NOT_READY" : "KEY_MISSING";
         std::snprintf(trace.authResult, sizeof(trace.authResult), "%s",
                       hasSuppliedMeshKey() ? "NONCE_NOT_READY" : "KEY_MISSING");
@@ -1314,6 +1619,7 @@ void PoleMeshNode::handleRelayCommand(const mesh::MeshPacket& pkt, uint32_t nowM
     if (!codec_.openRelayCommand(env.innerPayload, env.innerLen, pkt.originId, pkt.finalDestId, cmd)) {
         ++securityRejectCount_;
         ++relayCmdAuthFailCount_;
+        ++authFailCount_;
         lastSecurityRejectReason_ = "AES_GCM_AUTH_FAILED";
         std::snprintf(trace.authResult, sizeof(trace.authResult), "AES_GCM_AUTH_FAILED");
         emitDiag(PoleDiagEvent::RELAY_CMD_REJECTED_AUTH_FAIL,
@@ -1549,6 +1855,7 @@ void PoleMeshNode::handleRelayCommand(const mesh::MeshPacket& pkt, uint32_t nowM
 void PoleMeshNode::handleScheduleSet(const mesh::MeshPacket& pkt, uint32_t nowMs) {
     if (!codec_.isKeyConfigured()) {
         ++securityRejectCount_;
+        ++authFailCount_;
         return;
     }
     mesh::RouteEnvelope env;
@@ -1561,6 +1868,7 @@ void PoleMeshNode::handleScheduleSet(const mesh::MeshPacket& pkt, uint32_t nowMs
     security::ScheduleSetPlain sp;
     if (!codec_.openScheduleSet(sealed, sealedLen, pkt.originId, pkt.finalDestId, sp)) {
         ++securityRejectCount_;
+        ++authFailCount_;
         return;
     }
     security::ScheduleAckPlain ack{};
@@ -1611,34 +1919,86 @@ void PoleMeshNode::handleLocalDestination(const mesh::MeshPacket& pkt,
                                           float rxSnrDb,
                                           uint32_t nowMs) {
     if (pkt.msgType == mesh::MeshMsgType::ROUTE_ASSIGN) {
+        if (pkt.originId != mesh::kGatewayNodeId) {
+            ++securityRejectCount_;
+            ++authFailCount_;
+            lastSecurityRejectReason_ = "ROUTE_ASSIGN_BAD_ORIGIN";
+            std::snprintf(lastRouteAssignStateStr_, sizeof(lastRouteAssignStateStr_), "REJECTED");
+            return;
+        }
         mesh::RouteEnvelope env;
         const uint8_t* inner = pkt.payload;
         uint8_t innerLen     = pkt.payloadLen;
         if (mesh::unwrapRouteEnvelope(pkt.payload, pkt.payloadLen, env)) {
+            if (env.routeLen == 0 ||
+                env.routeCursor >= env.routeLen ||
+                env.hops[env.routeLen - 1] != selfId_) {
+                ++securityRejectCount_;
+                lastSecurityRejectReason_ = "ROUTE_ASSIGN_INVALID_ENV";
+                std::snprintf(lastRouteAssignStateStr_, sizeof(lastRouteAssignStateStr_), "REJECTED");
+                return;
+            }
             inner    = env.innerPayload;
             innerLen = env.innerLen;
         }
         mesh::RouteAssignPayload assign;
         if (mesh::decodeRouteAssign(inner, innerLen, assign)) {
-            const bool validState = (assign.regState <= static_cast<uint8_t>(mesh::RegStateWire::DELETED));
+            const bool validState =
+                (assign.regState <= static_cast<uint8_t>(mesh::RegStateWire::DELETED)) &&
+                (assign.assignedParentId != selfId_);
+
+            if (validState &&
+                assign.epoch != 0 &&
+                hasLastRouteAssign_ &&
+                lastRouteAssignEpoch_ != 0 &&
+                assign.epoch < lastRouteAssignEpoch_) {
+                ++routeAssignStaleRejectedCount_;
+                std::snprintf(lastRouteAssignStateStr_, sizeof(lastRouteAssignStateStr_), "STALE_REJECTED");
+                return;
+            }
+
+            const bool isDuplicateSameEpoch =
+                validState &&
+                hasLastRouteAssign_ &&
+                assign.epoch != 0 &&
+                assign.epoch == lastRouteAssignEpoch_ &&
+                assign.regState == static_cast<uint8_t>(regState_) &&
+                assign.assignedParentId == lastRouteAssignParentId_;
+
+            ++routeAssignRxCount_;
+            if (validState && assign.epoch != 0) {
+                lastRouteAssignEpoch_ = assign.epoch;
+            }
+
             if (validState) {
-                const auto prevState = regState_;
-                regState_ = static_cast<mesh::RegStateWire>(assign.regState);
-                if (prevState != mesh::RegStateWire::ACTIVE &&
-                    regState_ == mesh::RegStateWire::ACTIVE) {
-                    lastBeaconMs_ = 0; // Allow immediate POLE_BEACON after activation
+                if (!isDuplicateSameEpoch) {
+                    const auto prevState = regState_;
+                    regState_ = static_cast<mesh::RegStateWire>(assign.regState);
+                    hasLastRouteAssign_      = true;
+                    lastRouteAssignRegState_ = assign.regState;
+                    lastRouteAssignParentId_ = assign.assignedParentId;
+                    if (prevState != mesh::RegStateWire::ACTIVE &&
+                        regState_ == mesh::RegStateWire::ACTIVE) {
+                        lastBeaconMs_ = 0; // Allow immediate POLE_BEACON after activation
+                    }
+                    const char* stateLabel =
+                        (regState_ == mesh::RegStateWire::ACTIVE)
+                            ? "ACTIVE"
+                            : ((regState_ == mesh::RegStateWire::DELETED) ? "DELETED" : "PENDING");
+                    std::snprintf(lastRouteAssignStateStr_, sizeof(lastRouteAssignStateStr_), "%s", stateLabel);
+                    emitDiag(PoleDiagEvent::ROUTE_ASSIGN_RX,
+                             assign.assignedParentId,
+                             selection_.backupParentId,
+                             selection_.hopCount,
+                             selection_.primaryRssi,
+                             assign.regState);
                 }
-                ++routeAssignRxCount_;
-                emitDiag(PoleDiagEvent::ROUTE_ASSIGN_RX,
-                         assign.assignedParentId,
-                         selection_.backupParentId,
-                         selection_.hopCount,
-                         selection_.primaryRssi,
-                         assign.regState);
+            } else {
+                std::snprintf(lastRouteAssignStateStr_, sizeof(lastRouteAssignStateStr_), "REJECTED");
             }
 
             const uint64_t replyNextHop = selection_.hasParent ? selection_.primaryParentId : pkt.prevHopId;
-            if (replyNextHop != 0) {
+            if (!isDuplicateSameEpoch || !hasQueuedOrPendingSelfRouteAck(assign.epoch, nowMs)) {
                 mesh::RouteAssignAckPayload ack{};
                 ack.poleId          = selfId_;
                 ack.appliedParentId = selection_.hasParent ? selection_.primaryParentId : assign.assignedParentId;
@@ -1657,8 +2017,44 @@ void PoleMeshNode::handleLocalDestination(const mesh::MeshPacket& pkt,
                 ackPkt.hopCount    = 0;
                 ackPkt.maxHops     = mesh::kMaxMeshHops;
                 if (mesh::encodeRouteAssignAck(ack, ackPkt.payload, sizeof(ackPkt.payload), ackPkt.payloadLen)) {
-                    if (enqueueTx(ackPkt, true)) {
-                        ++routeAssignAckSentCount_;
+                    lastRouteAssignAckPacketId_ = ackPkt.packetId;
+                    if (replyNextHop == 0) {
+                        retainRouteAckForRetry(ackPkt,
+                                               assign.epoch,
+                                               false /* needsFreshPacketId */,
+                                               false /* wasAlreadyCounted */,
+                                               nowMs,
+                                               0,
+                                               nowMs + 100UL);
+                        std::snprintf(lastRouteAssignAckQueueResult_, sizeof(lastRouteAssignAckQueueResult_),
+                                      "DEFERRED_NO_PARENT");
+                        std::snprintf(lastRouteAssignAckTxResult_, sizeof(lastRouteAssignAckTxResult_),
+                                      "PENDING_NO_PARENT");
+                    } else if (enqueueTx(ackPkt, true, 0)) {
+                        ++routeAssignAckEnqueuedCount_;
+                        std::snprintf(lastRouteAssignAckQueueResult_, sizeof(lastRouteAssignAckQueueResult_),
+                                      "ENQUEUED");
+                        std::snprintf(lastRouteAssignAckTxResult_, sizeof(lastRouteAssignAckTxResult_),
+                                      "PENDING");
+                    } else {
+                        ++routeAssignAckQueueFullCount_;
+                        retainRouteAckForRetry(ackPkt,
+                                               assign.epoch,
+                                               false /* needsFreshPacketId */,
+                                               false /* wasAlreadyCounted */,
+                                               nowMs,
+                                               0,
+                                               nowMs + 100UL);
+                        std::snprintf(lastRouteAssignAckQueueResult_, sizeof(lastRouteAssignAckQueueResult_),
+                                      "QUEUE_FULL");
+                        std::snprintf(lastRouteAssignAckTxResult_, sizeof(lastRouteAssignAckTxResult_),
+                                      "PENDING_RETRY");
+                        emitDiag(PoleDiagEvent::ROUTE_ASSIGN_ACK_QUEUE_FULL_RETAINED,
+                                 replyNextHop,
+                                 0,
+                                 selection_.hopCount,
+                                 static_cast<int16_t>(pendingRouteAcks_.size()),
+                                 static_cast<uint8_t>(regState_));
                     }
                 }
             }
@@ -1760,6 +2156,11 @@ void PoleMeshNode::forwardUpstream(const mesh::MeshPacket& pkt, uint32_t nowMs) 
         return;
     }
     const bool isRelayAck = (pkt.msgType == mesh::MeshMsgType::RELAY_ACK);
+    const bool highPrio = (pkt.msgType == mesh::MeshMsgType::OTA_STATUS ||
+                           pkt.msgType == mesh::MeshMsgType::RELAY_ACK ||
+                           pkt.msgType == mesh::MeshMsgType::ROUTE_ASSIGN_ACK ||
+                           pkt.msgType == mesh::MeshMsgType::SCHEDULE_ACK);
+    const bool isRouteAssignAck = (pkt.msgType == mesh::MeshMsgType::ROUTE_ASSIGN_ACK);
     if (!selection_.hasParent || selection_.primaryParentId == 0) {
         if (isRelayAck) {
             ++relayParentUnavailableCount_;
@@ -1774,6 +2175,15 @@ void PoleMeshNode::forwardUpstream(const mesh::MeshPacket& pkt, uint32_t nowMs) 
                      deferred.hopCount,
                      static_cast<int16_t>(pendingRelayAcks_.size()),
                      static_cast<uint8_t>(regState_));
+        } else if (isRouteAssignAck) {
+            mesh::RouteAssignAckPayload ackPayload{};
+            const uint32_t ep = mesh::decodeRouteAssignAck(pkt.payload, pkt.payloadLen, ackPayload)
+                ? ackPayload.routeEpoch : 0;
+            mesh::MeshPacket deferred = pkt;
+            deferred.prevHopId = selfId_;
+            deferred.nextHopId = 0;
+            deferred.hopCount  = static_cast<uint8_t>(pkt.hopCount + 1);
+            retainRouteAckForRetry(deferred, ep, false, false, nowMs, 0, nowMs + 100UL);
         }
         return;
     }
@@ -1784,9 +2194,6 @@ void PoleMeshNode::forwardUpstream(const mesh::MeshPacket& pkt, uint32_t nowMs) 
     fwd.prevHopId = selfId_;
     fwd.nextHopId = selection_.primaryParentId;
     fwd.hopCount  = static_cast<uint8_t>(pkt.hopCount + 1);
-    const bool highPrio = (pkt.msgType == mesh::MeshMsgType::OTA_STATUS ||
-                           pkt.msgType == mesh::MeshMsgType::RELAY_ACK ||
-                           pkt.msgType == mesh::MeshMsgType::SCHEDULE_ACK);
     if (enqueueTx(fwd, highPrio)) {
         ++forwardedCount_;
     } else if (isRelayAck) {
@@ -1798,6 +2205,11 @@ void PoleMeshNode::forwardUpstream(const mesh::MeshPacket& pkt, uint32_t nowMs) 
                  fwd.hopCount,
                  static_cast<int16_t>(pendingRelayAcks_.size()),
                  static_cast<uint8_t>(regState_));
+    } else if (isRouteAssignAck) {
+        mesh::RouteAssignAckPayload ackPayload{};
+        const uint32_t ep = mesh::decodeRouteAssignAck(pkt.payload, pkt.payloadLen, ackPayload)
+            ? ackPayload.routeEpoch : 0;
+        retainRouteAckForRetry(fwd, ep, false, false, nowMs, 0, nowMs + 100UL);
     }
 }
 
@@ -1827,6 +2239,7 @@ void PoleMeshNode::forwardDownstream(const mesh::MeshPacket& pkt) {
     fwd.hopCount  = static_cast<uint8_t>(pkt.hopCount + 1);
     fwd.payload[1] = env.routeCursor;
     const bool highPrio = (pkt.msgType == mesh::MeshMsgType::RELAY_CMD ||
+                           pkt.msgType == mesh::MeshMsgType::ROUTE_ASSIGN ||
                            pkt.msgType == mesh::MeshMsgType::SCHEDULE_SET ||
                            pkt.msgType == mesh::MeshMsgType::OTA_VERIFY_ACK);
     if (enqueueTx(fwd, highPrio)) {
@@ -1913,6 +2326,7 @@ void PoleMeshNode::onReceivePacket(const mesh::MeshPacket& pkt,
     }
 
     if (dedup_.seenAndRecord(pkt.originId, pkt.packetId)) {
+        ++duplicatePacketCount_;
         return;
     }
 
@@ -2056,7 +2470,7 @@ std::string formatPoleLoraDiagLine(const PoleMeshNode& node, const PoleLoraDiagC
     }
 
     const std::string protoCompat = mesh::formatProtocolCompatSummary();
-    char buf[2048];
+    char buf[3072];
     std::snprintf(buf,
                   sizeof(buf),
                   "[PoleLoraDiag] pole_id=%s fw_version=%s protocol_version=%u protocol_compat=%s lora_init=%s "
@@ -2069,8 +2483,9 @@ std::string formatPoleLoraDiagLine(const PoleMeshNode& node, const PoleLoraDiagC
                   "bytes_actually_read=%u bounded_expected_bytes=%u negative_read_count=%lu fifo_drain_count=%lu "
                   "raw_rssi_register=0x%02X raw_snr_register=%d calculated_rssi=%d calculated_snr=%.2f rssi_zero_flag=%s "
                   "REG_VERSION=0x%02X REG_OP_MODE=0x%02X REG_IRQ_FLAGS=0x%02X REG_RX_NB_BYTES=%u REG_FIFO_RX_CURRENT_ADDR=0x%02X "
-                  "no_rx_done_count=%lu crc_error_irq_count=%lu zero_byte_packet_count=%lu "
+                  "rx_done_irq_count=%lu no_rx_done_count=%lu crc_error_irq_count=%lu zero_byte_packet_count=%lu "
                   "truncated_spi_fifo_read_count=%lu spi_version_mismatch_count=%lu mode_drift_recovery_count=%lu "
+                  "invalid_packet_len_count=%lu duplicate_packet_count=%lu auth_fail_count=%lu tx_completed_count=%lu tx_fail_count=%lu "
                   "decoded_gateway_beacon_count=%lu gateway_beacon_valid_count=%lu "
                   "gateway_beacon_reject_origin=%lu gateway_beacon_reject_next_hop=%lu "
                   "gateway_beacon_payload_decode_fail=%lu gateway_beacon_rx_count=%lu "
@@ -2078,6 +2493,11 @@ std::string formatPoleLoraDiagLine(const PoleMeshNode& node, const PoleLoraDiagC
                   "parent=%s backup_parent=%s parent_rssi=%d parent_snr=%.2f "
                   "parent_age_ms=%s parent_timeout_status=%s "
                   "discovery_queued_count=%lu route_assign_rx_count=%lu route_assign_ack_sent_count=%lu "
+                  "route_assign_ack_enqueued=%lu route_assign_ack_tx_started=%lu route_assign_ack_tx_ok=%lu route_assign_ack_tx_fail=%lu "
+                  "route_assign_ack_retry=%lu route_assign_ack_queue_full=%lu route_assign_ack_dropped=%lu route_assign_stale_rejected=%lu "
+                  "last_route_assign_epoch=%lu last_route_assign_ack_packet_id=%lu "
+                  "route_assign_state=%s route_assign_ack_q_result=%s route_assign_ack_tx_result=%s "
+                  "route_assign_ack_drop_reason=%s pending_route_ack_q=%u/%u "
                   "ineligible_parent_reject_count=%lu non_active_forward_blocked=%lu",
                   mesh::formatNodeId(node.selfId()).c_str(),
                   (ctx.fwVersion && ctx.fwVersion[0] != '\0') ? ctx.fwVersion : "UNKNOWN",
@@ -2128,12 +2548,18 @@ std::string formatPoleLoraDiagLine(const PoleMeshNode& node, const PoleLoraDiagC
                   static_cast<unsigned>(ctx.sx1278.liveRegIrqFlags),
                   static_cast<unsigned>(ctx.sx1278.regRxNbBytes),
                   static_cast<unsigned>(ctx.sx1278.regFifoRxCurrentAddr),
+                  static_cast<unsigned long>(ctx.sx1278.rxDoneIrqCount),
                   static_cast<unsigned long>(ctx.sx1278.noRxDoneCount),
                   static_cast<unsigned long>(ctx.sx1278.crcErrorIrqCount),
                   static_cast<unsigned long>(ctx.sx1278.zeroBytePacketCount),
                   static_cast<unsigned long>(ctx.sx1278.truncatedSpiFifoReadCount),
                   static_cast<unsigned long>(ctx.sx1278.spiVersionMismatchCount),
                   static_cast<unsigned long>(ctx.sx1278.modeDriftRecoveryCount),
+                  static_cast<unsigned long>(node.invalidPacketLenCount()),
+                  static_cast<unsigned long>(node.duplicatePacketCount()),
+                  static_cast<unsigned long>(node.authFailCount()),
+                  static_cast<unsigned long>(node.txCompletedCount()),
+                  static_cast<unsigned long>(node.txFailCount()),
                   static_cast<unsigned long>(node.decodedGatewayBeaconCount()),
                   static_cast<unsigned long>(node.gatewayBeaconValidCount()),
                   static_cast<unsigned long>(node.gatewayBeaconRejectOriginCount()),
@@ -2153,6 +2579,22 @@ std::string formatPoleLoraDiagLine(const PoleMeshNode& node, const PoleLoraDiagC
                   static_cast<unsigned long>(node.discoveryQueuedCount()),
                   static_cast<unsigned long>(node.routeAssignRxCount()),
                   static_cast<unsigned long>(node.routeAssignAckSentCount()),
+                  static_cast<unsigned long>(node.routeAssignAckEnqueuedCount()),
+                  static_cast<unsigned long>(node.routeAssignAckTxStartedCount()),
+                  static_cast<unsigned long>(node.routeAssignAckTxOkCount()),
+                  static_cast<unsigned long>(node.routeAssignAckTxFailCount()),
+                  static_cast<unsigned long>(node.routeAssignAckRetryCount()),
+                  static_cast<unsigned long>(node.routeAssignAckQueueFullCount()),
+                  static_cast<unsigned long>(node.routeAssignAckDroppedCount()),
+                  static_cast<unsigned long>(node.routeAssignStaleRejectedCount()),
+                  static_cast<unsigned long>(node.lastRouteAssignEpoch()),
+                  static_cast<unsigned long>(node.lastRouteAssignAckPacketId()),
+                  node.lastRouteAssignStateStr(),
+                  node.lastRouteAssignAckQueueResult(),
+                  node.lastRouteAssignAckTxResult(),
+                  node.lastRouteAssignAckDropReason(),
+                  static_cast<unsigned>(node.pendingRouteAckCount()),
+                  static_cast<unsigned>(PoleMeshNode::kMaxPendingRouteAckQueue),
                   static_cast<unsigned long>(node.ineligibleParentRejectCount()),
                   static_cast<unsigned long>(node.forwardedBlockedNonActiveCount()));
     return std::string(buf);

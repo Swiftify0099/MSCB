@@ -2,9 +2,42 @@
 
 #include <Arduino.h>
 #include <esp_ota_ops.h>
+#include <esp_system.h>
 #include "app_config.h"
 
 namespace mscb {
+
+namespace {
+
+ResetReasonCode mapGwEspResetReason(esp_reset_reason_t reason) {
+    switch (reason) {
+        case ESP_RST_POWERON:    return ResetReasonCode::POWERON;
+        case ESP_RST_EXT:        return ResetReasonCode::EXT;
+        case ESP_RST_SW:         return ResetReasonCode::SW;
+        case ESP_RST_PANIC:      return ResetReasonCode::PANIC;
+        case ESP_RST_INT_WDT:    return ResetReasonCode::INT_WDT;
+        case ESP_RST_TASK_WDT:   return ResetReasonCode::TASK_WDT;
+        case ESP_RST_WDT:        return ResetReasonCode::WDT;
+        case ESP_RST_DEEPSLEEP:  return ResetReasonCode::DEEPSLEEP;
+        case ESP_RST_BROWNOUT:   return ResetReasonCode::BROWNOUT;
+        case ESP_RST_SDIO:       return ResetReasonCode::SDIO;
+#ifdef ESP_RST_USB
+        case ESP_RST_USB:        return ResetReasonCode::USB;
+#endif
+#ifdef ESP_RST_JTAG
+        case ESP_RST_JTAG:       return ResetReasonCode::JTAG;
+#endif
+#ifdef ESP_RST_PWR_GLITCH
+        case ESP_RST_PWR_GLITCH: return ResetReasonCode::PWR_GLITCH;
+#endif
+#ifdef ESP_RST_CPU_LOCKUP
+        case ESP_RST_CPU_LOCKUP: return ResetReasonCode::CPU_LOCKUP;
+#endif
+        default:                 return ResetReasonCode::UNKNOWN;
+    }
+}
+
+} // namespace
 
 GatewayApp::GatewayApp()
     : wifiManager_(configStore_),
@@ -13,6 +46,7 @@ GatewayApp::GatewayApp()
       telegramService_(configStore_, wifiManager_, loraRadio_, poleRegistry_, gatewayMesh_, otaManager_) {}
 
 void GatewayApp::begin() {
+    bootResetReason_ = mapGwEspResetReason(esp_reset_reason());
     Serial.begin(115200);
     const uint32_t serialWaitStartMs = millis();
     while (!Serial && (millis() - serialWaitStartMs < 1500UL)) {
@@ -59,6 +93,12 @@ void GatewayApp::begin() {
     gatewayMesh_.setNonceStore(&gwNonceStore_);
 
     configStoreOk_ = configStore_.begin();
+    const uint32_t sessionNonceRaw =
+        static_cast<uint32_t>(esp_random()) ^ static_cast<uint32_t>(ESP.getEfuseMac());
+    const uint32_t sessionNonce = (sessionNonceRaw != 0) ? sessionNonceRaw : 1UL;
+    gatewayMesh_.setBootSessionContext(configStore_.get().meshBootEpoch,
+                                       sessionNonce,
+                                       bootResetReason_);
     gatewayMesh_.setCommandIdStore(&gwCmdIdStore_);
     poleRegistryOk_ = poleRegistry_.begin();
     otaManager_.begin();
@@ -84,6 +124,26 @@ void GatewayApp::begin() {
             Serial.println(formatGatewayConfigLine(snap).c_str());
             Serial.println(formatGatewayMeshDiagLine(snap).c_str());
             Serial.println(formatGatewayLoraDiagLine(snap).c_str());
+            Serial.println(formatGatewayRouteDiagLine(snap).c_str());
+            Serial.println(formatGatewayTelegramDiagLine(snap).c_str());
+            const auto routeDiags = self->gatewayMesh_.snapshotPoleRouteDiags();
+            for (const auto& rd : routeDiags) {
+                Serial.printf(
+                    "[GatewayPoleRouteDiag] pole=%s hops=%u ra_tx=%lu ra_retry=%lu ack_rx=%lu mismatch=%lu "
+                    "timeout=%lu dup_suppressed=%lu last_ep=%lu last_ack_ep=%lu trigger=%s result=%s\n",
+                    mesh::formatNodeId(rd.poleId).c_str(),
+                    static_cast<unsigned>(rd.lastHopCount),
+                    static_cast<unsigned long>(rd.routeAssignTxCount),
+                    static_cast<unsigned long>(rd.routeAssignRetryCount),
+                    static_cast<unsigned long>(rd.ackRxCount),
+                    static_cast<unsigned long>(rd.ackMismatchCount),
+                    static_cast<unsigned long>(rd.timeoutCount),
+                    static_cast<unsigned long>(rd.dupSuppressedCount),
+                    static_cast<unsigned long>(rd.lastEpoch),
+                    static_cast<unsigned long>(rd.lastAckEpoch),
+                    rd.lastTrigger,
+                    rd.lastResult);
+            }
             const auto perPoleDiags = self->gatewayMesh_.snapshotPoleCmdDiags();
             const auto latestPerPole = self->gatewayMesh_.snapshotLatestCommandsPerPole();
             if (latestPerPole.empty()) {
@@ -148,6 +208,9 @@ void GatewayApp::begin() {
                 static_cast<unsigned long>(self->gatewayMesh_.ackAuthFailCount()),
                 static_cast<unsigned long>(self->gatewayMesh_.unmatchedAckCount()),
                 static_cast<unsigned long>(self->gatewayMesh_.commandTimeoutCount()));
+            const GatewayRuntimeDiagSnapshot routeSnap = self->buildDiagSnapshot();
+            Serial.println(formatGatewayRouteDiagLine(routeSnap).c_str());
+            Serial.println(formatGatewayTelegramDiagLine(routeSnap).c_str());
             const auto diags = self->gatewayMesh_.snapshotPoleCmdDiags();
             const auto poles = self->poleRegistry_.snapshotByState(PoleRegState::ACTIVE);
             if (diags.empty() && poles.empty()) {
@@ -224,6 +287,8 @@ void GatewayApp::begin() {
             self->gatewayMesh_.syncSecurityKeyNow();
             const GatewayRuntimeDiagSnapshot snap = self->buildDiagSnapshot();
             Serial.println(formatGatewayLoraDiagLine(snap).c_str());
+            Serial.println(formatGatewayRouteDiagLine(snap).c_str());
+            Serial.println(formatGatewayTelegramDiagLine(snap).c_str());
         },
         this);
     wifiManager_.begin();
@@ -245,11 +310,20 @@ void GatewayApp::begin() {
     const bool localHwHealthy = configStoreOk_ && poleRegistryOk_ && loraRadio_.isReady() &&
                                 gatewayMesh_.isOperational() && telegramServiceOk_;
     const GatewayRuntimeDiagSnapshot bootSnap = buildDiagSnapshot();
-    Serial.printf("[GatewayBoot] gw_id=%s fw=%s config_store=%s pole_registry=%s(active=%lu,pending=%lu,deleted=%lu) "
+    if (bootSnap.brownoutDetected) {
+        Serial.printf("[GatewayBoot] WARNING: Hardware BROWNOUT reset detected (reset_reason=%s boot_session=%s). Physical inspection of 5V/3.3V power supply and decoupling required; interrupted relay commands are NOT auto-replayed.\n",
+                      bootSnap.resetReason.c_str(),
+                      bootSnap.bootSessionId.c_str());
+    }
+    Serial.printf("[GatewayBoot] gw_id=%s fw=%s boot_session=%s reset_reason=%s brownout=%s interrupted_ra=%lu config_store=%s pole_registry=%s(active=%lu,pending=%lu,deleted=%lu) "
                   "lora=%s lora_detail=\"%s\" %s KEY_FINGERPRINT=%s %s NONCE_FAILURE_REASON=%s "
                   "ota_boot_state=%s(%s) ota_failure_reason=\"%s\" gw_state=%s\n",
                   bootSnap.gatewayId.empty() ? "<unset>" : bootSnap.gatewayId.c_str(),
                   bootSnap.firmwareVersion.c_str(),
+                  bootSnap.bootSessionId.c_str(),
+                  bootSnap.resetReason.c_str(),
+                  bootSnap.brownoutDetected ? "YES" : "NO",
+                  static_cast<unsigned long>(bootSnap.interruptedRouteAssignCount),
                   bootSnap.configStoreOk ? "OK" : "FAILED",
                   bootSnap.poleRegistryOk ? "OK" : "FAILED",
                   static_cast<unsigned long>(bootSnap.registryActiveCount),
@@ -384,6 +458,52 @@ GatewayRuntimeDiagSnapshot GatewayApp::buildDiagSnapshot() const {
     snap.lastRadioTxDetail       = loraRadio_.isReady()
         ? gatewayMesh_.lastRadioTxDetail()
         : std::string(loraRadio_.statusSummary().c_str());
+
+    snap.routeAssignSentCount                = gatewayMesh_.routeAssignSentCount();
+    snap.routeAssignAckRxCount               = gatewayMesh_.routeAssignAckRxCount();
+    snap.routeAssignTimeoutCount             = gatewayMesh_.routeAssignTimeoutCount();
+    snap.routeAssignAckMismatchCount         = gatewayMesh_.routeAssignAckMismatchCount();
+    snap.routeAssignDuplicateSuppressedCount = gatewayMesh_.routeAssignDuplicateSuppressedCount();
+    snap.routeAssignRecoveryCount            = gatewayMesh_.routeAssignRecoveryCount();
+    snap.routeAssignQueueDepth               = static_cast<uint32_t>(gatewayMesh_.routeAssignQueueDepth());
+    snap.routeAssignAwaitingAckCount         = static_cast<uint32_t>(gatewayMesh_.routeAssignAwaitingAckCount());
+    snap.routeNoticeSuppressedCount          = gatewayMesh_.routeNoticeSuppressedCount();
+    snap.meshNoticeBufferDepth               = static_cast<uint32_t>(gatewayMesh_.meshNoticeBufferDepth());
+    snap.meshNoticeCoalescedCount            = gatewayMesh_.meshNoticeCoalescedCount();
+    snap.meshNoticeCancelledCount            = gatewayMesh_.meshNoticeCancelledCount();
+    snap.meshNoticeDroppedCount              = gatewayMesh_.meshNoticeDroppedCount();
+
+    snap.tgP1QueueDepth                      = static_cast<uint32_t>(telegramService_.tgPriority1QueueDepth());
+    snap.tgP2QueueDepth                      = static_cast<uint32_t>(telegramService_.tgPriority2QueueDepth());
+    snap.tgP3QueueDepth                      = static_cast<uint32_t>(telegramService_.tgPriority3QueueDepth());
+    snap.tgNoticeCoalescedCount              = telegramService_.tgNoticeCoalescedCount();
+    snap.tgNoticeCancelledCount              = telegramService_.tgNoticeCancelledCount();
+    snap.tgNoticeDroppedCount                = telegramService_.tgNoticeDroppedCount();
+    snap.tgDeliveryFailCount                 = telegramService_.tgDeliveryFailCount();
+    snap.tgLastNoticeLatencyMs               = telegramService_.tgLastNoticeLatencyMs();
+    snap.tgMaxNoticeLatencyMs                = telegramService_.tgMaxNoticeLatencyMs();
+    snap.tgPollDurationMs                    = telegramService_.lastPollDurationMs();
+    snap.tgGetUpdatesDelayMs                 = telegramService_.lastGetUpdatesDelayMs();
+    snap.tgMaxGetUpdatesDelayMs              = telegramService_.maxGetUpdatesDelayMs();
+    snap.tgNoticeDispatchDurationMs          = telegramService_.lastNoticeDispatchDurationMs();
+    snap.tgMaxNoticeDispatchDurationMs       = telegramService_.maxNoticeDispatchDurationMs();
+
+    snap.bootSessionId                       = gatewayMesh_.bootSessionIdStr();
+    snap.resetReason                         = resetReasonToString(gatewayMesh_.bootSession().resetReason);
+    snap.brownoutDetected                    = gatewayMesh_.bootSession().brownoutDetected;
+    snap.bootEpoch                           = gatewayMesh_.bootSession().bootEpoch;
+    snap.interruptedRouteAssignCount         = gatewayMesh_.bootSession().interruptedRouteAssignCount;
+    snap.invalidPacketLenCount               = gatewayMesh_.invalidPacketLenCount();
+    snap.decodeInvalidMagicCount             = gatewayMesh_.decodeInvalidMagicCount();
+    snap.decodeCrc16FailCount                = gatewayMesh_.decodeCrc16FailCount();
+    snap.duplicatePacketCount                = gatewayMesh_.duplicatePacketCount();
+    snap.authFailCount                       = gatewayMesh_.authFailCount();
+    snap.txFailCount                         = gatewayMesh_.txFailCount();
+    snap.lastRxRssi                          = gatewayMesh_.lastRxRssi();
+    snap.lastRxSnrDb                         = gatewayMesh_.lastRxSnrDb();
+    snap.routeAssignAckStaleCount            = gatewayMesh_.routeAssignAckStaleCount();
+    snap.routeAssignAckDuplicateCount        = gatewayMesh_.routeAssignAckDuplicateCount();
+    snap.routeAssignAckMalformedCount        = gatewayMesh_.routeAssignAckMalformedCount();
     return snap;
 }
 
@@ -474,7 +594,7 @@ void GatewayApp::processPendingTelegramActions() {
                         action.chatId,
                         "Pole '" + std::string(action.poleName) + "' (" +
                         mesh::formatNodeId(action.targetPoleId) + ") registered as ACTIVE in Gateway Registry.\n" +
-                        (pushed ? "ROUTE_ASSIGN local TX OK; awaiting destination Pole ROUTE_ASSIGN_ACK."
+                        (pushed ? "ROUTE_ASSIGN SENT (local LoRa TX OK); unconfirmed until destination Pole ROUTE_ASSIGN_ACK arrives."
                                 : (gatewayMesh_.isOperational()
                                        ? (std::string("Route assignment status: ") + raDetail)
                                        : " (Saved in Registry; LoRa radio offline).")),
@@ -494,7 +614,7 @@ void GatewayApp::processPendingTelegramActions() {
                         action.chatId,
                         "Pole " + mesh::formatNodeId(action.targetPoleId) +
                         " deleted from Active Directory (persisted to flash). Re-detection will NOT auto-activate it.\n" +
-                        (pushed ? "ROUTE_ASSIGN local TX OK; awaiting destination Pole ROUTE_ASSIGN_ACK."
+                        (pushed ? "ROUTE_ASSIGN SENT (local LoRa TX OK); unconfirmed until destination Pole ROUTE_ASSIGN_ACK arrives."
                                 : (gatewayMesh_.isOperational()
                                        ? (std::string("Route update status: ") + raDetail)
                                        : " (LoRa radio offline).")),
@@ -757,10 +877,13 @@ void GatewayApp::runNormalLoopServices(uint32_t startUs) {
         const char* loraStateStr = loraRadio_.isReady()
             ? "READY"
             : (loraRadio_.status() == LoraInitStatus::PIN_CONFLICT ? "PIN_CONFLICT" : "INIT_FAILED");
-        Serial.printf("[Health] wifi=%s tg_verified=%s lora=%s sec_ready=%s beacon_tx=%lu beacon_fail=%lu disc_rx=%lu disc_fail=%lu "
+        Serial.printf("[Health] session=%s rst=%s wifi=%s tg_verified=%s lora=%s sec_ready=%s beacon_tx=%lu beacon_fail=%lu disc_rx=%lu disc_fail=%lu "
                       "new_pending=%lu reg_persist_fail=%lu tg_notice_ok=%lu tg_notice_fail=%lu "
                       "cmd_tx=%lu cmd_retry=%lu ack_rx=%lu ack_auth_fail=%lu ack_unmatched=%lu cmd_timeout=%lu "
+                      "ra_tx=%lu ra_ack=%lu ra_to=%lu ra_mis=%lu ra_sup=%lu tg_q=%lu/%lu/%lu tg_upd_delay=%lu ms "
                       "mesh_rx=%lu mesh_tx=%lu max_core1_loop=%lu us tg_poll=%lu ms heap=%lu\n",
+                      gatewayMesh_.bootSessionIdStr(),
+                      resetReasonToString(gatewayMesh_.bootSession().resetReason),
                       snap.connected ? "UP" : "DOWN",
                       telegramService_.isApiVerified() ? "YES" : "NO",
                       loraStateStr,
@@ -779,6 +902,15 @@ void GatewayApp::runNormalLoopServices(uint32_t startUs) {
                       static_cast<unsigned long>(gatewayMesh_.ackAuthFailCount()),
                       static_cast<unsigned long>(gatewayMesh_.unmatchedAckCount()),
                       static_cast<unsigned long>(gatewayMesh_.commandTimeoutCount()),
+                      static_cast<unsigned long>(gatewayMesh_.routeAssignSentCount()),
+                      static_cast<unsigned long>(gatewayMesh_.routeAssignAckRxCount()),
+                      static_cast<unsigned long>(gatewayMesh_.routeAssignTimeoutCount()),
+                      static_cast<unsigned long>(gatewayMesh_.routeAssignAckMismatchCount()),
+                      static_cast<unsigned long>(gatewayMesh_.routeAssignDuplicateSuppressedCount()),
+                      static_cast<unsigned long>(telegramService_.tgPriority1QueueDepth()),
+                      static_cast<unsigned long>(telegramService_.tgPriority2QueueDepth()),
+                      static_cast<unsigned long>(telegramService_.tgPriority3QueueDepth()),
+                      static_cast<unsigned long>(telegramService_.lastGetUpdatesDelayMs()),
                       static_cast<unsigned long>(gatewayMesh_.rxPacketCount()),
                       static_cast<unsigned long>(gatewayMesh_.txPacketCount()),
                       static_cast<unsigned long>(maxLoopDurationUs_),

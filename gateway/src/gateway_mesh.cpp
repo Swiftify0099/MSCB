@@ -67,25 +67,51 @@ void GatewayMesh::setCommandIdStore(ICommandIdStore* store) {
     }
 }
 
+void GatewayMesh::setBootSessionContext(uint32_t bootEpoch,
+                                        uint32_t sessionNonce,
+                                        ResetReasonCode resetReason) {
+    const uint32_t safeNonce = (sessionNonce != 0) ? sessionNonce : 1UL;
+    bootSession_.init(bootEpoch, safeNonce, resetReason);
+}
+
 void GatewayMesh::begin() {
-    noticeQueue_ = xQueueCreate(16, sizeof(MeshAdminNotice));
+    if (!noticeMutex_) {
+        noticeMutex_ = xSemaphoreCreateMutex();
+    }
+    if (noticeMutex_) {
+        xSemaphoreTake(noticeMutex_, portMAX_DELAY);
+        noticeBuffer_.clear();
+        xSemaphoreGive(noticeMutex_);
+    }
     beaconScheduler_.reset();
     dedup_.clear();
 
     syncSecurityKey();
 
-    // Seed outer packetId & OTA session counter monotonically across Gateway reboots
-    const uint32_t bootEpoch = configStore_.get().meshBootEpoch;
-    nextPacketId_ = mesh::seedPacketIdForBootEpoch(bootEpoch);
-    const uint32_t epochSeed = ((bootEpoch & 0xFFFFUL) << 12) + 100UL;
+    // Seed outer packetId & OTA session counter monotonically across Gateway reboots.
+    // Pending relay commands are never auto-replayed from flash after reset/brownout.
+    const uint32_t configEpoch = configStore_.get().meshBootEpoch;
+    const uint32_t effectiveBootEpoch = (bootSession_.bootEpoch != 0) ? bootSession_.bootEpoch : configEpoch;
+    if (bootSession_.bootEpoch == 0) {
+        const uint32_t fallbackNonce = (millis() ^ static_cast<uint32_t>(effectiveBootEpoch * 2654435761UL)) | 1UL;
+        bootSession_.init(effectiveBootEpoch, fallbackNonce, bootSession_.resetReason);
+    }
+    nextPacketId_ = mesh::seedPacketIdForBootEpoch(effectiveBootEpoch);
+    const uint32_t epochSeed = ((effectiveBootEpoch & 0xFFFFUL) << 12) + 100UL;
     xSemaphoreTake(cmdMutex_, portMAX_DELAY);
     otaCampaign_.seedSessionBase(epochSeed);
+    pendingRouteAssigns_.clear();
+    routeNoticeTracker_.clear();
+    poleRouteDiags_.clear();
+    bootSession_.interruptedRouteAssignCount = 0;
+    bootSession_.interruptedCommandCount     = 0;
     xSemaphoreGive(cmdMutex_);
 
     // Seed CommandManager with persisted per-Pole SEQ so SEQ strictly increases across reboots
-    // and re-queue unresolved ROUTE_ASSIGN / undelivered Pending/Redetected Telegram notices.
+    // and safely re-queue unresolved ROUTE_ASSIGN / undelivered Pending/Redetected Telegram notices.
     const auto all = registry_.snapshotAll();
     uint32_t maxRouteEpoch = 0;
+    uint32_t interruptedRa = 0;
     xSemaphoreTake(cmdMutex_, portMAX_DELAY);
     for (const auto& p : all) {
         if (p.lastCmdSeq > 0) {
@@ -94,12 +120,36 @@ void GatewayMesh::begin() {
         if (p.routeEpoch > maxRouteEpoch) {
             maxRouteEpoch = p.routeEpoch;
         }
-        if (p.pendingRouteAssignUnresolved && p.state != PoleRegState::PENDING) {
-            pendingRouteAssigns_.enqueue(p.poleId, millis(), p.routeEpoch);
+        if (p.pendingRouteAssignUnresolved &&
+            p.state != PoleRegState::PENDING &&
+            p.routeAssignStatus != RouteAssignStatus::TIMED_OUT &&
+            p.routeAssignStatus != RouteAssignStatus::QUEUE_FULL_REJECTED &&
+            p.routeAssignStatus != RouteAssignStatus::BUILD_FAILED) {
+            std::vector<uint64_t> routeHops;
+            const uint8_t hops = (registry_.computeRouteTo(p.poleId, routeHops) && !routeHops.empty())
+                ? static_cast<uint8_t>(routeHops.size()) : 1;
+            if (pendingRouteAssigns_.enqueue(p.poleId,
+                                             millis(),
+                                             p.routeEpoch,
+                                             hops,
+                                             true,
+                                             400UL,
+                                             static_cast<uint8_t>(p.state),
+                                             p.parentId,
+                                             bootSession_.sessionNonce)) {
+                ++interruptedRa;
+            }
         }
     }
+    bootSession_.interruptedRouteAssignCount = interruptedRa;
     nextRouteEpoch_ = (epochSeed > maxRouteEpoch + 1UL) ? epochSeed : (maxRouteEpoch + 1UL);
     xSemaphoreGive(cmdMutex_);
+    Serial.printf("[Mesh] Boot session initialized: session=%s reset_reason=%s brownout=%s interrupted_ra=%lu next_route_epoch=%lu\n",
+                  bootSession_.sessionId,
+                  resetReasonToString(bootSession_.resetReason),
+                  bootSession_.brownoutDetected ? "YES" : "NO",
+                  static_cast<unsigned long>(interruptedRa),
+                  static_cast<unsigned long>(nextRouteEpoch_));
 
     for (const auto& p : all) {
         if (p.state == PoleRegState::PENDING && !p.pendingNoticeDelivered) {
@@ -163,12 +213,93 @@ std::vector<GatewayPoleCmdDiag> GatewayMesh::snapshotPoleCmdDiags() const {
     return copy;
 }
 
+GatewayPoleRouteDiag& GatewayMesh::findOrAddPoleRouteDiagLocked(uint64_t poleId) {
+    for (auto& d : poleRouteDiags_) {
+        if (d.poleId == poleId) {
+            return d;
+        }
+    }
+    GatewayPoleRouteDiag entry;
+    entry.poleId = poleId;
+    poleRouteDiags_.push_back(entry);
+    return poleRouteDiags_.back();
+}
+
+std::vector<GatewayPoleRouteDiag> GatewayMesh::snapshotPoleRouteDiags() const {
+    if (!cmdMutex_) {
+        return {};
+    }
+    xSemaphoreTake(cmdMutex_, portMAX_DELAY);
+    auto copy = poleRouteDiags_;
+    xSemaphoreGive(cmdMutex_);
+    return copy;
+}
+
+uint32_t GatewayMesh::meshNoticeDroppedCount() const {
+    if (!noticeMutex_) return 0;
+    xSemaphoreTake(noticeMutex_, portMAX_DELAY);
+    const uint32_t v = noticeBuffer_.droppedCount();
+    xSemaphoreGive(noticeMutex_);
+    return v;
+}
+
+uint32_t GatewayMesh::meshNoticeCoalescedCount() const {
+    if (!noticeMutex_) return 0;
+    xSemaphoreTake(noticeMutex_, portMAX_DELAY);
+    const uint32_t v = noticeBuffer_.coalescedCount();
+    xSemaphoreGive(noticeMutex_);
+    return v;
+}
+
+uint32_t GatewayMesh::meshNoticeCancelledCount() const {
+    if (!noticeMutex_) return 0;
+    xSemaphoreTake(noticeMutex_, portMAX_DELAY);
+    const uint32_t v = noticeBuffer_.cancelledCount();
+    xSemaphoreGive(noticeMutex_);
+    return v;
+}
+
+size_t GatewayMesh::meshNoticeBufferDepth() const {
+    if (!noticeMutex_) return 0;
+    xSemaphoreTake(noticeMutex_, portMAX_DELAY);
+    const size_t v = noticeBuffer_.size();
+    xSemaphoreGive(noticeMutex_);
+    return v;
+}
+
+size_t GatewayMesh::routeAssignQueueDepth() const {
+    if (!cmdMutex_) return 0;
+    xSemaphoreTake(cmdMutex_, portMAX_DELAY);
+    const size_t v = pendingRouteAssigns_.size();
+    xSemaphoreGive(cmdMutex_);
+    return v;
+}
+
+size_t GatewayMesh::routeAssignAwaitingAckCount() const {
+    if (!cmdMutex_) return 0;
+    xSemaphoreTake(cmdMutex_, portMAX_DELAY);
+    const size_t v = pendingRouteAssigns_.awaitingAckCount();
+    xSemaphoreGive(cmdMutex_);
+    return v;
+}
+
 bool GatewayMesh::enqueueNotice(const MeshAdminNotice& notice) {
-    if (!noticeQueue_) {
+    if (!noticeMutex_) {
         ++noticeQueueFailCount_;
         return false;
     }
-    if (xQueueSend(noticeQueue_, &notice, 0) == pdTRUE) {
+    MeshAdminNotice stamped = notice;
+    if (stamped.enqueuedAtMs == 0) {
+        stamped.enqueuedAtMs = millis();
+    }
+    xSemaphoreTake(noticeMutex_, portMAX_DELAY);
+    if (stamped.type == MeshNoticeType::ROUTE_ASSIGN_RESULT &&
+        stamped.routeAssignStatus == RouteAssignStatus::DESTINATION_CONFIRMED) {
+        noticeBuffer_.cancelRouteTimeoutsForPole(stamped.poleId, stamped.seq);
+    }
+    const bool ok = noticeBuffer_.push(stamped);
+    xSemaphoreGive(noticeMutex_);
+    if (ok) {
         ++noticeQueueOkCount_;
         return true;
     }
@@ -177,17 +308,22 @@ bool GatewayMesh::enqueueNotice(const MeshAdminNotice& notice) {
 }
 
 bool GatewayMesh::dequeueAdminNotice(MeshAdminNotice& outNotice) {
-    if (!noticeQueue_) return false;
-    return xQueueReceive(noticeQueue_, &outNotice, 0) == pdTRUE;
+    if (!noticeMutex_) return false;
+    xSemaphoreTake(noticeMutex_, portMAX_DELAY);
+    const bool ok = noticeBuffer_.popNext(outNotice);
+    xSemaphoreGive(noticeMutex_);
+    return ok;
 }
 
 bool GatewayMesh::transmitPacket(const mesh::MeshPacket& pkt) {
     if (!radio_.isReady()) {
+        ++txFailCount_;
         return false;
     }
     uint8_t wire[mesh::kMaxPacketBytes];
     size_t wireLen = 0;
     if (!mesh::encodePacket(pkt, wire, sizeof(wire), wireLen)) {
+        ++txFailCount_;
         return false;
     }
     if (radio_.sendFrame(wire, wireLen)) {
@@ -195,6 +331,7 @@ bool GatewayMesh::transmitPacket(const mesh::MeshPacket& pkt) {
         txPacer_.onRadioTxComplete(wireLen, millis());
         return true;
     }
+    ++txFailCount_;
     return false;
 }
 
@@ -250,6 +387,7 @@ void GatewayMesh::sendGatewayBeacon() {
                           static_cast<unsigned long>(wireLen));
         }
     } else {
+        ++txFailCount_;
         beaconScheduler_.recordTxResult(false, txDoneMs, radio_.lastTxDetail());
         if (lastBeaconFailLogMs_ == 0 || (txDoneMs - lastBeaconFailLogMs_ >= 5000UL)) {
             lastBeaconFailLogMs_ = txDoneMs;
@@ -269,6 +407,10 @@ bool GatewayMesh::buildRouteAssignPacket(uint64_t poleId, uint32_t routeEpoch, m
 
     std::vector<uint64_t> route;
     if (!registry_.computeRouteTo(poleId, route) || route.empty()) {
+        if (rec.state != PoleRegState::DELETED) {
+            return false;
+        }
+        // Best-effort 1-hop fallback for DELETED cleanup if its prior relay parent left.
         route.clear();
         route.push_back(poleId);
     }
@@ -309,6 +451,16 @@ void GatewayMesh::emitRouteAssignNotice(const PoleRecord& rec,
                                         uint8_t hopCount,
                                         uint32_t routeEpoch,
                                         const char* detail) {
+    bool allowEmit = true;
+    if (cmdMutex_) {
+        xSemaphoreTake(cmdMutex_, portMAX_DELAY);
+        allowEmit = routeNoticeTracker_.shouldEmitRouteState(
+            rec.poleId, routeEpoch, status, appliedRegState, parentId, hopCount);
+        xSemaphoreGive(cmdMutex_);
+    }
+    if (!allowEmit) {
+        return;
+    }
     MeshAdminNotice n;
     n.type              = MeshNoticeType::ROUTE_ASSIGN_RESULT;
     n.poleId            = rec.poleId;
@@ -317,37 +469,59 @@ void GatewayMesh::emitRouteAssignNotice(const PoleRecord& rec,
     n.seq               = routeEpoch;
     n.routeAssignStatus = status;
     n.appliedRegState   = appliedRegState;
+    n.enqueuedAtMs      = millis();
     std::snprintf(n.detail, sizeof(n.detail), "%s", (detail && detail[0] != '\0') ? detail : "NONE");
     enqueueNotice(n);
 }
 
-bool GatewayMesh::sendRouteAssign(uint64_t poleId, std::string* outDetail) {
+bool GatewayMesh::initiateRouteAssign(uint64_t poleId,
+                                      uint32_t reuseEpoch,
+                                      bool trackNotice,
+                                      RouteAssignTrigger trigger,
+                                      uint32_t initialDelayMs,
+                                      std::string* outDetail) {
     const uint32_t now = millis();
-    uint32_t routeEpoch = 1;
-    if (cmdMutex_) {
-        xSemaphoreTake(cmdMutex_, portMAX_DELAY);
-        routeEpoch = nextRouteEpoch_++;
-        if (routeEpoch == 0) routeEpoch = nextRouteEpoch_++;
-        xSemaphoreGive(cmdMutex_);
-    }
-
     PoleRecord rec;
     const bool hasRec = registry_.findCopy(poleId, rec);
-    const bool trackAdminTransition = hasRec && rec.pendingRouteAssignUnresolved;
+    std::vector<uint64_t> routeHops;
+    const bool hasRoute = registry_.computeRouteTo(poleId, routeHops) && !routeHops.empty();
+    const uint8_t hopCount = hasRoute ? static_cast<uint8_t>(routeHops.size()) : 1;
 
-    mesh::MeshPacket pkt;
-    if (!buildRouteAssignPacket(poleId, routeEpoch, pkt)) {
-        registry_.updateRouteAssignLifecycle(
-            poleId, RouteAssignStatus::BUILD_FAILED, routeEpoch, now, 0, "BUILD_PACKET_FAILED", false, trackAdminTransition);
-        if (outDetail) *outDetail = "ROUTE_ASSIGN packet build failed (route/payload invalid)";
-        return false;
+    uint32_t routeEpoch = reuseEpoch;
+    if (cmdMutex_) {
+        xSemaphoreTake(cmdMutex_, portMAX_DELAY);
+        if (routeEpoch == 0) {
+            routeEpoch = nextRouteEpoch_++;
+            if (routeEpoch == 0) routeEpoch = nextRouteEpoch_++;
+        }
+        GatewayPoleRouteDiag& d = findOrAddPoleRouteDiagLocked(poleId);
+        d.lastEpoch    = routeEpoch;
+        d.lastHopCount = hopCount;
+        std::snprintf(d.lastTrigger, sizeof(d.lastTrigger), "%s", routeAssignTriggerToString(trigger));
+        xSemaphoreGive(cmdMutex_);
+    } else if (routeEpoch == 0) {
+        routeEpoch = 1;
     }
 
-    if (!radio_.isReady() || !txPacer_.canTransmitRadio(now)) {
+    const bool deferToQueue = (initialDelayMs > 0) || !radio_.isReady() || !txPacer_.canTransmitRadio(now);
+    const uint8_t expectedReg = hasRec ? static_cast<uint8_t>(rec.state) : 0xFF;
+    const uint64_t expectedParent = hasRec ? rec.parentId : 0;
+    if (deferToQueue) {
         bool queued = false;
         if (cmdMutex_) {
             xSemaphoreTake(cmdMutex_, portMAX_DELAY);
-            queued = pendingRouteAssigns_.enqueue(poleId, now, routeEpoch);
+            queued = pendingRouteAssigns_.enqueue(poleId,
+                                                  now,
+                                                  routeEpoch,
+                                                  hopCount,
+                                                  trackNotice,
+                                                  initialDelayMs,
+                                                  expectedReg,
+                                                  expectedParent,
+                                                  bootSession_.sessionNonce);
+            GatewayPoleRouteDiag& d = findOrAddPoleRouteDiagLocked(poleId);
+            std::snprintf(d.lastResult, sizeof(d.lastResult),
+                          queued ? "QUEUED" : "QUEUE_FULL");
             xSemaphoreGive(cmdMutex_);
         }
         registry_.updateRouteAssignLifecycle(
@@ -357,8 +531,19 @@ bool GatewayMesh::sendRouteAssign(uint64_t poleId, std::string* outDetail) {
             now,
             0,
             queued ? "NONE" : "PENDING_ROUTE_QUEUE_FULL",
-            trackAdminTransition || queued,
-            trackAdminTransition && !queued);
+            true,
+            trackNotice && !queued);
+        if (!queued && hasRec && trackNotice) {
+            registry_.setRouteAssignCooldown(
+                poleId, now + PendingRouteAssignQueue::kUnresolvedCooldownMs, true);
+            emitRouteAssignNotice(rec,
+                                  RouteAssignStatus::QUEUE_FULL_REJECTED,
+                                  static_cast<uint8_t>(rec.state),
+                                  rec.parentId,
+                                  hopCount,
+                                  routeEpoch,
+                                  "PendingRouteAssignQueue FULL");
+        }
         if (outDetail) {
             *outDetail = queued
                 ? "Queued for LoRa TX; awaiting destination ROUTE_ASSIGN_ACK"
@@ -367,39 +552,114 @@ bool GatewayMesh::sendRouteAssign(uint64_t poleId, std::string* outDetail) {
         return false;
     }
 
+    mesh::MeshPacket pkt;
+    if (!buildRouteAssignPacket(poleId, routeEpoch, pkt)) {
+        if (cmdMutex_) {
+            xSemaphoreTake(cmdMutex_, portMAX_DELAY);
+            GatewayPoleRouteDiag& d = findOrAddPoleRouteDiagLocked(poleId);
+            std::snprintf(d.lastResult, sizeof(d.lastResult), "BUILD_FAILED");
+            xSemaphoreGive(cmdMutex_);
+        }
+        registry_.updateRouteAssignLifecycle(
+            poleId, RouteAssignStatus::BUILD_FAILED, routeEpoch, now, 0, "BUILD_PACKET_FAILED", false, trackNotice);
+        if (outDetail) *outDetail = "ROUTE_ASSIGN packet build failed (route/payload invalid)";
+        return false;
+    }
+
     const bool txOk = transmitPacket(pkt);
+    const uint32_t txDoneMs = millis();
+    if (txOk) {
+        if (cmdMutex_) {
+            xSemaphoreTake(cmdMutex_, portMAX_DELAY);
+            GatewayPoleRouteDiag& d = findOrAddPoleRouteDiagLocked(poleId);
+            ++d.routeAssignTxCount;
+            ++routeAssignSentCount_;
+            const uint32_t ackWaitMs = PendingRouteAssignQueue::calculateAckWaitMs(hopCount);
+            pendingRouteAssigns_.remove(poleId);
+            pendingRouteAssigns_.trackAwaitingAck(
+                poleId,
+                routeEpoch,
+                txDoneMs,
+                0,
+                ackWaitMs,
+                hopCount,
+                trackNotice,
+                expectedReg,
+                expectedParent,
+                bootSession_.sessionNonce);
+            std::snprintf(d.lastResult, sizeof(d.lastResult), "LOCAL_TX_OK");
+            xSemaphoreGive(cmdMutex_);
+        }
+        Serial.printf("[Mesh] ROUTE_ASSIGN tx: session=%s pole=%s ep=%lu hops=%u trigger=%s result=LOCAL_TX_OK\n",
+                      bootSession_.sessionId,
+                      mesh::formatNodeId(poleId).c_str(),
+                      static_cast<unsigned long>(routeEpoch),
+                      static_cast<unsigned>(hopCount),
+                      routeAssignTriggerToString(trigger));
+        registry_.updateRouteAssignLifecycle(
+            poleId, RouteAssignStatus::LOCAL_TX_OK, routeEpoch, txDoneMs, 1, "NONE", true, false);
+        if (outDetail) {
+            *outDetail = "Local TX OK; awaiting destination Pole ROUTE_ASSIGN_ACK";
+        }
+        return true;
+    }
+
+    bool queued = false;
     if (cmdMutex_) {
         xSemaphoreTake(cmdMutex_, portMAX_DELAY);
-        if (txOk) {
-            pendingRouteAssigns_.remove(poleId);
-            if (trackAdminTransition) {
-                pendingRouteAssigns_.trackAwaitingAck(poleId, routeEpoch, now);
-            }
-            registry_.updateRouteAssignLifecycle(
-                poleId, RouteAssignStatus::LOCAL_TX_OK, routeEpoch, now, 1, "NONE", trackAdminTransition, false);
-        } else {
-            const bool queued = pendingRouteAssigns_.enqueue(poleId, now, routeEpoch);
-            registry_.updateRouteAssignLifecycle(
-                poleId,
-                queued ? RouteAssignStatus::LOCAL_TX_FAIL : RouteAssignStatus::QUEUE_FULL_REJECTED,
-                routeEpoch,
-                now,
-                1,
-                queued ? "LORA_TX_FAILED" : "PENDING_ROUTE_QUEUE_FULL",
-                trackAdminTransition || queued,
-                trackAdminTransition && !queued);
-            if (outDetail) {
-                *outDetail = queued
-                    ? "Local LoRa TX failed; re-queued for retry"
-                    : "Local LoRa TX failed and PendingRouteAssignQueue FULL";
-            }
-        }
+        GatewayPoleRouteDiag& d = findOrAddPoleRouteDiagLocked(poleId);
+        ++d.routeAssignTxCount;
+        queued = pendingRouteAssigns_.enqueue(
+            poleId,
+            txDoneMs,
+            routeEpoch,
+            hopCount,
+            trackNotice,
+            PendingRouteAssignQueue::kRetryGapMs,
+            expectedReg,
+            expectedParent,
+            bootSession_.sessionNonce);
+        std::snprintf(d.lastResult, sizeof(d.lastResult),
+                      queued ? "LOCAL_TX_FAIL_REQUEUED" : "QUEUE_FULL");
         xSemaphoreGive(cmdMutex_);
     }
-    if (txOk && outDetail) {
-        *outDetail = "Local TX OK; awaiting destination Pole ROUTE_ASSIGN_ACK";
+    registry_.updateRouteAssignLifecycle(
+        poleId,
+        queued ? RouteAssignStatus::LOCAL_TX_FAIL : RouteAssignStatus::QUEUE_FULL_REJECTED,
+        routeEpoch,
+        txDoneMs,
+        1,
+        queued ? "LORA_TX_FAILED" : "PENDING_ROUTE_QUEUE_FULL",
+        true,
+        trackNotice && !queued);
+    if (!queued && hasRec && trackNotice) {
+        registry_.setRouteAssignCooldown(
+            poleId, txDoneMs + PendingRouteAssignQueue::kUnresolvedCooldownMs, true);
+        emitRouteAssignNotice(rec,
+                              RouteAssignStatus::QUEUE_FULL_REJECTED,
+                              static_cast<uint8_t>(rec.state),
+                              rec.parentId,
+                              hopCount,
+                              routeEpoch,
+                              "Local LoRa TX failed and PendingRouteAssignQueue FULL");
     }
-    return txOk;
+    if (outDetail) {
+        *outDetail = queued
+            ? "Local LoRa TX failed; re-queued for retry"
+            : "Local LoRa TX failed and PendingRouteAssignQueue FULL";
+    }
+    return false;
+}
+
+bool GatewayMesh::sendRouteAssign(uint64_t poleId, std::string* outDetail) {
+    // Explicit/admin route assignment (REGISTER/DELETE/RESTORE/REREGISTER) initiates
+    // a new logical epoch and tracks destination ACK through completion.
+    return initiateRouteAssign(poleId,
+                               0 /* allocate fresh epoch */,
+                               true /* trackNotice */,
+                               RouteAssignTrigger::STATE_TRANSITION,
+                               0 /* immediate if pacer open */,
+                               outDetail);
 }
 
 void GatewayMesh::dispatchPendingRouteAssigns() {
@@ -426,14 +686,25 @@ void GatewayMesh::dispatchPendingRouteAssigns() {
 
     PoleRecord rec;
     const bool hasRec = registry_.findCopy(entry.poleId, rec);
-    const bool trackAdminTransition = hasRec && rec.pendingRouteAssignUnresolved;
+    std::vector<uint64_t> routeHops;
+    const bool hasRoute = registry_.computeRouteTo(entry.poleId, routeHops) && !routeHops.empty();
+    const uint8_t hopCount = hasRoute ? static_cast<uint8_t>(routeHops.size()) : entry.hopCount;
+    entry.hopCount = hopCount;
+    const bool trackNotice = entry.trackNotice || (hasRec && rec.pendingRouteAssignUnresolved);
 
     mesh::MeshPacket pkt;
     if (!buildRouteAssignPacket(entry.poleId, routeEpoch, pkt)) {
         xSemaphoreTake(cmdMutex_, portMAX_DELAY);
         pendingRouteAssigns_.reportBuildFailure(entry, now, true);
         const bool exhausted = (entry.attempts + 1 >= PendingRouteAssignQueue::kMaxAttempts);
+        GatewayPoleRouteDiag& d = findOrAddPoleRouteDiagLocked(entry.poleId);
+        std::snprintf(d.lastResult, sizeof(d.lastResult),
+                      exhausted ? "BUILD_EXHAUSTED" : "BUILD_FAILED");
         xSemaphoreGive(cmdMutex_);
+        if (exhausted) {
+            registry_.setRouteAssignCooldown(
+                entry.poleId, now + PendingRouteAssignQueue::kUnresolvedCooldownMs, true);
+        }
         registry_.updateRouteAssignLifecycle(
             entry.poleId,
             RouteAssignStatus::BUILD_FAILED,
@@ -441,14 +712,14 @@ void GatewayMesh::dispatchPendingRouteAssigns() {
             now,
             static_cast<uint8_t>(entry.attempts + 1),
             "BUILD_PACKET_FAILED",
-            !exhausted && trackAdminTransition,
-            exhausted && trackAdminTransition);
-        if (exhausted && hasRec && trackAdminTransition) {
+            true,
+            exhausted && trackNotice);
+        if (exhausted && hasRec && trackNotice) {
             emitRouteAssignNotice(rec,
                                   RouteAssignStatus::BUILD_FAILED,
                                   static_cast<uint8_t>(rec.state),
                                   rec.parentId,
-                                  rec.hopCount,
+                                  hopCount,
                                   routeEpoch,
                                   "ROUTE_ASSIGN build failed after max retries");
         }
@@ -458,13 +729,47 @@ void GatewayMesh::dispatchPendingRouteAssigns() {
     const bool ok = transmitPacket(pkt);
     const uint32_t txMs = millis();
     xSemaphoreTake(cmdMutex_, portMAX_DELAY);
+    GatewayPoleRouteDiag& d = findOrAddPoleRouteDiagLocked(entry.poleId);
+    ++d.routeAssignTxCount;
+    if (entry.attempts > 0 || entry.ackTimeouts > 0) {
+        ++d.routeAssignRetryCount;
+    }
+    d.lastEpoch    = routeEpoch;
+    d.lastHopCount = hopCount;
+    std::snprintf(d.lastResult, sizeof(d.lastResult), ok ? "LOCAL_TX_OK" : "LOCAL_TX_FAIL");
+    if (ok) {
+        ++routeAssignSentCount_;
+    }
     pendingRouteAssigns_.reportOutcome(entry, ok, txMs);
-    if (ok && trackAdminTransition) {
-        pendingRouteAssigns_.trackAwaitingAck(entry.poleId, routeEpoch, txMs, entry.ackTimeouts);
+    if (ok) {
+        const uint32_t ackWaitMs = PendingRouteAssignQueue::calculateAckWaitMs(hopCount);
+        pendingRouteAssigns_.trackAwaitingAck(
+            entry.poleId,
+            routeEpoch,
+            txMs,
+            entry.ackTimeouts,
+            ackWaitMs,
+            hopCount,
+            trackNotice,
+            hasRec ? static_cast<uint8_t>(rec.state) : entry.expectedRegState,
+            hasRec ? rec.parentId : entry.expectedParentId,
+            bootSession_.sessionNonce);
     }
     xSemaphoreGive(cmdMutex_);
+    Serial.printf("[Mesh] ROUTE_ASSIGN queued_tx: session=%s pole=%s ep=%lu attempt=%u ack_to=%u hops=%u result=%s\n",
+                  bootSession_.sessionId,
+                  mesh::formatNodeId(entry.poleId).c_str(),
+                  static_cast<unsigned long>(routeEpoch),
+                  static_cast<unsigned>(entry.attempts + 1),
+                  static_cast<unsigned>(entry.ackTimeouts),
+                  static_cast<unsigned>(hopCount),
+                  ok ? "LOCAL_TX_OK" : "LOCAL_TX_FAIL");
 
     const bool exhausted = (!ok) && (entry.attempts + 1 >= PendingRouteAssignQueue::kMaxAttempts);
+    if (exhausted) {
+        registry_.setRouteAssignCooldown(
+            entry.poleId, txMs + PendingRouteAssignQueue::kUnresolvedCooldownMs, true);
+    }
     registry_.updateRouteAssignLifecycle(
         entry.poleId,
         ok ? RouteAssignStatus::LOCAL_TX_OK : RouteAssignStatus::LOCAL_TX_FAIL,
@@ -472,14 +777,14 @@ void GatewayMesh::dispatchPendingRouteAssigns() {
         txMs,
         static_cast<uint8_t>(entry.attempts + 1),
         ok ? "NONE" : "LORA_TX_FAILED",
-        ok ? trackAdminTransition : (!exhausted && trackAdminTransition),
-        exhausted && trackAdminTransition);
-    if (exhausted && hasRec && trackAdminTransition) {
+        true,
+        exhausted && trackNotice);
+    if (exhausted && hasRec && trackNotice) {
         emitRouteAssignNotice(rec,
                               RouteAssignStatus::LOCAL_TX_FAIL,
                               static_cast<uint8_t>(rec.state),
                               rec.parentId,
-                              rec.hopCount,
+                              hopCount,
                               routeEpoch,
                               "ROUTE_ASSIGN local LoRa TX exhausted retries");
     }
@@ -492,7 +797,19 @@ void GatewayMesh::pollRouteAssignAckTimeouts(uint32_t nowMs) {
     std::vector<DeferredRouteAssignEntry> requeued;
     std::vector<DeferredRouteAssignEntry> timedOut;
     xSemaphoreTake(cmdMutex_, portMAX_DELAY);
-    pendingRouteAssigns_.pollAckTimeouts(nowMs, requeued, timedOut);
+    const uint32_t retryBackoffMs = PendingRouteAssignQueue::calculateRetryBackoffMs(0, 1);
+    pendingRouteAssigns_.pollAckTimeouts(nowMs, requeued, timedOut, retryBackoffMs);
+    for (const auto& r : requeued) {
+        GatewayPoleRouteDiag& d = findOrAddPoleRouteDiagLocked(r.poleId);
+        ++d.routeAssignRetryCount;
+        std::snprintf(d.lastResult, sizeof(d.lastResult), "ACK_TIMEOUT_REQUEUE");
+    }
+    for (const auto& t : timedOut) {
+        GatewayPoleRouteDiag& d = findOrAddPoleRouteDiagLocked(t.poleId);
+        ++d.timeoutCount;
+        d.lastTimeoutMs = nowMs;
+        std::snprintf(d.lastResult, sizeof(d.lastResult), "TIMED_OUT");
+    }
     xSemaphoreGive(cmdMutex_);
 
     for (const auto& r : requeued) {
@@ -501,7 +818,7 @@ void GatewayMesh::pollRouteAssignAckTimeouts(uint32_t nowMs) {
             RouteAssignStatus::QUEUED,
             r.routeEpoch,
             nowMs,
-            0,
+            r.ackTimeouts,
             "ROUTE_ASSIGN_ACK_RETRY",
             true,
             false);
@@ -509,6 +826,8 @@ void GatewayMesh::pollRouteAssignAckTimeouts(uint32_t nowMs) {
     for (const auto& t : timedOut) {
         PoleRecord rec;
         const bool hasRec = registry_.findCopy(t.poleId, rec);
+        registry_.setRouteAssignCooldown(
+            t.poleId, nowMs + PendingRouteAssignQueue::kUnresolvedCooldownMs, true);
         registry_.updateRouteAssignLifecycle(
             t.poleId,
             RouteAssignStatus::TIMED_OUT,
@@ -518,12 +837,12 @@ void GatewayMesh::pollRouteAssignAckTimeouts(uint32_t nowMs) {
             "DESTINATION_ROUTE_ASSIGN_ACK_TIMEOUT",
             true,
             true);
-        if (hasRec) {
+        if (hasRec && t.trackNotice) {
             emitRouteAssignNotice(rec,
                                   RouteAssignStatus::TIMED_OUT,
                                   static_cast<uint8_t>(rec.state),
                                   rec.parentId,
-                                  rec.hopCount,
+                                  t.hopCount,
                                   t.routeEpoch,
                                   "Destination Pole did not confirm ROUTE_ASSIGN_ACK before timeout");
         }
@@ -1094,7 +1413,8 @@ void GatewayMesh::dispatchNextQueuedCommand() {
         cmdMgr_.markSent(cmdRec.commandId, nowMs, hops, attemptTimeoutMs);
         xSemaphoreGive(cmdMutex_);
         recordAttemptDiag(hops, pkt.packetId, "OK", attemptTimeoutMs, "WAIT_ACK", true);
-        Serial.printf("[Mesh] RELAY_CMD attempt: cmd=#%lu seq=%lu pole=%s attempt=%u/%u hops=%u pkt_id=%lu tx=OK timeout_ms=%lu retry_sched=WAIT_ACK\n",
+        Serial.printf("[Mesh] RELAY_CMD attempt: session=%s cmd=#%lu seq=%lu pole=%s attempt=%u/%u hops=%u pkt_id=%lu tx=OK timeout_ms=%lu retry_sched=WAIT_ACK\n",
+                      bootSession_.sessionId,
                       static_cast<unsigned long>(cmdRec.commandId),
                       static_cast<unsigned long>(cmdRec.seq),
                       mesh::formatNodeId(cmdRec.targetPoleId).c_str(),
@@ -1184,6 +1504,7 @@ void GatewayMesh::handleIncomingPacket(const mesh::MeshPacket& pkt, int rxRssi, 
     }
 
     if (dedup_.seenAndRecord(pkt.originId, pkt.packetId)) {
+        ++duplicatePacketCount_;
         return;
     }
 
@@ -1215,9 +1536,15 @@ void GatewayMesh::handleIncomingPacket(const mesh::MeshPacket& pkt, int rxRssi, 
             rpt.parentSnrX4 = static_cast<int8_t>(snrScaled);
         }
 
+        PoleRecord beforeRec{};
+        const bool existedBefore = registry_.findCopy(rpt.poleId, beforeRec);
+        std::vector<uint64_t> routeBefore;
+        const bool hadRouteBefore = existedBefore && registry_.computeRouteTo(rpt.poleId, routeBefore);
+
         const DiscoveryOutcome outcome = registry_.onDiscoveryReport(rpt, millis());
         PoleRecord rec;
-        if (registry_.findCopy(rpt.poleId, rec)) {
+        const bool hasAfter = registry_.findCopy(rpt.poleId, rec);
+        if (hasAfter) {
             if ((outcome == DiscoveryOutcome::NEW_PENDING ||
                  outcome == DiscoveryOutcome::UPDATED_PENDING) &&
                 !rec.pendingNoticeDelivered && !rec.pendingNoticeQueued) {
@@ -1261,7 +1588,94 @@ void GatewayMesh::handleIncomingPacket(const mesh::MeshPacket& pkt, int rxRssi, 
                               queued ? "QUEUED_UNCONFIRMED" : "QUEUE_FULL");
             }
         }
-        sendRouteAssign(rpt.poleId);
+        if (outcome != DiscoveryOutcome::IGNORED_INVALID && hasAfter) {
+            std::vector<uint64_t> routeAfter;
+            const bool hasRouteAfter = registry_.computeRouteTo(rpt.poleId, routeAfter);
+            const uint32_t nowMs = millis();
+
+            bool hasActiveTxn = false;
+            if (cmdMutex_) {
+                xSemaphoreTake(cmdMutex_, portMAX_DELAY);
+                hasActiveTxn = pendingRouteAssigns_.hasActiveTransaction(rpt.poleId);
+                xSemaphoreGive(cmdMutex_);
+            }
+
+            DiscoveryRouteAssignInput din{};
+            din.outcome                    = outcome;
+            din.existedBefore              = existedBefore;
+            din.prevState                  = beforeRec.state;
+            din.currState                  = rec.state;
+            din.prevParentId               = beforeRec.parentId;
+            din.currParentId               = rec.parentId;
+            din.prevBackupParentId         = beforeRec.backupParentId;
+            din.currBackupParentId         = rec.backupParentId;
+            din.prevHopCount               = beforeRec.hopCount;
+            din.currHopCount               = rec.hopCount;
+            din.hadRouteBefore             = hadRouteBefore;
+            din.routeBefore                = routeBefore;
+            din.hasRouteAfter              = hasRouteAfter;
+            din.routeAfter                 = routeAfter;
+            din.routeInvalidOrLost         = !hasRouteAfter;
+            din.prevRedetectedAfterDelete  = beforeRec.redetectedAfterDelete;
+            din.currAssignStatus           = rec.routeAssignStatus;
+            din.pendingRouteAssignUnresolved = rec.pendingRouteAssignUnresolved;
+            din.savedRouteEpoch            = rec.routeEpoch;
+            din.confirmedRegState          = rec.confirmedRegState;
+            din.confirmedParentId          = rec.confirmedParentId;
+            din.confirmedHopCount          = static_cast<uint8_t>(rec.confirmedRouteHops.size());
+            din.confirmedRouteHops         = rec.confirmedRouteHops;
+            din.hasActiveTxnInQueue        = hasActiveTxn;
+            din.cooldownUntilMs            = rec.routeAssignRetryCooldownUntilMs;
+            din.recoveryCycles             = rec.routeAssignRecoveryCycles;
+            din.nowMs                      = nowMs;
+
+            const DiscoveryRouteAssignDecision decision = evaluateDiscoveryRouteAssignDecision(din);
+            if (decision.shouldInitiate) {
+                if (decision.trigger == RouteAssignTrigger::UNRESOLVED_CONTROLLED_RETRY) {
+                    ++routeAssignRecoveryCount_;
+                }
+                initiateRouteAssign(rpt.poleId,
+                                    decision.allocateNewEpoch ? 0 : decision.reuseEpoch,
+                                    decision.trackNotice,
+                                    decision.trigger,
+                                    220UL,
+                                    nullptr);
+            } else if (decision.enterRouteRecovery) {
+                ++routeAssignRecoveryCount_;
+                registry_.updateRouteAssignLifecycle(
+                    rpt.poleId,
+                    RouteAssignStatus::BUILD_FAILED,
+                    rec.routeEpoch,
+                    nowMs,
+                    rec.routeAssignTxAttempts,
+                    "ROUTE_LOST_OR_INVALID",
+                    true,
+                    false);
+                if (cmdMutex_) {
+                    xSemaphoreTake(cmdMutex_, portMAX_DELAY);
+                    pendingRouteAssigns_.remove(rpt.poleId);
+                    GatewayPoleRouteDiag& d = findOrAddPoleRouteDiagLocked(rpt.poleId);
+                    std::snprintf(d.lastTrigger, sizeof(d.lastTrigger), "%s",
+                                  routeAssignTriggerToString(decision.trigger));
+                    std::snprintf(d.lastResult, sizeof(d.lastResult), "RECOVERY_PENDING");
+                    xSemaphoreGive(cmdMutex_);
+                }
+                Serial.printf("[Mesh] ROUTE_LOST_OR_INVALID: session=%s pole=%s state=%u (entering route recovery)\n",
+                              bootSession_.sessionId,
+                              mesh::formatNodeId(rpt.poleId).c_str(),
+                              static_cast<unsigned>(rec.state));
+            } else {
+                ++routeAssignDuplicateSuppressedCount_;
+                if (cmdMutex_) {
+                    xSemaphoreTake(cmdMutex_, portMAX_DELAY);
+                    GatewayPoleRouteDiag& d = findOrAddPoleRouteDiagLocked(rpt.poleId);
+                    ++d.dupSuppressedCount;
+                    std::snprintf(d.lastTrigger, sizeof(d.lastTrigger), "%s",
+                                  routeAssignTriggerToString(decision.trigger));
+                    xSemaphoreGive(cmdMutex_);
+                }
+            }
+        }
         return;
     }
 
@@ -1270,45 +1684,173 @@ void GatewayMesh::handleIncomingPacket(const mesh::MeshPacket& pkt, int rxRssi, 
         mesh::RouteAssignAckPayload ack;
         if (!mesh::decodeRouteAssignAck(pkt.payload, pkt.payloadLen, ack) ||
             ack.poleId != pkt.originId || ack.poleId <= mesh::kGatewayNodeId) {
+            ++routeAssignAckMalformedCount_;
+            Serial.printf("[Mesh] ROUTE_ASSIGN_ACK MALFORMED: session=%s origin=%s len=%u (rejected)\n",
+                          bootSession_.sessionId,
+                          mesh::formatNodeId(pkt.originId).c_str(),
+                          static_cast<unsigned>(pkt.payloadLen));
             return;
         }
         ++routeAssignAckRxCount_;
         const uint32_t nowMs = millis();
         PoleRecord rec;
         const bool hasRec = registry_.findCopy(ack.poleId, rec);
-        const bool wasUnresolved = hasRec && rec.pendingRouteAssignUnresolved;
-        bool confirmedByTracker = false;
+
+        DeferredRouteAssignEntry confirmedEntry{};
+        RouteAckConfirmResult confirmRes = RouteAckConfirmResult::NOT_FOUND;
+        uint32_t expectedActiveEpoch = hasRec ? rec.routeEpoch : 0;
         if (cmdMutex_) {
             xSemaphoreTake(cmdMutex_, portMAX_DELAY);
-            confirmedByTracker = pendingRouteAssigns_.confirmAck(ack.poleId, ack.routeEpoch);
+            pendingRouteAssigns_.getActiveEpoch(ack.poleId, expectedActiveEpoch);
+            confirmRes = pendingRouteAssigns_.confirmAckDetailed(ack.poleId, ack.routeEpoch, &confirmedEntry);
+            GatewayPoleRouteDiag& d = findOrAddPoleRouteDiagLocked(ack.poleId);
+            ++d.ackRxCount;
+            d.lastAckEpoch = ack.routeEpoch;
+            if (confirmRes == RouteAckConfirmResult::EPOCH_MISMATCH) {
+                ++d.ackMismatchCount;
+                std::snprintf(d.lastResult, sizeof(d.lastResult), "ACK_EPOCH_MISMATCH");
+            }
             xSemaphoreGive(cmdMutex_);
         }
+
+        if (confirmRes == RouteAckConfirmResult::EPOCH_MISMATCH) {
+            if (ack.routeEpoch < expectedActiveEpoch) {
+                ++routeAssignAckStaleCount_;
+            }
+            Serial.printf("[Mesh] ROUTE_ASSIGN_ACK EPOCH_MISMATCH: session=%s pole=%s rx_epoch=%lu expected=%lu (stale ACK ignored)\n",
+                          bootSession_.sessionId,
+                          mesh::formatNodeId(ack.poleId).c_str(),
+                          static_cast<unsigned long>(ack.routeEpoch),
+                          static_cast<unsigned long>(expectedActiveEpoch));
+            return;
+        }
+
         const bool applyOk = (ack.routeApplyOk != 0);
-        registry_.updateRouteAssignLifecycle(
-            ack.poleId,
-            applyOk ? RouteAssignStatus::DESTINATION_CONFIRMED : RouteAssignStatus::BUILD_FAILED,
-            ack.routeEpoch,
-            nowMs,
-            hasRec ? rec.routeAssignTxAttempts : 1,
-            applyOk ? "NONE" : "POLE_REJECTED_ROUTE_ASSIGN",
-            !applyOk,
-            true);
-        Serial.printf("[Mesh] ROUTE_ASSIGN_ACK rx: pole=%s state=%u parent=%s hops=%u epoch=%lu apply=%s\n",
+        if (confirmRes == RouteAckConfirmResult::NOT_FOUND) {
+            const bool isBenignDuplicateConfirm =
+                hasRec &&
+                ack.routeEpoch != 0 &&
+                ack.routeEpoch == rec.routeEpoch &&
+                rec.routeAssignStatus == RouteAssignStatus::DESTINATION_CONFIRMED &&
+                applyOk;
+
+            if (isBenignDuplicateConfirm) {
+                ++routeAssignAckDuplicateCount_;
+                Serial.printf("[Mesh] ROUTE_ASSIGN_ACK duplicate confirm ignored: session=%s pole=%s epoch=%lu\n",
+                              bootSession_.sessionId,
+                              mesh::formatNodeId(ack.poleId).c_str(),
+                              static_cast<unsigned long>(ack.routeEpoch));
+                return;
+            }
+            const bool isStaleOrTimedOut =
+                (ack.routeEpoch == 0) ||
+                (hasRec && (ack.routeEpoch < rec.routeEpoch ||
+                            rec.routeAssignStatus == RouteAssignStatus::TIMED_OUT));
+            if (isStaleOrTimedOut) {
+                ++routeAssignAckStaleCount_;
+            } else {
+                ++routeAssignAckMismatchExtraCount_;
+            }
+            if (cmdMutex_) {
+                xSemaphoreTake(cmdMutex_, portMAX_DELAY);
+                GatewayPoleRouteDiag& d = findOrAddPoleRouteDiagLocked(ack.poleId);
+                ++d.ackMismatchCount;
+                std::snprintf(d.lastResult, sizeof(d.lastResult),
+                              isStaleOrTimedOut ? "ACK_STALE_OR_TIMEDOUT" : "ACK_MISMATCH");
+                xSemaphoreGive(cmdMutex_);
+            }
+            Serial.printf("[Mesh] ROUTE_ASSIGN_ACK %s: session=%s pole=%s rx_epoch=%lu rec_epoch=%lu (no active txn; ignored)\n",
+                          isStaleOrTimedOut ? "STALE_OR_TIMEDOUT" : "MISMATCH",
+                          bootSession_.sessionId,
+                          mesh::formatNodeId(ack.poleId).c_str(),
+                          static_cast<unsigned long>(ack.routeEpoch),
+                          static_cast<unsigned long>(hasRec ? rec.routeEpoch : 0));
+            return;
+        }
+
+        if (applyOk &&
+            confirmedEntry.expectedRegState != 0xFF &&
+            ack.appliedRegState != confirmedEntry.expectedRegState) {
+            ++routeAssignAckMismatchExtraCount_;
+            if (cmdMutex_) {
+                xSemaphoreTake(cmdMutex_, portMAX_DELAY);
+                GatewayPoleRouteDiag& d = findOrAddPoleRouteDiagLocked(ack.poleId);
+                ++d.ackMismatchCount;
+                std::snprintf(d.lastResult, sizeof(d.lastResult), "ACK_STATE_MISMATCH");
+                xSemaphoreGive(cmdMutex_);
+            }
+            Serial.printf("[Mesh] ROUTE_ASSIGN_ACK STATE_MISMATCH: session=%s pole=%s rx_state=%u expected_state=%u epoch=%lu (rejected)\n",
+                          bootSession_.sessionId,
+                          mesh::formatNodeId(ack.poleId).c_str(),
+                          static_cast<unsigned>(ack.appliedRegState),
+                          static_cast<unsigned>(confirmedEntry.expectedRegState),
+                          static_cast<unsigned long>(ack.routeEpoch));
+            return;
+        }
+
+        if (applyOk) {
+            std::vector<uint64_t> routeHops;
+            registry_.computeRouteTo(ack.poleId, routeHops);
+            const uint64_t confirmedParent =
+                (hasRec && rec.state == PoleRegState::DELETED) ? rec.parentId : ack.appliedParentId;
+            registry_.confirmRouteAssign(ack.poleId,
+                                         ack.routeEpoch,
+                                         nowMs,
+                                         hasRec ? rec.routeAssignTxAttempts : 1,
+                                         ack.appliedRegState,
+                                         confirmedParent,
+                                         routeHops,
+                                         true);
+            if (noticeMutex_) {
+                xSemaphoreTake(noticeMutex_, portMAX_DELAY);
+                noticeBuffer_.cancelRouteTimeoutsForPole(ack.poleId, ack.routeEpoch);
+                xSemaphoreGive(noticeMutex_);
+            }
+            if (cmdMutex_) {
+                xSemaphoreTake(cmdMutex_, portMAX_DELAY);
+                GatewayPoleRouteDiag& d = findOrAddPoleRouteDiagLocked(ack.poleId);
+                std::snprintf(d.lastResult, sizeof(d.lastResult), "CONFIRMED");
+                xSemaphoreGive(cmdMutex_);
+            }
+        } else {
+            registry_.setRouteAssignCooldown(
+                ack.poleId, nowMs + PendingRouteAssignQueue::kUnresolvedCooldownMs, true);
+            registry_.updateRouteAssignLifecycle(
+                ack.poleId,
+                RouteAssignStatus::BUILD_FAILED,
+                ack.routeEpoch,
+                nowMs,
+                hasRec ? rec.routeAssignTxAttempts : 1,
+                "POLE_REJECTED_ROUTE_ASSIGN",
+                true,
+                true);
+            if (cmdMutex_) {
+                xSemaphoreTake(cmdMutex_, portMAX_DELAY);
+                GatewayPoleRouteDiag& d = findOrAddPoleRouteDiagLocked(ack.poleId);
+                std::snprintf(d.lastResult, sizeof(d.lastResult), "REJECTED");
+                xSemaphoreGive(cmdMutex_);
+            }
+        }
+
+        Serial.printf("[Mesh] ROUTE_ASSIGN_ACK rx: session=%s pole=%s state=%u parent=%s hops=%u epoch=%lu apply=%s\n",
+                      bootSession_.sessionId,
                       mesh::formatNodeId(ack.poleId).c_str(),
                       static_cast<unsigned>(ack.appliedRegState),
                       mesh::formatNodeId(ack.appliedParentId).c_str(),
                       static_cast<unsigned>(ack.hopCount),
                       static_cast<unsigned long>(ack.routeEpoch),
                       applyOk ? "CONFIRMED" : "REJECTED");
-        if (hasRec && (wasUnresolved || confirmedByTracker)) {
+        const bool shouldNotify =
+            hasRec && (confirmRes == RouteAckConfirmResult::CONFIRMED && confirmedEntry.trackNotice);
+        if (shouldNotify) {
             emitRouteAssignNotice(rec,
                                   applyOk ? RouteAssignStatus::DESTINATION_CONFIRMED : RouteAssignStatus::BUILD_FAILED,
                                   ack.appliedRegState,
                                   ack.appliedParentId,
                                   ack.hopCount,
                                   ack.routeEpoch,
-                                  applyOk ? "Destination Pole confirmed route/state assignment"
-                                          : "Destination Pole rejected route/state payload");
+                                  applyOk ? "CONFIRMED: Destination Pole acknowledged route/state assignment"
+                                          : "REJECTED: Destination Pole rejected route/state payload");
         }
         return;
     }
@@ -1338,6 +1880,7 @@ void GatewayMesh::handleIncomingPacket(const mesh::MeshPacket& pkt, int rxRssi, 
     if (pkt.msgType == mesh::MeshMsgType::RELAY_ACK) {
         if (pkt.finalDestId != mesh::kGatewayNodeId || pkt.originId <= mesh::kGatewayNodeId) {
             ++ackAuthFailCount_;
+            ++authFailCount_;
             const uint32_t nowMs = millis();
             if (lastAckAuthFailLogMs_ == 0 || (nowMs - lastAckAuthFailLogMs_ >= 5000UL)) {
                 lastAckAuthFailLogMs_ = nowMs;
@@ -1355,6 +1898,7 @@ void GatewayMesh::handleIncomingPacket(const mesh::MeshPacket& pkt, int rxRssi, 
                                  pkt.finalDestId,
                                  ack)) {
             ++ackAuthFailCount_;
+            ++authFailCount_;
             const char* reason = codec_.isKeyConfigured()
                 ? "AES_GCM_AUTH_FAILED"
                 : (!configStore_.get().hasMeshKey()
@@ -1383,6 +1927,7 @@ void GatewayMesh::handleIncomingPacket(const mesh::MeshPacket& pkt, int rxRssi, 
         // Originator identity must match authenticated payload poleId
         if (ack.poleId != pkt.originId) {
             ++ackAuthFailCount_;
+            ++authFailCount_;
             xSemaphoreTake(cmdMutex_, portMAX_DELAY);
             GatewayPoleCmdDiag& d = findOrAddPoleDiagLocked(pkt.originId);
             ++d.ackAuthFailCount;
@@ -1439,7 +1984,8 @@ void GatewayMesh::handleIncomingPacket(const mesh::MeshPacket& pkt, int rxRssi, 
                 : ((updated.status == CommandStatus::CONFIRMED_OFF)
                        ? "CONFIRMED_OFF"
                        : execName);
-            Serial.printf("[Mesh] RELAY_ACK rx=1 pole=%s origin=%s pkt_id=%lu cmd=#%lu seq=%lu hops=%u auth=OK pole_match=OK cmd_match=OK seq_match=OK exec=%s relay=%u readback=%u result=%s\n",
+            Serial.printf("[Mesh] RELAY_ACK rx=1 session=%s pole=%s origin=%s pkt_id=%lu cmd=#%lu seq=%lu hops=%u auth=OK pole_match=OK cmd_match=OK seq_match=OK exec=%s relay=%u readback=%u result=%s\n",
+                          bootSession_.sessionId,
                           mesh::formatNodeId(ack.poleId).c_str(),
                           mesh::formatNodeId(pkt.originId).c_str(),
                           static_cast<unsigned long>(pkt.packetId),
@@ -1627,6 +2173,7 @@ void GatewayMesh::handleIncomingPacket(const mesh::MeshPacket& pkt, int rxRssi, 
         security::ScheduleAckPlain ack;
         if (!codec_.openScheduleAck(pkt.payload, pkt.payloadLen, pkt.originId, pkt.finalDestId, ack) ||
             ack.poleId != pkt.originId) {
+            ++authFailCount_;
             return;
         }
         MeshAdminNotice n;
@@ -1649,6 +2196,7 @@ void GatewayMesh::handleIncomingPacket(const mesh::MeshPacket& pkt, int rxRssi, 
         if (!ota::openOtaStatus(codec_, pkt.payload, pkt.payloadLen,
                                 pkt.originId, pkt.finalDestId, st) ||
             st.poleId != pkt.originId) {
+            ++authFailCount_;
             return;
         }
         std::string eventMsg;
@@ -1709,7 +2257,8 @@ void GatewayMesh::poll() {
         std::snprintf(d.lastRetrySched, sizeof(d.lastRetrySched), "EXHAUSTED_TIMEOUT");
         std::snprintf(d.lastFinalResult, sizeof(d.lastFinalResult), "TIMEOUT");
         xSemaphoreGive(cmdMutex_);
-        Serial.printf("[Mesh] RELAY_CMD retry_sched=EXHAUSTED_TIMEOUT: cmd=#%lu seq=%lu pole=%s attempts=%u/%u hops=%u result=TIMEOUT\n",
+        Serial.printf("[Mesh] RELAY_CMD retry_sched=EXHAUSTED_TIMEOUT: session=%s cmd=#%lu seq=%lu pole=%s attempts=%u/%u hops=%u result=TIMEOUT\n",
+                      bootSession_.sessionId,
                       static_cast<unsigned long>(t.commandId),
                       static_cast<unsigned long>(t.seq),
                       mesh::formatNodeId(t.targetPoleId).c_str(),
@@ -1755,6 +2304,9 @@ void GatewayMesh::poll() {
     constexpr size_t kMaxRxFramesPerPoll = 8;
     LoraRxFrame frame;
     for (size_t rxIter = 0; rxIter < kMaxRxFramesPerPoll && radio_.receiveFrame(frame); ++rxIter) {
+        hasLastRxPacket_ = true;
+        lastRxRssi_      = frame.rssi;
+        lastRxSnrDb_     = frame.snr;
         mesh::MeshPacket pkt;
         mesh::PacketDecodeDetail detail{};
         if (mesh::decodePacketDetailed(frame.data, frame.len, pkt, &detail)) {
@@ -1763,8 +2315,24 @@ void GatewayMesh::poll() {
             handleIncomingPacket(pkt, frame.rssi, frame.snr);
         } else {
             ++packetDecodeFailCount_;
-            if (detail.status == mesh::PacketDecodeStatus::WRONG_PROTOCOL_VERSION) {
-                ++wrongProtocolVersionCount_;
+            switch (detail.status) {
+                case mesh::PacketDecodeStatus::WRONG_PROTOCOL_VERSION:
+                    ++wrongProtocolVersionCount_;
+                    break;
+                case mesh::PacketDecodeStatus::NULL_OR_ZERO_LEN:
+                case mesh::PacketDecodeStatus::TOO_SHORT:
+                case mesh::PacketDecodeStatus::TOO_LONG:
+                case mesh::PacketDecodeStatus::WRONG_PAYLOAD_LEN:
+                    ++invalidPacketLenCount_;
+                    break;
+                case mesh::PacketDecodeStatus::INVALID_MAGIC:
+                    ++decodeInvalidMagicCount_;
+                    break;
+                case mesh::PacketDecodeStatus::CRC16_FAIL:
+                    ++decodeCrc16FailCount_;
+                    break;
+                default:
+                    break;
             }
             const uint32_t decFailMs = millis();
             if (lastRxDecodeFailLogMs_ == 0 || (decFailMs - lastRxDecodeFailLogMs_ >= 5000UL)) {
