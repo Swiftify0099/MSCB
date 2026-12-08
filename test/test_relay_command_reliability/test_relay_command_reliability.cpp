@@ -660,7 +660,7 @@ void test_gateway_bounded_retry_supersession_and_airtime_timeouts() {
     pole::PoleMeshNode p1(kPole1Id);
     p1.setNonceStore(&p1Nonce);
     TEST_ASSERT_TRUE(p1.provisionNewMeshKeyHex(kSharedKeyHex, 1));
-    p1.relay().setConfig(26, pole::RelayPolarity::ACTIVE_LOW);
+    p1.relay().setConfig(26, pole::RelayPolarity::ACTIVE_HIGH);
     TEST_ASSERT_TRUE(p1.relay().begin());
     attachDirectToGateway(p1, 1000);
     mesh::MeshPacket discard;
@@ -721,7 +721,7 @@ void test_gateway_bounded_retry_supersession_and_airtime_timeouts() {
 
     p1.onReceivePacket(pkt2, -62, 9.0f, tRetryPop + 20);
     TEST_ASSERT_EQUAL_UINT32(1, p1.relayExecSuccessCount());
-    TEST_ASSERT_EQUAL_UINT8(0, p1.relay().readbackLevel()); // ACTIVE_LOW ON -> LOW
+    TEST_ASSERT_EQUAL_UINT8(1, p1.relay().readbackLevel()); // ACTIVE_HIGH ON -> HIGH
     mesh::MeshPacket lostAck;
     TEST_ASSERT_TRUE(popFirstMsgType(p1, mesh::MeshMsgType::RELAY_ACK, lostAck)); // Drop this ACK!
 
@@ -792,7 +792,7 @@ void test_gateway_bounded_retry_supersession_and_airtime_timeouts() {
     // Late valid ACK arrives for timed-out command -> completes cleanly
     security::RelayAckPlain lateAck{kPole1Id, rec.commandId, rec.seq,
                                     static_cast<uint8_t>(security::AckExecStatus::OK),
-                                    static_cast<uint8_t>(security::RelayOutputState::ON), 0, 1};
+                                    static_cast<uint8_t>(security::RelayOutputState::ON), 1, 1};
     TEST_ASSERT_TRUE(cmdMgr.onAckReceived(lateAck, simT + 100, updated, outcome));
     TEST_ASSERT_EQUAL_UINT8(static_cast<uint8_t>(CommandStatus::CONFIRMED_ON), static_cast<uint8_t>(updated.status));
 }

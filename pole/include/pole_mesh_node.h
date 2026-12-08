@@ -141,13 +141,15 @@ using PoleDiagCallback = void (*)(PoleDiagEvent ev,
 
 class PoleMeshNode {
 public:
-    static constexpr size_t  kMaxTrackedChildren         = 16;
-    static constexpr size_t  kMaxTxQueueSize             = 32;
-    static constexpr size_t  kMaxPendingRelayAckQueue    = 4;
-    static constexpr uint8_t kMaxPendingRelayAckRetries  = 16;
-    static constexpr size_t  kMaxPendingRouteAckQueue    = 4;
-    static constexpr uint8_t kMaxPendingRouteAckRetries  = 6;
-    static constexpr uint8_t kMaxConsecutiveHighPrioTx   = 4;
+    static constexpr size_t   kMaxTrackedChildren         = 16;
+    static constexpr size_t   kMaxTxQueueSize             = 32;
+    static constexpr size_t   kMaxPendingRelayAckQueue    = 4;
+    static constexpr uint8_t  kMaxPendingRelayAckRetries  = 16;
+    static constexpr size_t   kMaxPendingRouteAckQueue    = 4;
+    static constexpr uint8_t  kMaxPendingRouteAckRetries  = 6;
+    static constexpr uint8_t  kMaxConsecutiveHighPrioTx   = 4;
+    static constexpr uint8_t  kMaxHeartbeatTxRetries      = 2;
+    static constexpr uint32_t kHeartbeatTxRetryBaseMs     = 1500;
 
     explicit PoleMeshNode(uint64_t selfId, PoleMeshConfig cfg = PoleMeshConfig{});
 
@@ -238,7 +240,14 @@ public:
     uint32_t forwardedCount() const { return forwardedCount_; }
     uint32_t pongSentCount() const { return pongSentCount_; }
     uint32_t ackSentCount() const { return ackSentCount_; }
-    uint32_t heartbeatSentCount() const { return heartbeatSentCount_; }
+    uint32_t heartbeatSentCount() const { return heartbeatTxCompletedCount_; }
+    uint32_t heartbeatQueuedCount() const { return heartbeatQueuedCount_; }
+    uint32_t heartbeatTxCompletedCount() const { return heartbeatTxCompletedCount_; }
+    uint32_t heartbeatTxFailCount() const { return heartbeatTxFailCount_; }
+    uint32_t heartbeatRetryCount() const { return heartbeatRetryCount_; }
+    bool lastHeartbeatTxOk() const { return lastHeartbeatTxOk_; }
+    bool hasPendingHeartbeatRetry() const { return heartbeatRetryPending_; }
+    const char* lastHeartbeatTxResult() const { return lastHeartbeatTxResult_; }
     uint32_t securityRejectCount() const { return securityRejectCount_; }
     uint32_t staleSeqRejectCount() const { return staleSeqRejectCount_; }
     uint32_t txQueueDropCount() const { return txQueueDropCount_; }
@@ -413,8 +422,16 @@ private:
 
     uint32_t forwardedCount_     = 0;
     uint32_t pongSentCount_      = 0;
-    uint32_t ackSentCount_       = 0;
-    uint32_t heartbeatSentCount_ = 0;
+    uint32_t ackSentCount_             = 0;
+    uint32_t heartbeatQueuedCount_     = 0;
+    uint32_t heartbeatTxCompletedCount_ = 0;
+    uint32_t heartbeatTxFailCount_     = 0;
+    uint32_t heartbeatRetryCount_      = 0;
+    bool     heartbeatRetryPending_    = false;
+    uint8_t  heartbeatRetryAttempts_   = 0;
+    uint32_t heartbeatNextRetryAtMs_   = 0;
+    bool     lastHeartbeatTxOk_        = false;
+    char     lastHeartbeatTxResult_[32] = "NONE";
     uint32_t securityRejectCount_ = 0;
     uint32_t staleSeqRejectCount_ = 0;
     uint32_t txQueueDropCount_    = 0;
@@ -566,6 +583,7 @@ private:
     void recordPoppedRouteAckRetryCount(uint64_t originId, uint32_t packetId, uint8_t retryCount);
     uint8_t consumePoppedRouteAckRetryCount(uint64_t originId, uint32_t packetId);
     static uint32_t calculateRouteAckRetryBackoffMs(uint8_t retryCount);
+    static uint32_t calculateHeartbeatRetryBackoffMs(uint8_t retryCount);
     bool retainRouteAckForRetry(const mesh::MeshPacket& pkt,
                                 uint32_t routeEpoch,
                                 bool needsFreshPacketId,

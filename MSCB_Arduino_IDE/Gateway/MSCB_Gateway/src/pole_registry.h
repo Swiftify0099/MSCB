@@ -47,6 +47,14 @@ enum class RouteAssignStatus : uint8_t {
     BUILD_FAILED
 };
 
+enum class PoleRouteOrigin : uint8_t {
+    TOPOLOGY = 0,
+    NEW_REGISTER = 1,
+    RESTORE = 2,
+    REREGISTER = 3,
+    DELETE = 4
+};
+
 struct CandidateParentInfo {
     uint64_t nodeId    = 0;
     uint8_t  hopCount  = 0xFF;
@@ -152,6 +160,7 @@ struct PoleRecord {
     uint8_t           routeAssignTxAttempts        = 0;
     std::string       routeAssignLastFailure       = "NONE";
     bool              pendingRouteAssignUnresolved = false;
+    PoleRouteOrigin   routeAssignOrigin            = PoleRouteOrigin::TOPOLOGY;
 
     // Last destination-confirmed route snapshot (used to suppress redundant periodic ROUTE_ASSIGNs)
     uint8_t               confirmedRegState            = 0xFF;
@@ -237,6 +246,8 @@ public:
                                 uint32_t cooldownUntilMs,
                                 bool incrementRecoveryCycle = false);
     static const char* routeAssignStatusToString(RouteAssignStatus st);
+    static bool isOperationalForRelay(const PoleRecord& rec, std::string* outReason = nullptr);
+    bool canOperateRelay(uint64_t poleId, std::string* outReason = nullptr) const;
 
     // Validates whether setting parent of `poleId` to `candidateParentId` is loop-free
     bool wouldCreateCycle(uint64_t poleId, uint64_t candidateParentId) const;

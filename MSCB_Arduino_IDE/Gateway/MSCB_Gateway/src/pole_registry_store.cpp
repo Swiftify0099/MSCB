@@ -220,6 +220,7 @@ bool PoleRegistryStore::loadFromFlash() {
         rec.routeEpoch                   = obj["ra_ep"] | 0;
         rec.routeAssignLastFailure       = obj["ra_err"] | "NONE";
         rec.pendingRouteAssignUnresolved = obj["ra_unres"] | false;
+        rec.routeAssignOrigin            = static_cast<PoleRouteOrigin>(obj["ra_orig"] | 0);
         rec.confirmedRegState            = static_cast<uint8_t>(obj["ra_cst"] | 0xFF);
         if (obj.containsKey("ra_cpar")) {
             const char* cpStr = obj["ra_cpar"] | "";
@@ -317,6 +318,7 @@ bool PoleRegistryStore::saveToFlashLocked() {
         obj["ra_ep"]  = r.routeEpoch;
         obj["ra_err"] = r.routeAssignLastFailure.c_str();
         obj["ra_unres"] = r.pendingRouteAssignUnresolved;
+        obj["ra_orig"] = static_cast<uint8_t>(r.routeAssignOrigin);
         obj["ra_cst"] = r.confirmedRegState;
         if (r.confirmedParentId != 0) {
             obj["ra_cpar"] = mesh::formatNodeId(r.confirmedParentId).c_str();
@@ -627,6 +629,29 @@ bool PoleRegistryStore::onHeartbeat(const mesh::HeartbeatPayload& hb,
     }
     xSemaphoreGive(mutex_);
     return updated;
+}
+
+bool PoleRegistryStore::onVerifiedCommunication(uint64_t poleId,
+                                                uint32_t nowMs,
+                                                uint32_t nowEpochSec,
+                                                OfflineMonitor& monitor,
+                                                bool& outEmitRecovery,
+                                                HealthAlertEvent& outRecoveryAlert) {
+    xSemaphoreTake(mutex_, portMAX_DELAY);
+    outEmitRecovery = false;
+    PoleRecord* rec = registry_.findMutable(poleId);
+    const bool active = (rec != nullptr && rec->state == PoleRegState::ACTIVE);
+    if (active) {
+        rec->lastSeenMs = nowMs;
+        outEmitRecovery = monitor.onPoleCommunication(
+            registry_, poleId, nowMs, nowEpochSec, outRecoveryAlert);
+        if (outEmitRecovery && !saveToFlashLocked()) {
+            Serial.printf("[Registry] ERROR: Failed to persist verified-comm recovery for %s to LittleFS.\n",
+                          mesh::formatNodeId(poleId).c_str());
+        }
+    }
+    xSemaphoreGive(mutex_);
+    return active;
 }
 
 std::vector<HealthAlertEvent> PoleRegistryStore::evaluateOffline(OfflineMonitor& monitor,

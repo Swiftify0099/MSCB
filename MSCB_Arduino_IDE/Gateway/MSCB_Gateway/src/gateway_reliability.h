@@ -345,11 +345,13 @@ struct MeshAdminNotice {
     uint32_t rttMs      = 0;
 
     // Phase 3 command feedback
-    uint32_t commandId  = 0;
-    uint32_t seq        = 0;
-    CommandStatus cmdStatus = CommandStatus::QUEUED;
-    uint8_t actualRelayState = 2;
-    uint8_t gpioReadback = 0xFF;
+    uint32_t commandId        = 0;
+    uint32_t seq              = 0;
+    CommandStatus cmdStatus   = CommandStatus::QUEUED;
+    uint8_t actualRelayState  = 2;
+    uint8_t gpioReadback      = 0xFF;
+    uint8_t requestedAction   = 0xFF; // 0=OFF, 1=ON, 0xFF=unspecified
+    uint8_t execStatus        = 0xFF; // Raw security::AckExecStatus, 0xFF=N/A
 
     // Phase 4 health & schedule feedback
     uint32_t lastCommEpochSec      = 0;
@@ -363,16 +365,21 @@ struct MeshAdminNotice {
     uint8_t  schedOffHour          = 0;
     uint8_t  schedOffMinute        = 0;
     RouteAssignStatus routeAssignStatus = RouteAssignStatus::NONE;
-    uint8_t  appliedRegState       = 0;
-    uint32_t enqueuedAtMs          = 0;
+    uint8_t  appliedRegState            = 0;
+    bool     isReregistration           = false;
+    uint32_t enqueuedAtMs               = 0;
     char detail[96]{};
 };
 
+std::string formatConciseRelayResultText(const std::string& poleDisplayName,
+                                         const MeshAdminNotice& notice);
+
 /**
  * @brief Priority-ordered, coalescing cross-core mailbox for MeshAdminNotice.
- *        - Priority 2 (commands, pending/deleted/offline/recovery alerts) always
- *          pops before Priority 3 (route assignment background notices).
- *        - Coalesces repeated ROUTE_ASSIGN_RESULT notices per Pole.
+ *        - Priority 1 (terminal RELAY ACK/TIMEOUT results) always pops first.
+ *        - Priority 2 (pending/deleted/offline/recovery alerts) pops before Priority 3.
+ *        - Priority 3 (route assignment background notices).
+ *        - Coalesces repeated ROUTE_ASSIGN_RESULT notices per Pole and deduplicates terminal commands.
  *        - Valid DESTINATION_CONFIRMED cancels queued timeout/failure notices.
  */
 class PriorityMeshNoticeBuffer {
@@ -385,6 +392,7 @@ public:
     void clear();
 
     size_t size() const { return items_.size(); }
+    size_t priority1Count() const;
     size_t priority2Count() const;
     size_t priority3Count() const;
     uint32_t pushedCount() const { return pushedCount_; }
@@ -411,10 +419,12 @@ struct OutboundActionNotice {
 
 struct TelegramDispatchBudget {
     uint8_t  maxPriority1PerStep    = 6;
+    uint8_t  maxTerminalCmdPerStep  = 8;
     uint8_t  maxPriority2PerStep    = 2;
     uint8_t  maxPriority3PerStep    = 1;
     uint32_t p1TimeBudgetMs         = 2000;
     uint32_t backgroundTimeBudgetMs = 1500;
+    uint8_t  maxTerminalCmdRetries  = 5;
     uint8_t  maxNonCriticalRetries  = 5;
     uint8_t  maxActionNoticeRetries = 3;
 };
@@ -422,14 +432,17 @@ struct TelegramDispatchBudget {
 /**
  * @brief Priority-based Telegram outbound scheduler shared by TelegramService
  *        and unit tests. Separates immediate user action replies (P1) and
- *        important results (P2) from background route status notices (P3),
- *        with bounded per-step dispatch, coalescing, timeout cancellation,
- *        bounded retry backoff, and queue/latency telemetry.
+ *        dedicated terminal Relay command results (CMD_ACK_RESULT / CMD_TIMEOUT_RESULT)
+ *        from important alerts (P2) and background route status notices (P3),
+ *        with bounded per-step dispatch, deduplication, coalescing, timeout cancellation,
+ *        short bounded retry backoff for terminal command results, and telemetry.
  */
 class TelegramDispatchController {
 public:
-    static constexpr size_t kMaxP1Capacity    = 24;
-    static constexpr size_t kMaxP2P3Capacity  = 32;
+    static constexpr size_t kMaxP1Capacity           = 24;
+    static constexpr size_t kMaxTerminalCmdCapacity  = 32;
+    static constexpr size_t kMaxP2P3Capacity         = 32;
+    static constexpr size_t kMaxTerminalDedupHistory = 32;
 
     struct QueuedMeshItem {
         MeshAdminNotice notice{};
@@ -439,12 +452,14 @@ public:
     };
 
     void enqueueActionReply(const OutboundActionNotice& reply);
+    bool enqueueMeshNoticeChecked(const MeshAdminNotice& notice, uint32_t nowMs);
     void enqueueMeshNotice(const MeshAdminNotice& notice, uint32_t nowMs);
     size_t cancelRouteTimeoutsForPole(uint64_t poleId, uint32_t confirmedEpoch = 0);
 
     bool popNextPriority1(uint32_t nowMs, OutboundActionNotice& outReply);
     void requeuePriority1Failure(const OutboundActionNotice& reply, uint32_t nowMs, uint8_t maxRetries = 3);
 
+    bool popNextTerminalCommandResult(uint32_t nowMs, QueuedMeshItem& outItem);
     bool popNextDueMeshNotice(NoticePriority targetPriority,
                               uint32_t nowMs,
                               QueuedMeshItem& outItem);
@@ -457,9 +472,10 @@ public:
     void clear();
 
     size_t p1Depth() const { return p1Queue_.size(); }
+    size_t terminalCmdDepth() const { return terminalCmdQueue_.size(); }
     size_t p2Depth() const;
     size_t p3Depth() const;
-    size_t totalDepth() const { return p1Queue_.size() + meshQueue_.size(); }
+    size_t totalDepth() const { return p1Queue_.size() + terminalCmdQueue_.size() + meshQueue_.size(); }
     uint32_t droppedCount() const { return droppedCount_; }
     uint32_t coalescedCount() const { return coalescedCount_; }
     uint32_t cancelledCount() const { return cancelledCount_; }
@@ -468,11 +484,24 @@ public:
     uint32_t lastLatencyMs() const { return lastLatencyMs_; }
     uint32_t maxLatencyMs() const { return maxLatencyMs_; }
 
+    static uint32_t terminalCmdRetryBackoffMs(uint8_t attempts);
     static uint32_t retryBackoffMs(uint8_t attempts);
 
 private:
+    struct DeliveredTerminalKey {
+        uint64_t       poleId    = 0;
+        uint32_t       commandId = 0;
+        uint32_t       seq       = 0;
+        MeshNoticeType type      = MeshNoticeType::NONE;
+    };
+
+    bool wasTerminalCmdAlreadyDelivered(const MeshAdminNotice& notice) const;
+    void recordTerminalCmdDelivered(const MeshAdminNotice& notice);
+
     std::vector<OutboundActionNotice> p1Queue_;
+    std::vector<QueuedMeshItem>       terminalCmdQueue_;
     std::vector<QueuedMeshItem>       meshQueue_;
+    std::vector<DeliveredTerminalKey> recentTerminalDelivered_;
     uint32_t droppedCount_      = 0;
     uint32_t coalescedCount_    = 0;
     uint32_t cancelledCount_    = 0;

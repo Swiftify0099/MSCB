@@ -538,11 +538,22 @@ RouterOutput TelegramRouter::buildActiveDetail(uint64_t poleId,
                   static_cast<unsigned>(rec->schedule.offHour),
                   static_cast<unsigned>(rec->schedule.offMinute));
 
+    char routeStr[96];
+    if (PoleRegistry::isOperationalForRelay(*rec)) {
+        std::snprintf(routeStr, sizeof(routeStr), "Confirmed ACTIVE by destination Pole");
+    } else {
+        std::snprintf(routeStr,
+                      sizeof(routeStr),
+                      "Gateway Saved ONLY (%s; awaiting ROUTE_ASSIGN_ACK)",
+                      PoleRegistry::routeAssignStatusToString(rec->routeAssignStatus));
+    }
+
     char buf[2048];
     std::snprintf(buf, sizeof(buf),
                   "Pole Monitoring & Control: %s\n"
                   "Pole ID: %s\n"
                   "Status: %s\n"
+                  "Route State: %s\n"
                   "Location: %s\n"
                   "Connection: %s (%u hop%s)\n"
                   "Parent Pole: %s\n"
@@ -558,6 +569,7 @@ RouterOutput TelegramRouter::buildActiveDetail(uint64_t poleId,
                   rec->name.c_str(),
                   mesh::formatNodeId(rec->poleId).c_str(),
                   onlineStr,
+                  routeStr,
                   rec->location.c_str(),
                   isDirect ? "Direct" : "Indirect",
                   static_cast<unsigned>(rec->hopCount),
@@ -937,22 +949,31 @@ RouterOutput TelegramRouter::buildParentSelector(size_t page, const RouterInputC
 RouterOutput TelegramRouter::buildRegistrationConfirm(const RouterInputContext& ctx) const {
     RouterOutput out;
     out.shouldReply = true;
-    char buf[384];
+    char buf[512];
+    const char* title = stagedIsReregister_
+        ? "Step 4/4: Confirm Deleted Pole Re-registration"
+        : "Step 4/4: Confirm New Pole Registration";
+    const char* prompt = stagedIsReregister_
+        ? "Save re-registration in Gateway Registry and send ROUTE_ASSIGN? (Operational after destination ROUTE_ASSIGN_ACK.)"
+        : "Save in Gateway Registry and send ROUTE_ASSIGN to Pole?";
+    const char* btnLabel = stagedIsReregister_ ? "Approve Re-registration" : "Approve & Activate";
     std::snprintf(buf, sizeof(buf),
-                  "Step 4/4: Confirm Pole Registration\n"
+                  "%s\n"
                   "Hardware ID: %s\n"
                   "Pole Name: %s\n"
                   "Location: %s\n"
                   "Parent: %s\n\n"
-                  "Approve to mark Active and push route?",
+                  "%s",
+                  title,
                   mesh::formatNodeId(stagedPoleId_).c_str(),
                   stagedPoleName_.c_str(),
                   stagedPoleLoc_.c_str(),
-                  describePoleLabel(ctx, stagedParentId_).c_str());
+                  describePoleLabel(ctx, stagedParentId_).c_str(),
+                  prompt);
     out.replyText = buf;
 
     const std::vector<telegram::MenuButtonItem> items = {
-        {"Approve & Activate", "pc:" + mesh::formatNodeId(stagedPoleId_)},
+        {btnLabel, "pc:" + mesh::formatNodeId(stagedPoleId_)},
         {"Cancel", "cmd:menu"}
     };
     telegram::PaginationOptions opts;
@@ -1442,16 +1463,14 @@ RouterOutput TelegramRouter::handleIncoming(const std::string& chatId,
         }
         if (text == "cmd:all_on") {
             resetInputState();
-            out.shouldReply = true;
+            out.shouldReply = false;
             out.action = RouterActionType::ALL_ON;
-            out.replyText = "Queueing ON command for All Registered Poles (queued only; awaiting destination ACK)...";
             return out;
         }
         if (text == "cmd:all_off") {
             resetInputState();
-            out.shouldReply = true;
+            out.shouldReply = false;
             out.action = RouterActionType::ALL_OFF;
-            out.replyText = "Queueing OFF command for All Registered Poles (queued only; awaiting destination ACK)...";
             return out;
         }
 
@@ -1588,8 +1607,11 @@ RouterOutput TelegramRouter::handleIncoming(const std::string& chatId,
             out.selectedParentId = stagedParentId_;
             out.poleName         = stagedPoleName_;
             out.poleLocation     = stagedPoleLoc_;
-            out.replyText = "Activating Pole '" + stagedPoleName_ + "' (" +
-                            mesh::formatNodeId(stagedPoleId_) + ")...";
+            out.replyText = std::string(stagedIsReregister_
+                                ? "Saving Deleted Pole re-registration for '"
+                                : "Saving new Pole registration for '") +
+                            stagedPoleName_ + "' (" +
+                            mesh::formatNodeId(stagedPoleId_) + ") in Gateway Registry...";
             resetInputState();
             return out;
         }
@@ -1635,34 +1657,30 @@ RouterOutput TelegramRouter::handleIncoming(const std::string& chatId,
         }
         if (text.rfind("ao:", 0) == 0 && mesh::parseNodeId(text.substr(3), poleId)) {
             resetInputState();
-            out.shouldReply = true;
+            out.shouldReply = false;
             out.action = RouterActionType::POLE_ON;
             out.targetPoleId = poleId;
-            out.replyText = "Queueing latest ON command for " + describePoleLabel(ctx, poleId) + "...";
             return out;
         }
         if (text.rfind("af:", 0) == 0 && mesh::parseNodeId(text.substr(3), poleId)) {
             resetInputState();
-            out.shouldReply = true;
+            out.shouldReply = false;
             out.action = RouterActionType::POLE_OFF;
             out.targetPoleId = poleId;
-            out.replyText = "Queueing latest OFF command for " + describePoleLabel(ctx, poleId) + "...";
             return out;
         }
         if (text.rfind("bo:", 0) == 0 && mesh::parseNodeId(text.substr(3), poleId)) {
             resetInputState();
-            out.shouldReply = true;
+            out.shouldReply = false;
             out.action = RouterActionType::BRANCH_ON;
             out.targetPoleId = poleId;
-            out.replyText = "Queueing latest ON command for all Poles under " + describePoleLabel(ctx, poleId) + "...";
             return out;
         }
         if (text.rfind("bf:", 0) == 0 && mesh::parseNodeId(text.substr(3), poleId)) {
             resetInputState();
-            out.shouldReply = true;
+            out.shouldReply = false;
             out.action = RouterActionType::BRANCH_OFF;
             out.targetPoleId = poleId;
-            out.replyText = "Queueing latest OFF command for all Poles under " + describePoleLabel(ctx, poleId) + "...";
             return out;
         }
         if (text.rfind("ap:", 0) == 0 && mesh::parseNodeId(text.substr(3), poleId)) {

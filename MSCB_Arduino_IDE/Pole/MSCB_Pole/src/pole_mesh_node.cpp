@@ -11,9 +11,11 @@ constexpr size_t  PoleMeshNode::kMaxTrackedChildren;
 constexpr size_t  PoleMeshNode::kMaxTxQueueSize;
 constexpr size_t  PoleMeshNode::kMaxPendingRelayAckQueue;
 constexpr uint8_t PoleMeshNode::kMaxPendingRelayAckRetries;
-constexpr size_t  PoleMeshNode::kMaxPendingRouteAckQueue;
-constexpr uint8_t PoleMeshNode::kMaxPendingRouteAckRetries;
-constexpr uint8_t PoleMeshNode::kMaxConsecutiveHighPrioTx;
+constexpr size_t   PoleMeshNode::kMaxPendingRouteAckQueue;
+constexpr uint8_t  PoleMeshNode::kMaxPendingRouteAckRetries;
+constexpr uint8_t  PoleMeshNode::kMaxConsecutiveHighPrioTx;
+constexpr uint8_t  PoleMeshNode::kMaxHeartbeatTxRetries;
+constexpr uint32_t PoleMeshNode::kHeartbeatTxRetryBaseMs;
 #endif
 
 PoleMeshNode::PoleMeshNode(uint64_t selfId, PoleMeshConfig cfg)
@@ -502,10 +504,28 @@ void PoleMeshNode::enqueueHeartbeat(uint32_t nowMs) {
 
     if (mesh::encodeHeartbeat(hb, pkt.payload, sizeof(pkt.payload), pkt.payloadLen)) {
         if (enqueueTx(pkt, false)) {
-            ++heartbeatSentCount_;
+            ++heartbeatQueuedCount_;
             lastHeartbeatMs_ = nowMs;
+            std::snprintf(lastHeartbeatTxResult_, sizeof(lastHeartbeatTxResult_), "QUEUED_LOCAL_TX");
+        } else {
+            ++heartbeatTxFailCount_;
+            lastHeartbeatTxOk_ = false;
+            std::snprintf(lastHeartbeatTxResult_, sizeof(lastHeartbeatTxResult_), "QUEUE_FULL");
+            if (heartbeatRetryAttempts_ < kMaxHeartbeatTxRetries) {
+                ++heartbeatRetryAttempts_;
+                ++heartbeatRetryCount_;
+                heartbeatRetryPending_  = true;
+                heartbeatNextRetryAtMs_ = nowMs + calculateHeartbeatRetryBackoffMs(heartbeatRetryAttempts_);
+            } else {
+                heartbeatRetryPending_ = false;
+            }
         }
     }
+}
+
+uint32_t PoleMeshNode::calculateHeartbeatRetryBackoffMs(uint8_t retryCount) {
+    const uint8_t shift = (retryCount > 1) ? 1U : 0U;
+    return kHeartbeatTxRetryBaseMs << shift;
 }
 
 void PoleMeshNode::enqueueTimeSyncReq(uint32_t nowMs) {
@@ -654,9 +674,18 @@ void PoleMeshNode::tick(uint32_t nowMs) {
         }
         const bool hbStaggerOk = (cfg_.txStaggerMs == 0) || !hasHeartbeatWindowGate_ ||
                                  (static_cast<int32_t>(nowMs - heartbeatNotBeforeMs_) >= 0);
+        const bool hbPeriodicDue =
+            (lastHeartbeatMs_ == 0 || (nowMs - lastHeartbeatMs_ >= cfg_.heartbeatIntervalMs));
+        const bool hbRetryDue =
+            heartbeatRetryPending_ &&
+            (static_cast<int32_t>(nowMs - heartbeatNextRetryAtMs_) >= 0);
         if (hbStaggerOk && regState_ == mesh::RegStateWire::ACTIVE &&
-            (lastHeartbeatMs_ == 0 || (nowMs - lastHeartbeatMs_ >= cfg_.heartbeatIntervalMs))) {
+            (hbPeriodicDue || hbRetryDue)) {
             hasHeartbeatWindowGate_ = false;
+            if (hbPeriodicDue) {
+                heartbeatRetryAttempts_ = 0;
+            }
+            heartbeatRetryPending_ = false;
             enqueueHeartbeat(nowMs);
         }
         const uint32_t syncPeriod = timeValid_ ? cfg_.timeSyncIntervalMs : cfg_.timeSyncRetryMs;
@@ -753,6 +782,8 @@ void PoleMeshNode::reportTxPacketStarted(const mesh::MeshPacket& pkt, uint32_t n
     } else if (pkt.msgType == mesh::MeshMsgType::ROUTE_ASSIGN_ACK && pkt.originId == selfId_) {
         ++routeAssignAckTxStartedCount_;
         std::snprintf(lastRouteAssignAckTxResult_, sizeof(lastRouteAssignAckTxResult_), "TX_STARTED");
+    } else if (pkt.msgType == mesh::MeshMsgType::HEARTBEAT && pkt.originId == selfId_) {
+        std::snprintf(lastHeartbeatTxResult_, sizeof(lastHeartbeatTxResult_), "TX_STARTED");
     }
 }
 
@@ -888,6 +919,27 @@ void PoleMeshNode::reportTxPacketCompleted(const mesh::MeshPacket& pkt, bool ok,
             std::snprintf(lastDiscoveryTxResult_, sizeof(lastDiscoveryTxResult_), "TX_FAIL");
             discoveryPending_      = true;
             discoveryRetryPending_ = true;
+        }
+    }
+    if (pkt.msgType == mesh::MeshMsgType::HEARTBEAT &&
+        pkt.originId == selfId_) {
+        lastHeartbeatTxOk_ = ok;
+        if (ok) {
+            ++heartbeatTxCompletedCount_;
+            heartbeatRetryPending_  = false;
+            heartbeatRetryAttempts_ = 0;
+            std::snprintf(lastHeartbeatTxResult_, sizeof(lastHeartbeatTxResult_), "TX_DONE_GW_UNCONFIRMED");
+        } else {
+            ++heartbeatTxFailCount_;
+            std::snprintf(lastHeartbeatTxResult_, sizeof(lastHeartbeatTxResult_), "TX_FAIL");
+            if (heartbeatRetryAttempts_ < kMaxHeartbeatTxRetries) {
+                ++heartbeatRetryAttempts_;
+                ++heartbeatRetryCount_;
+                heartbeatRetryPending_  = true;
+                heartbeatNextRetryAtMs_ = nowMs + calculateHeartbeatRetryBackoffMs(heartbeatRetryAttempts_);
+            } else {
+                heartbeatRetryPending_ = false;
+            }
         }
     }
     if (!ok && selection_.hasParent && pkt.nextHopId == selection_.primaryParentId) {

@@ -444,6 +444,18 @@ bool GatewayMesh::buildRouteAssignPacket(uint64_t poleId, uint32_t routeEpoch, m
     return mesh::wrapRouteEnvelope(route, inner, innerLen, outPkt.payload, sizeof(outPkt.payload), outPkt.payloadLen);
 }
 
+void GatewayMesh::emitRecoveryAlertNotice(const HealthAlertEvent& recEv) {
+    MeshAdminNotice n;
+    n.type               = MeshNoticeType::POLE_RECOVERY_ALERT;
+    n.poleId             = recEv.poleId;
+    n.parentId           = recEv.parentId;
+    n.hopCount           = recEv.hopCount;
+    n.linkScore          = recEv.linkScore;
+    n.lastCommEpochSec   = recEv.lastCommEpochSec;
+    n.offlineDurationSec = recEv.offlineDurationSec;
+    enqueueNotice(n);
+}
+
 void GatewayMesh::emitRouteAssignNotice(const PoleRecord& rec,
                                         RouteAssignStatus status,
                                         uint8_t appliedRegState,
@@ -469,6 +481,7 @@ void GatewayMesh::emitRouteAssignNotice(const PoleRecord& rec,
     n.seq               = routeEpoch;
     n.routeAssignStatus = status;
     n.appliedRegState   = appliedRegState;
+    n.isReregistration  = (rec.routeAssignOrigin == PoleRouteOrigin::REREGISTER);
     n.enqueuedAtMs      = millis();
     std::snprintf(n.detail, sizeof(n.detail), "%s", (detail && detail[0] != '\0') ? detail : "NONE");
     enqueueNotice(n);
@@ -649,6 +662,16 @@ bool GatewayMesh::initiateRouteAssign(uint64_t poleId,
             : "Local LoRa TX failed and PendingRouteAssignQueue FULL";
     }
     return false;
+}
+
+void GatewayMesh::resetRouteNoticeTracking(uint64_t poleId) {
+    if (cmdMutex_) {
+        xSemaphoreTake(cmdMutex_, portMAX_DELAY);
+        routeNoticeTracker_.resetPole(poleId);
+        xSemaphoreGive(cmdMutex_);
+    } else {
+        routeNoticeTracker_.resetPole(poleId);
+    }
 }
 
 bool GatewayMesh::sendRouteAssign(uint64_t poleId, std::string* outDetail) {
@@ -1825,11 +1848,14 @@ void GatewayMesh::handleIncomingPacket(const mesh::MeshPacket& pkt, int rxRssi, 
             return;
         }
 
+        const bool isRereg = hasRec && (rec.routeAssignOrigin == PoleRouteOrigin::REREGISTER);
+        const uint64_t confirmedParent =
+            (hasRec && (rec.state == PoleRegState::DELETED || isRereg))
+                ? rec.parentId
+                : ack.appliedParentId;
         if (applyOk) {
             std::vector<uint64_t> routeHops;
             registry_.computeRouteTo(ack.poleId, routeHops);
-            const uint64_t confirmedParent =
-                (hasRec && rec.state == PoleRegState::DELETED) ? rec.parentId : ack.appliedParentId;
             registry_.confirmRouteAssign(ack.poleId,
                                          ack.routeEpoch,
                                          nowMs,
@@ -1880,10 +1906,15 @@ void GatewayMesh::handleIncomingPacket(const mesh::MeshPacket& pkt, int rxRssi, 
         const bool shouldNotify =
             hasRec && (confirmRes == RouteAckConfirmResult::CONFIRMED && confirmedEntry.trackNotice);
         if (shouldNotify) {
-            emitRouteAssignNotice(rec,
+            PoleRecord noticeRec = rec;
+            noticeRec.parentId = confirmedParent;
+            if (isRereg) {
+                noticeRec.routeAssignOrigin = PoleRouteOrigin::REREGISTER;
+            }
+            emitRouteAssignNotice(noticeRec,
                                   applyOk ? RouteAssignStatus::DESTINATION_CONFIRMED : RouteAssignStatus::BUILD_FAILED,
                                   ack.appliedRegState,
-                                  ack.appliedParentId,
+                                  confirmedParent,
                                   ack.hopCount,
                                   ack.routeEpoch,
                                   applyOk ? "CONFIRMED: Destination Pole acknowledged route/state assignment"
@@ -2019,12 +2050,20 @@ void GatewayMesh::handleIncomingPacket(const mesh::MeshPacket& pkt, int rxRssi, 
                 ? "CONFIRMED_ON"
                 : ((updated.status == CommandStatus::CONFIRMED_OFF)
                        ? "CONFIRMED_OFF"
-                       : execName);
+                       : ((static_cast<security::AckExecStatus>(ack.execStatus) == security::AckExecStatus::OK)
+                              ? "FAILED"
+                              : execName));
             std::snprintf(d.lastFinalResult, sizeof(d.lastFinalResult), "%s", finalTag);
             std::snprintf(d.lastRetrySched, sizeof(d.lastRetrySched), "CANCELLED_ACKED");
             if (updated.status == CommandStatus::CONFIRMED_ON ||
                 updated.status == CommandStatus::CONFIRMED_OFF) {
                 std::snprintf(d.lastFailureReason, sizeof(d.lastFailureReason), "NONE");
+            } else if (static_cast<security::AckExecStatus>(ack.execStatus) == security::AckExecStatus::OK) {
+                const uint8_t expectedGpio = (updated.action != 0) ? 1U : 0U;
+                std::snprintf(d.lastFailureReason,
+                              sizeof(d.lastFailureReason),
+                              "%s",
+                              (ack.gpioReadback != expectedGpio) ? "GPIO26_READBACK_MISMATCH" : "RELAY_STATE_MISMATCH");
             } else {
                 std::snprintf(d.lastFailureReason, sizeof(d.lastFailureReason), "%s", execName);
             }
@@ -2038,7 +2077,9 @@ void GatewayMesh::handleIncomingPacket(const mesh::MeshPacket& pkt, int rxRssi, 
                 ? "CONFIRMED_ON"
                 : ((updated.status == CommandStatus::CONFIRMED_OFF)
                        ? "CONFIRMED_OFF"
-                       : execName);
+                       : ((static_cast<security::AckExecStatus>(ack.execStatus) == security::AckExecStatus::OK)
+                              ? "FAILED"
+                              : execName));
             Serial.printf("[Mesh] RELAY_ACK rx=1 session=%s pole=%s origin=%s pkt_id=%lu cmd=#%lu seq=%lu hops=%u auth=OK pole_match=OK cmd_match=OK seq_match=OK exec=%s relay=%u readback=%u result=%s\n",
                           bootSession_.sessionId,
                           mesh::formatNodeId(ack.poleId).c_str(),
@@ -2051,6 +2092,18 @@ void GatewayMesh::handleIncomingPacket(const mesh::MeshPacket& pkt, int rxRssi, 
                           static_cast<unsigned>(ack.actualRelayState),
                           static_cast<unsigned>(ack.gpioReadback),
                           finalTag);
+            // Any valid authenticated and matched RELAY_ACK proves the Pole is live and
+            // communicating, even if the relay execution result itself was FAILED.
+            uint32_t epochNow = 0;
+            isGatewayTimeValid(epochNow);
+            bool emitRecovery = false;
+            HealthAlertEvent recEv{};
+            registry_.onVerifiedCommunication(
+                ack.poleId, millis(), epochNow, offlineMonitor_, emitRecovery, recEv);
+            if (emitRecovery) {
+                emitRecoveryAlertNotice(recEv);
+            }
+
             if (updated.status == CommandStatus::CONFIRMED_ON ||
                 updated.status == CommandStatus::CONFIRMED_OFF) {
                 registry_.updateRelayFeedback(ack.poleId, ack.seq, ack.actualRelayState);
@@ -2068,8 +2121,14 @@ void GatewayMesh::handleIncomingPacket(const mesh::MeshPacket& pkt, int rxRssi, 
             n.cmdStatus        = updated.status;
             n.actualRelayState = ack.actualRelayState;
             n.gpioReadback     = ack.gpioReadback;
+            n.requestedAction  = (updated.action != 0) ? 1 : 0;
+            n.execStatus       = ack.execStatus;
             std::snprintf(n.detail, sizeof(n.detail), "%s", updated.detail.c_str());
-            enqueueNotice(n);
+            if (!enqueueNotice(n)) {
+                Serial.printf("[Mesh] ERROR: noticeBuffer FULL; dropped CMD_ACK_RESULT cmd=#%lu pole=%s\n",
+                              static_cast<unsigned long>(n.commandId),
+                              mesh::formatNodeId(n.poleId).c_str());
+            }
         } else {
             ++unmatchedAckCount_;
             const char* poleMatchStr = (outcome == AckMatchOutcome::POLE_ID_MISMATCH) ? "MISMATCH" : "OK";
@@ -2152,15 +2211,7 @@ void GatewayMesh::handleIncomingPacket(const mesh::MeshPacket& pkt, int rxRssi, 
         HealthAlertEvent recEv;
         registry_.onHeartbeat(hb, millis(), epochNow, offlineMonitor_, emitRecovery, recEv);
         if (emitRecovery) {
-            MeshAdminNotice n;
-            n.type             = MeshNoticeType::POLE_RECOVERY_ALERT;
-            n.poleId           = recEv.poleId;
-            n.parentId         = recEv.parentId;
-            n.hopCount         = recEv.hopCount;
-            n.linkScore        = recEv.linkScore;
-            n.lastCommEpochSec = recEv.lastCommEpochSec;
-            n.offlineDurationSec = recEv.offlineDurationSec;
-            enqueueNotice(n);
+            emitRecoveryAlertNotice(recEv);
         }
         return;
     }
@@ -2339,8 +2390,14 @@ void GatewayMesh::poll() {
         n.cmdStatus        = t.status;
         n.actualRelayState = static_cast<uint8_t>(security::RelayOutputState::UNKNOWN);
         n.gpioReadback     = 0xFF;
+        n.requestedAction  = (t.action != 0) ? 1 : 0;
+        n.execStatus       = 0xFF;
         std::snprintf(n.detail, sizeof(n.detail), "%s", t.detail.c_str());
-        enqueueNotice(n);
+        if (!enqueueNotice(n)) {
+            Serial.printf("[Mesh] ERROR: noticeBuffer FULL; dropped CMD_TIMEOUT_RESULT cmd=#%lu pole=%s\n",
+                          static_cast<unsigned long>(n.commandId),
+                          mesh::formatNodeId(n.poleId).c_str());
+        }
     }
 
     if (now - lastOfflineEvalMs_ >= kOfflineEvalIntervalMs) {

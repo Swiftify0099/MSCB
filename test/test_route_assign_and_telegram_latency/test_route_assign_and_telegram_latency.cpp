@@ -677,13 +677,18 @@ void test_priority_mesh_notice_buffer_cancels_timeouts_on_confirm_and_coalesces(
     ack.actualRelayState = 1;
     TEST_ASSERT_TRUE(buf.push(ack));
 
-    // Valid route confirm cancels queued timeout for Pole1 without touching Pole2/Pole3 P2 alerts
+    // Valid route confirm cancels queued timeout for Pole1 without touching Pole2 P2 / Pole3 terminal alerts
     TEST_ASSERT_EQUAL_UINT32(1, static_cast<uint32_t>(buf.cancelRouteTimeoutsForPole(kPole1Id, 11)));
     TEST_ASSERT_EQUAL_UINT32(1, buf.cancelledCount());
-    TEST_ASSERT_EQUAL_UINT32(2, static_cast<uint32_t>(buf.priority2Count()));
+    TEST_ASSERT_EQUAL_UINT32(1, static_cast<uint32_t>(buf.priority1Count()));
+    TEST_ASSERT_EQUAL_UINT32(1, static_cast<uint32_t>(buf.priority2Count()));
     TEST_ASSERT_EQUAL_UINT32(0, static_cast<uint32_t>(buf.priority3Count()));
 
+    // Terminal P1 CMD_ACK_RESULT must pop BEFORE P2 NEW_PENDING_POLE
     MeshAdminNotice popped{};
+    TEST_ASSERT_TRUE(buf.popNext(popped));
+    TEST_ASSERT_EQUAL_UINT8(static_cast<uint8_t>(MeshNoticeType::CMD_ACK_RESULT),
+                            static_cast<uint8_t>(popped.type));
     TEST_ASSERT_TRUE(buf.popNext(popped));
     TEST_ASSERT_EQUAL_UINT8(static_cast<uint8_t>(MeshNoticeType::NEW_PENDING_POLE),
                             static_cast<uint8_t>(popped.type));
@@ -701,24 +706,40 @@ void test_telegram_dispatch_controller_priority_1_2_3_order_and_bounded_retries(
     p3.routeAssignStatus = RouteAssignStatus::TIMED_OUT;
     ctrl.enqueueMeshNotice(p3, 1000);
 
+    MeshAdminNotice cmdP1{};
+    cmdP1.type              = MeshNoticeType::CMD_ACK_RESULT;
+    cmdP1.poleId            = kPole2Id;
+    cmdP1.commandId         = 12;
+    cmdP1.seq               = 9;
+    cmdP1.cmdStatus         = CommandStatus::CONFIRMED_ON;
+    cmdP1.actualRelayState  = 1;
+    cmdP1.gpioReadback      = 1;
+    cmdP1.requestedAction   = 1;
+    ctrl.enqueueMeshNotice(cmdP1, 1005);
+
     MeshAdminNotice p2{};
-    p2.type              = MeshNoticeType::CMD_ACK_RESULT;
-    p2.poleId            = kPole2Id;
-    p2.commandId         = 12;
-    p2.seq               = 9;
-    p2.cmdStatus         = CommandStatus::CONFIRMED_ON;
-    p2.actualRelayState  = 1;
+    p2.type              = MeshNoticeType::POLE_OFFLINE_ALERT;
+    p2.poleId            = kPole3Id;
     ctrl.enqueueMeshNotice(p2, 1010);
 
     OutboundActionNotice p1{};
     std::snprintf(p1.chatId, sizeof(p1.chatId), "123456");
-    std::snprintf(p1.text, sizeof(p1.text), "Command Queued (ON)");
+    std::snprintf(p1.text, sizeof(p1.text), "Notice");
     p1.enqueuedAtMs = 1020;
     ctrl.enqueueActionReply(p1);
 
     TEST_ASSERT_EQUAL_UINT32(1, static_cast<uint32_t>(ctrl.p1Depth()));
+    TEST_ASSERT_EQUAL_UINT32(1, static_cast<uint32_t>(ctrl.terminalCmdDepth()));
     TEST_ASSERT_EQUAL_UINT32(1, static_cast<uint32_t>(ctrl.p2Depth()));
     TEST_ASSERT_EQUAL_UINT32(1, static_cast<uint32_t>(ctrl.p3Depth()));
+
+    // Dedicated terminal command result & P1 action replies pop before P2/P3
+    TelegramDispatchController::QueuedMeshItem termItem{};
+    TEST_ASSERT_TRUE(ctrl.popNextTerminalCommandResult(1050, termItem));
+    TEST_ASSERT_EQUAL_UINT8(static_cast<uint8_t>(MeshNoticeType::CMD_ACK_RESULT),
+                            static_cast<uint8_t>(termItem.notice.type));
+    ctrl.reportMeshNoticeOutcome(termItem, true, 1060, 5);
+    TEST_ASSERT_EQUAL_UINT32(0, static_cast<uint32_t>(ctrl.terminalCmdDepth()));
 
     // P1 pops first and records low latency
     OutboundActionNotice poppedP1{};
@@ -730,7 +751,7 @@ void test_telegram_dispatch_controller_priority_1_2_3_order_and_bounded_retries(
     // P2 pops before P3
     TelegramDispatchController::QueuedMeshItem item{};
     TEST_ASSERT_TRUE(ctrl.popNextDueMeshNotice(NoticePriority::PRIORITY_2_IMPORTANT, 1200, item));
-    TEST_ASSERT_EQUAL_UINT8(static_cast<uint8_t>(MeshNoticeType::CMD_ACK_RESULT),
+    TEST_ASSERT_EQUAL_UINT8(static_cast<uint8_t>(MeshNoticeType::POLE_OFFLINE_ALERT),
                             static_cast<uint8_t>(item.notice.type));
     ctrl.reportMeshNoticeOutcome(item, true, 1250, 5);
     TEST_ASSERT_EQUAL_UINT32(0, static_cast<uint32_t>(ctrl.p2Depth()));
@@ -1032,9 +1053,8 @@ void test_telegram_unchanged_active_notice_suppression_and_statuses() {
     }
     TelegramDispatchController::QueuedMeshItem p2Retry{};
     p2Retry.priority       = NoticePriority::PRIORITY_2_IMPORTANT;
-    p2Retry.notice.type    = MeshNoticeType::CMD_ACK_RESULT;
+    p2Retry.notice.type    = MeshNoticeType::POLE_OFFLINE_ALERT;
     p2Retry.notice.poleId  = kPole1Id;
-    p2Retry.notice.commandId = 999;
     ctrl.reportMeshNoticeOutcome(p2Retry, false, 200, 5);
     TEST_ASSERT_EQUAL_UINT32(1, static_cast<uint32_t>(ctrl.p2Depth()));
     TEST_ASSERT_EQUAL_UINT32(TelegramDispatchController::kMaxP2P3Capacity - 1,

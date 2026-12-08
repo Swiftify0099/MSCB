@@ -613,16 +613,17 @@ void GatewayApp::processPendingTelegramActions() {
                                                       action.selectedParentId,
                                                       epoch,
                                                       err)) {
+                    gatewayMesh_.resetRouteNoticeTracking(action.targetPoleId);
                     std::string raDetail;
                     const bool pushed = gatewayMesh_.sendRouteAssign(action.targetPoleId, &raDetail);
                     telegramService_.sendActionNotice(
                         action.chatId,
-                        "Pole '" + std::string(action.poleName) + "' (" +
-                        mesh::formatNodeId(action.targetPoleId) + ") registered as ACTIVE in Gateway Registry.\n" +
-                        (pushed ? "ROUTE_ASSIGN SENT (local LoRa TX OK); unconfirmed until destination Pole ROUTE_ASSIGN_ACK arrives."
+                        "New Pole '" + std::string(action.poleName) + "' (" +
+                        mesh::formatNodeId(action.targetPoleId) + ") SAVED in Gateway Registry (Route Confirmation PENDING).\n" +
+                        (pushed ? "ROUTE_ASSIGN local TX OK — NOT confirmed operational until destination ROUTE_ASSIGN_ACK arrives."
                                 : (gatewayMesh_.isOperational()
                                        ? (std::string("Route assignment status: ") + raDetail)
-                                       : " (Saved in Registry; LoRa radio offline).")),
+                                       : " (Saved in Registry; LoRa radio offline — awaiting ROUTE_ASSIGN_ACK).")),
                         true);
                 } else {
                     telegramService_.sendActionNotice(action.chatId,
@@ -633,16 +634,17 @@ void GatewayApp::processPendingTelegramActions() {
 
             case RouterActionType::DELETE_POLE:
                 if (poleRegistry_.deletePole(action.targetPoleId, epoch, err)) {
+                    gatewayMesh_.resetRouteNoticeTracking(action.targetPoleId);
                     std::string raDetail;
                     const bool pushed = gatewayMesh_.sendRouteAssign(action.targetPoleId, &raDetail);
                     telegramService_.sendActionNotice(
                         action.chatId,
                         "Pole " + mesh::formatNodeId(action.targetPoleId) +
-                        " deleted from Active Directory (persisted to flash). Re-detection will NOT auto-activate it.\n" +
-                        (pushed ? "ROUTE_ASSIGN SENT (local LoRa TX OK); unconfirmed until destination Pole ROUTE_ASSIGN_ACK arrives."
+                        " soft-deleted in Gateway Registry (persisted to flash). Re-detection will NOT auto-activate it.\n" +
+                        (pushed ? "ROUTE_ASSIGN (DELETED) local TX OK; awaiting destination ROUTE_ASSIGN_ACK."
                                 : (gatewayMesh_.isOperational()
                                        ? (std::string("Route update status: ") + raDetail)
-                                       : " (LoRa radio offline).")),
+                                       : " (Saved in Registry; LoRa radio offline).")),
                         true);
                 } else {
                     telegramService_.sendActionNotice(action.chatId,
@@ -653,15 +655,17 @@ void GatewayApp::processPendingTelegramActions() {
 
             case RouterActionType::RESTORE_POLE:
                 if (poleRegistry_.restoreDeletedPole(action.targetPoleId, epoch, err)) {
+                    gatewayMesh_.resetRouteNoticeTracking(action.targetPoleId);
                     std::string raDetail;
                     const bool pushed = gatewayMesh_.sendRouteAssign(action.targetPoleId, &raDetail);
                     telegramService_.sendActionNotice(
                         action.chatId,
-                        "Pole " + mesh::formatNodeId(action.targetPoleId) + " restored to ACTIVE in Gateway Registry.\n" +
-                        (pushed ? "ROUTE_ASSIGN local TX OK; awaiting destination Pole ROUTE_ASSIGN_ACK."
+                        "Deleted Pole " + mesh::formatNodeId(action.targetPoleId) +
+                        " restore SAVED in Gateway Registry (Route Confirmation PENDING).\n" +
+                        (pushed ? "ROUTE_ASSIGN local TX OK — NOT confirmed operational until destination ROUTE_ASSIGN_ACK arrives."
                                 : (gatewayMesh_.isOperational()
                                        ? (std::string("Route assignment status: ") + raDetail)
-                                       : " (LoRa radio offline).")),
+                                       : " (Saved in Registry; LoRa radio offline — awaiting ROUTE_ASSIGN_ACK).")),
                         true);
                 } else {
                     telegramService_.sendActionNotice(action.chatId,
@@ -677,16 +681,19 @@ void GatewayApp::processPendingTelegramActions() {
                                                         action.selectedParentId,
                                                         epoch,
                                                         err)) {
+                    gatewayMesh_.resetRouteNoticeTracking(action.targetPoleId);
                     std::string raDetail;
                     const bool pushed = gatewayMesh_.sendRouteAssign(action.targetPoleId, &raDetail);
                     telegramService_.sendActionNotice(
                         action.chatId,
-                        "Deleted Pole '" + std::string(action.poleName) + "' (" +
-                        mesh::formatNodeId(action.targetPoleId) + ") re-registered as ACTIVE in Gateway Registry.\n" +
-                        (pushed ? "ROUTE_ASSIGN local TX OK; awaiting destination Pole ROUTE_ASSIGN_ACK."
+                        "Deleted Pole Re-registration SAVED in Gateway Registry (Route Confirmation PENDING).\n"
+                        "Pole: '" + std::string(action.poleName) + "' (" +
+                        mesh::formatNodeId(action.targetPoleId) + ")\n"
+                        "Parent: " + mesh::formatNodeId(action.selectedParentId) + "\n" +
+                        (pushed ? "ROUTE_ASSIGN local TX OK — Relay control remains locked until destination Pole confirms ROUTE_ASSIGN_ACK."
                                 : (gatewayMesh_.isOperational()
-                                       ? (std::string("Route assignment status: ") + raDetail)
-                                       : " (LoRa radio offline).")),
+                                       ? (std::string("Route assignment status: ") + raDetail + " — awaiting destination ROUTE_ASSIGN_ACK.")
+                                       : " (Saved in Registry; LoRa radio offline — awaiting ROUTE_ASSIGN_ACK).")),
                         true);
                 } else {
                     telegramService_.sendActionNotice(action.chatId,
@@ -714,13 +721,18 @@ void GatewayApp::processPendingTelegramActions() {
                                      action.type == RouterActionType::ALL_ON) ? 1 : 0;
                 CommandScope scope = CommandScope::INDIVIDUAL;
                 std::vector<CommandTargetSpec> targets;
+                std::string singleRejectReason;
+                size_t skippedUnconfirmedCount = 0;
 
                 if (action.type == RouterActionType::POLE_ON ||
                     action.type == RouterActionType::POLE_OFF) {
                     scope = CommandScope::INDIVIDUAL;
                     PoleRecord rec;
-                    if (poleRegistry_.findCopy(action.targetPoleId, rec) &&
-                        rec.state == PoleRegState::ACTIVE) {
+                    if (!poleRegistry_.findCopy(action.targetPoleId, rec)) {
+                        singleRejectReason = "Pole not found in registry.";
+                    } else if (!PoleRegistry::isOperationalForRelay(rec, &singleRejectReason)) {
+                        ++skippedUnconfirmedCount;
+                    } else {
                         targets.push_back({rec.poleId, rec.name});
                     }
                 } else if (action.type == RouterActionType::BRANCH_ON ||
@@ -728,14 +740,42 @@ void GatewayApp::processPendingTelegramActions() {
                     scope = CommandScope::BRANCH;
                     const auto descendants = poleRegistry_.snapshotDescendantsOf(action.targetPoleId, true);
                     for (const auto& d : descendants) {
-                        targets.push_back({d.poleId, d.name});
+                        if (PoleRegistry::isOperationalForRelay(d)) {
+                            targets.push_back({d.poleId, d.name});
+                        } else {
+                            ++skippedUnconfirmedCount;
+                        }
                     }
                 } else {
                     scope = CommandScope::ALL;
                     const auto active = poleRegistry_.snapshotByState(PoleRegState::ACTIVE);
                     for (const auto& a : active) {
-                        targets.push_back({a.poleId, a.name});
+                        if (PoleRegistry::isOperationalForRelay(a)) {
+                            targets.push_back({a.poleId, a.name});
+                        } else {
+                            ++skippedUnconfirmedCount;
+                        }
                     }
+                }
+
+                if (targets.empty()) {
+                    if (!singleRejectReason.empty()) {
+                        telegramService_.sendActionNotice(
+                            action.chatId,
+                            std::string("Command rejected: ") + singleRejectReason,
+                            false);
+                    } else if (skippedUnconfirmedCount > 0) {
+                        telegramService_.sendActionNotice(
+                            action.chatId,
+                            "Command rejected: active Pole(s) are still awaiting destination ROUTE_ASSIGN_ACK.",
+                            false);
+                    } else {
+                        telegramService_.sendActionNotice(
+                            action.chatId,
+                            "Command Failed: No eligible Active targets.",
+                            false);
+                    }
+                    break;
                 }
 
                 EnqueueBatchResult batchRes;
@@ -747,15 +787,16 @@ void GatewayApp::processPendingTelegramActions() {
                                       t.name.c_str(),
                                       static_cast<unsigned>(scope));
                     }
-                    char msg[256];
-                    snprintf(msg, sizeof(msg),
-                             "Command Queued (%s)\nTargets queued: %u (Superseded older pending: %u, Rejected queue-full: %u)\n"
-                             "Awaiting destination Pole ACK (physical relay unconfirmed until authenticated ACK arrives)...",
-                             act ? "ON" : "OFF",
-                             static_cast<unsigned>(batchRes.queuedCount),
-                             static_cast<unsigned>(batchRes.supersededCount),
-                             static_cast<unsigned>(batchRes.rejectedQueueFullCount));
-                    telegramService_.sendActionNotice(action.chatId, msg, false);
+                    if (batchRes.queuedCount == 0 || batchRes.rejectedQueueFullCount > 0 || skippedUnconfirmedCount > 0) {
+                        char msg[256];
+                        snprintf(msg, sizeof(msg),
+                                 "Command partial/queue notice (%s): queued=%u queue_full_dropped=%u skipped_unconfirmed=%u",
+                                 act ? "ON" : "OFF",
+                                 static_cast<unsigned>(batchRes.queuedCount),
+                                 static_cast<unsigned>(batchRes.rejectedQueueFullCount),
+                                 static_cast<unsigned>(skippedUnconfirmedCount));
+                        telegramService_.sendActionNotice(action.chatId, msg, false);
+                    }
                 } else {
                     telegramService_.sendActionNotice(action.chatId,
                                                       std::string("Command Failed: ") + err,

@@ -130,6 +130,7 @@ private:
                            const MeshAdminNotice& notice);
     void ingestQueuedNotices(uint32_t nowMs, const std::string* offlineReason = nullptr);
     bool isMeshNoticeStillValid(const MeshAdminNotice& notice, bool& outKeepIndefinitely);
+    bool flushTerminalCommandResults(const std::string& adminChatId, uint32_t nowMs, uint8_t maxCount);
     bool flushPriority1Replies(uint32_t nowMs, uint8_t maxCount);
     void drainNoticesWhileOffline(const std::string& reason);
     void dispatchMeshNotices(const std::string& adminChatId, const RouterInputContext& ctx);

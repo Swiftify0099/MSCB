@@ -83,6 +83,7 @@ public:
     void begin();
     void poll();
 
+    void resetRouteNoticeTracking(uint64_t poleId);
     bool sendRouteAssign(uint64_t poleId, std::string* outDetail = nullptr);
     bool sendMeshPing(uint64_t targetPoleId, std::string& outError);
 
@@ -280,6 +281,7 @@ private:
     void dispatchPendingRouteAssigns();
     void pollRouteAssignAckTimeouts(uint32_t nowMs);
     bool buildRouteAssignPacket(uint64_t poleId, uint32_t routeEpoch, mesh::MeshPacket& outPkt);
+    void emitRecoveryAlertNotice(const HealthAlertEvent& recEv);
     void emitRouteAssignNotice(const PoleRecord& rec,
                                RouteAssignStatus status,
                                uint8_t appliedRegState,

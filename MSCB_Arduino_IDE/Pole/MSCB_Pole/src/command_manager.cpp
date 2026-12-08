@@ -336,17 +336,35 @@ bool CommandManager::onAckReceived(const security::RelayAckPlain& ack,
 
         const auto execSt = static_cast<security::AckExecStatus>(ack.execStatus);
         if (execSt == security::AckExecStatus::OK) {
-            r.confirmedRelay = static_cast<security::RelayOutputState>(ack.actualRelayState);
-            if (ack.actualRelayState == static_cast<uint8_t>(security::RelayOutputState::ON)) {
-                r.status = CommandStatus::CONFIRMED_ON;
-                r.detail = "Relay ON confirmed by destination Pole — GPIO26 readback verified.";
-            } else if (ack.actualRelayState == static_cast<uint8_t>(security::RelayOutputState::OFF)) {
-                r.status = CommandStatus::CONFIRMED_OFF;
-                r.detail = "Relay OFF confirmed by destination Pole — GPIO26 readback verified.";
-            } else {
+            const uint8_t expectedRelayState = (r.action != 0)
+                ? static_cast<uint8_t>(security::RelayOutputState::ON)
+                : static_cast<uint8_t>(security::RelayOutputState::OFF);
+            // Owner-locked GPIO26 ACTIVE_HIGH verification: ON requires HIGH (1), OFF requires LOW (0).
+            const uint8_t expectedGpioLevel = (r.action != 0) ? 1U : 0U;
+            if (ack.actualRelayState != expectedRelayState) {
                 r.status         = CommandStatus::FAILED;
                 r.confirmedRelay = security::RelayOutputState::UNKNOWN;
-                r.detail         = "Destination ACK reported unknown relay state";
+                r.detail         = (r.action != 0)
+                                       ? "Relay ON failed — destination reported non-ON state."
+                                       : "Relay OFF failed — destination reported non-OFF state.";
+            } else if (ack.gpioReadback != expectedGpioLevel) {
+                r.status         = CommandStatus::FAILED;
+                r.confirmedRelay = security::RelayOutputState::UNKNOWN;
+                char msg[96];
+                std::snprintf(msg,
+                              sizeof(msg),
+                              "GPIO26 output could not be verified (GPIO26 readback %s; expected %s).",
+                              (ack.gpioReadback == 1U) ? "HIGH" : (ack.gpioReadback == 0U ? "LOW" : "UNKNOWN"),
+                              (expectedGpioLevel == 1U) ? "HIGH" : "LOW");
+                r.detail = msg;
+            } else if (r.action != 0) {
+                r.status         = CommandStatus::CONFIRMED_ON;
+                r.confirmedRelay = security::RelayOutputState::ON;
+                r.detail         = "Relay ON confirmed by destination Pole — GPIO26 readback verified.";
+            } else {
+                r.status         = CommandStatus::CONFIRMED_OFF;
+                r.confirmedRelay = security::RelayOutputState::OFF;
+                r.detail         = "Relay OFF confirmed by destination Pole — GPIO26 readback verified.";
             }
         } else if (execSt == security::AckExecStatus::REJECTED_STALE_SEQ) {
             r.status         = CommandStatus::FAILED;

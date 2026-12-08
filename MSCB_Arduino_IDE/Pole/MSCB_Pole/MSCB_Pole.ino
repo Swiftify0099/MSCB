@@ -1495,7 +1495,7 @@ void loop() {
         const auto& yVm = gNode->voltageSensors().phaseY().latest();
         const auto& bVm = gNode->voltageSensors().phaseB().latest();
         Serial.printf("[Pole] id=%s parent=%s backup=%s hops=%u raw_rx=%lu dec_ok=%lu dec_fail=%lu gw_rx=%lu disc_q=%lu disc_tx_ok=%lu disc_tx_fail=%lu route_rx=%lu "
-                      "relay=%u volt_st=R:%u/Y:%u/B:%u R=%.1fV Y=%.1fV B=%.1fV hb=%lu time=%s\n",
+                      "relay=%u volt_st=R:%u/Y:%u/B:%u R=%.1fV Y=%.1fV B=%.1fV hb_q=%lu hb_tx=%lu hb_fail=%lu(%s) time=%s\n",
                       mscb::mesh::formatNodeId(gNode->selfId()).c_str(),
                       gNode->hasParent() ? mscb::mesh::formatNodeId(gNode->primaryParentId()).c_str() : "NONE",
                       gNode->backupParentId() ? mscb::mesh::formatNodeId(gNode->backupParentId()).c_str() : "NONE",
@@ -1515,7 +1515,10 @@ void loop() {
                       rVm.valid ? (static_cast<double>(rVm.voltageDeciV) / 10.0) : 0.0,
                       yVm.valid ? (static_cast<double>(yVm.voltageDeciV) / 10.0) : 0.0,
                       bVm.valid ? (static_cast<double>(bVm.voltageDeciV) / 10.0) : 0.0,
-                      static_cast<unsigned long>(gNode->heartbeatSentCount()),
+                      static_cast<unsigned long>(gNode->heartbeatQueuedCount()),
+                      static_cast<unsigned long>(gNode->heartbeatTxCompletedCount()),
+                      static_cast<unsigned long>(gNode->heartbeatTxFailCount()),
+                      gNode->lastHeartbeatTxResult(),
                       gNode->isTimeValid() ? "SYNCED" : "UNSYNCED");
     }
 }

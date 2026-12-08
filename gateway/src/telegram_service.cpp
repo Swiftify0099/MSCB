@@ -192,14 +192,21 @@ bool TelegramService::deliverMeshNotice(const std::string& adminChatId,
                       sentOk ? "SENT" : "SEND_FAILED");
         return sentOk;
     } else if (notice.type == MeshNoticeType::REDETECTED_DELETED_POLE) {
+        PoleRecord rec;
+        const bool hasRec = poleRegistry_.findCopy(notice.poleId, rec);
+        const std::string savedName = (hasRec && !rec.name.empty()) ? rec.name : "<unnamed>";
         snprintf(buf, sizeof(buf),
                  "Deleted Pole Re-detected\n"
                  "Hardware ID: %s\n"
+                 "Saved Name: %s\n"
                  "Status remains DELETED (auto-activation blocked).\n"
-                 "Use Deleted Poles menu to Restore or Re-register.",
-                 mesh::formatNodeId(notice.poleId).c_str());
-        const std::string kb = "[{\"text\":\"View Deleted Pole\",\"callback_data\":\"dv:" +
-                               mesh::formatNodeId(notice.poleId) + "\"}]";
+                 "Select View Deleted Pole or Re-register directly below.",
+                 mesh::formatNodeId(notice.poleId).c_str(),
+                 savedName.c_str());
+        const std::string idHex = mesh::formatNodeId(notice.poleId);
+        const std::string kb =
+            "[{\"text\":\"View Deleted Pole\",\"callback_data\":\"dv:" + idHex + "\"},"
+            "{\"text\":\"Re-register Pole\",\"callback_data\":\"drr:" + idHex + "\"}]";
         const bool sentOk = sendChunkedMessage(adminChatId, buf, "[" + kb + "]");
         poleRegistry_.recordRedetectNoticeResult(
             notice.poleId, sentOk, sentOk ? "" : "TELEGRAM_SEND_FAILED");
@@ -220,26 +227,12 @@ bool TelegramService::deliverMeshNotice(const std::string& adminChatId,
     } else if (notice.type == MeshNoticeType::CMD_ACK_RESULT ||
                notice.type == MeshNoticeType::CMD_TIMEOUT_RESULT) {
         PoleRecord rec;
-        const std::string label = poleRegistry_.findCopy(notice.poleId, rec) && !rec.name.empty()
-            ? (rec.name + " [" + mesh::formatNodeId(notice.poleId) + "]")
-            : mesh::formatNodeId(notice.poleId);
-        const char* relayStr = (notice.actualRelayState == 1) ? "ON"
-            : ((notice.actualRelayState == 0) ? "OFF" : "Unconfirmed");
-        snprintf(buf, sizeof(buf),
-                 "Pole Command Result\n"
-                 "Pole: %s\n"
-                 "Command ID: #%lu | SEQ: %lu\n"
-                 "Status: %s\n"
-                 "Actual Relay: %s (GPIO readback: %s)\n"
-                 "Detail: %s",
-                 label.c_str(),
-                 static_cast<unsigned long>(notice.commandId),
-                 static_cast<unsigned long>(notice.seq),
-                 CommandManager::statusToString(notice.cmdStatus),
-                 relayStr,
-                 notice.gpioReadback == 0xFF ? "N/A" : (notice.gpioReadback ? "HIGH" : "LOW"),
-                 notice.detail);
-        return sendChunkedMessage(adminChatId, buf, "");
+        const std::string label =
+            (poleRegistry_.findCopy(notice.poleId, rec) && !rec.name.empty())
+                ? rec.name
+                : mesh::formatNodeId(notice.poleId);
+        const std::string text = formatConciseRelayResultText(label, notice);
+        return sendChunkedMessage(adminChatId, text, "");
     } else if (notice.type == MeshNoticeType::POLE_OFFLINE_ALERT) {
         PoleRecord rec;
         const std::string pName = (poleRegistry_.findCopy(notice.poleId, rec) && !rec.name.empty())
@@ -313,21 +306,41 @@ bool TelegramService::deliverMeshNotice(const std::string& adminChatId,
             : ((notice.appliedRegState == static_cast<uint8_t>(mesh::RegStateWire::DELETED))
                    ? "DELETED"
                    : "PENDING");
+        const char* headline = "Route Assignment";
+        if (notice.routeAssignStatus == RouteAssignStatus::DESTINATION_CONFIRMED) {
+            if (notice.appliedRegState == static_cast<uint8_t>(mesh::RegStateWire::DELETED)) {
+                headline = "Deleted Pole Route CONFIRMED \xe2\x9c\x85";
+            } else if (notice.isReregistration) {
+                headline = "Deleted Pole Re-registration CONFIRMED \xe2\x9c\x85";
+            } else if (notice.appliedRegState == static_cast<uint8_t>(mesh::RegStateWire::ACTIVE)) {
+                headline = "Pole Registration & Route CONFIRMED \xe2\x9c\x85";
+            } else {
+                headline = "Route Assignment CONFIRMED \xe2\x9c\x85";
+            }
+        } else if (notice.isReregistration) {
+            headline = "Deleted Pole Re-registration PENDING/FAILED \xe2\x9a\xa0\xef\xb8\x8f";
+        } else if (notice.routeAssignStatus == RouteAssignStatus::TIMED_OUT) {
+            headline = "Route Assignment TIMEOUT \xe2\x9a\xa0\xef\xb8\x8f";
+        } else {
+            headline = "Route Assignment FAILED \xe2\x9a\xa0\xef\xb8\x8f";
+        }
         const char* statusTag =
             (notice.routeAssignStatus == RouteAssignStatus::DESTINATION_CONFIRMED)
-                ? "CONFIRMED"
+                ? "DESTINATION_CONFIRMED"
                 : ((notice.routeAssignStatus == RouteAssignStatus::TIMED_OUT)
-                       ? "TIMEOUT"
+                       ? "ACK_TIMEOUT (Gateway saved only; retrying)"
                        : PoleRegistry::routeAssignStatusToString(notice.routeAssignStatus));
         snprintf(buf, sizeof(buf),
-                 "Route Assignment [%s]\n"
+                 "%s\n"
                  "Pole: %s [%s]\n"
+                 "Route Status: %s\n"
                  "State: %s | Parent: %s (Hops: %u)\n"
                  "Epoch: %lu | Session: %s\n"
                  "Detail: %s",
-                 statusTag,
+                 headline,
                  pName.c_str(),
                  mesh::formatNodeId(notice.poleId).c_str(),
+                 statusTag,
                  stateStr,
                  mesh::formatNodeId(notice.parentId).c_str(),
                  static_cast<unsigned>(notice.hopCount),
@@ -340,7 +353,7 @@ bool TelegramService::deliverMeshNotice(const std::string& adminChatId,
 }
 
 void TelegramService::syncDiagCounters() {
-    cachedP1Depth_          = dispatchCtrl_.p1Depth();
+    cachedP1Depth_          = dispatchCtrl_.p1Depth() + dispatchCtrl_.terminalCmdDepth();
     cachedP2Depth_          = dispatchCtrl_.p2Depth();
     cachedP3Depth_          = dispatchCtrl_.p3Depth();
     cachedCoalescedCount_   = dispatchCtrl_.coalescedCount();
@@ -405,6 +418,42 @@ bool TelegramService::isMeshNoticeStillValid(const MeshAdminNotice& notice, bool
     return true;
 }
 
+bool TelegramService::flushTerminalCommandResults(const std::string& adminChatId,
+                                                  uint32_t nowMs,
+                                                  uint8_t maxCount) {
+    TelegramDispatchController::QueuedMeshItem item{};
+    uint8_t sentCount = 0;
+    const TelegramDispatchBudget budget{};
+    const uint32_t startMs = nowMs;
+    while (sentCount < maxCount &&
+           (millis() - startMs) < budget.p1TimeBudgetMs &&
+           dispatchCtrl_.popNextTerminalCommandResult(millis(), item)) {
+        bool keepIndef = false;
+        if (!isMeshNoticeStillValid(item.notice, keepIndef)) {
+            dispatchCtrl_.recordNoticeCancelled();
+            continue;
+        }
+        const RouterInputContext freshCtx = buildContext(wifiManager_.getSnapshot());
+        const bool ok = deliverMeshNotice(adminChatId, freshCtx, item.notice);
+        const uint32_t doneMs = millis();
+        dispatchCtrl_.reportMeshNoticeOutcome(item, ok, doneMs, budget.maxTerminalCmdRetries);
+        if (ok) {
+            ++sentCount;
+        } else {
+            Serial.printf("[Telegram] WARN: Terminal relay notice send failed cmd=#%lu pole=%s attempt=%u (fails=%lu drops=%lu)\n",
+                          static_cast<unsigned long>(item.notice.commandId),
+                          mesh::formatNodeId(item.notice.poleId).c_str(),
+                          static_cast<unsigned>(item.attempts + 1),
+                          static_cast<unsigned long>(dispatchCtrl_.deliveryFailCount()),
+                          static_cast<unsigned long>(dispatchCtrl_.droppedCount()));
+            syncDiagCounters();
+            return false;
+        }
+    }
+    syncDiagCounters();
+    return true;
+}
+
 bool TelegramService::flushPriority1Replies(uint32_t nowMs, uint8_t maxCount) {
     OutboundActionNotice reply{};
     uint8_t sentCount = 0;
@@ -465,8 +514,15 @@ void TelegramService::dispatchMeshNotices(const std::string& adminChatId, const 
         return true;
     };
 
+    if (!flushTerminalCommandResults(adminChatId, millis(), budget.maxTerminalCmdPerStep)) {
+        syncDiagCounters();
+        return;
+    }
+
     if (processPriorityTier(NoticePriority::PRIORITY_2_IMPORTANT, budget.maxPriority2PerStep)) {
-        if ((millis() - startMs) < budget.backgroundTimeBudgetMs && dispatchCtrl_.p1Depth() == 0) {
+        if ((millis() - startMs) < budget.backgroundTimeBudgetMs &&
+            dispatchCtrl_.p1Depth() == 0 &&
+            dispatchCtrl_.terminalCmdDepth() == 0) {
             (void)processPriorityTier(NoticePriority::PRIORITY_3_BACKGROUND, budget.maxPriority3PerStep);
         }
     }
@@ -571,9 +627,12 @@ void TelegramService::step() {
         sendChunkedMessage(cfg.telegramAdminChatId, msg, router_.buildMainMenuKeyboardJson(ctx));
     }
 
-    // 4. Priority 1: Ingest & flush immediate action replies BEFORE polling/background notices
+    // 4. Dedicated High-Priority Path: Ingest & flush terminal Relay command results FIRST,
+    //    followed by immediate action replies BEFORE Telegram getUpdates() polling/background notices.
     const TelegramDispatchBudget budget{};
     ingestQueuedNotices(millis(), nullptr);
+    const bool cmdSendHealthy = flushTerminalCommandResults(
+        cfg.telegramAdminChatId, millis(), budget.maxTerminalCmdPerStep);
     const bool p1SendHealthy = flushPriority1Replies(millis(), budget.maxPriority1PerStep);
 
     // 5. Poll Telegram updates BEFORE bounded background P2/P3 notices so incoming commands
@@ -717,9 +776,17 @@ void TelegramService::step() {
         lastPollDurationMs_ = millis() - pollStart;
     }
 
-    // 6. Bounded Priority 2 (important results) & Priority 3 (background route status) dispatch
-    //    Skip background notices if P1/online send failed this tick or another update is pending immediately.
-    if (p1SendHealthy && !onlineSendAttemptFailed && !immediatePollPending_ && !handledUserUpdate) {
+    // 5b. Post-poll terminal command & P1 flush: never allow continuous incoming Telegram
+    //     user updates to starve Relay ACK/TIMEOUT results across poll iterations.
+    ingestQueuedNotices(millis(), nullptr);
+    const bool postCmdHealthy = flushTerminalCommandResults(
+        cfg.telegramAdminChatId, millis(), budget.maxTerminalCmdPerStep);
+    const bool postP1Healthy = flushPriority1Replies(millis(), budget.maxPriority1PerStep);
+
+    // 6. Bounded Priority 2 (important alerts) & Priority 3 (background route status) dispatch.
+    //    Skip background notices if high-priority send failed or another update is pending immediately.
+    if (cmdSendHealthy && p1SendHealthy && postCmdHealthy && postP1Healthy &&
+        !onlineSendAttemptFailed && !immediatePollPending_ && !handledUserUpdate) {
         dispatchMeshNotices(cfg.telegramAdminChatId, buildContext(wifiManager_.getSnapshot()));
     }
 }

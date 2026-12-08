@@ -398,6 +398,7 @@ bool PoleRegistry::registerPendingPole(uint64_t poleId,
     rec->redetectNotified              = false;
     rec->pendingNoticeQueued           = false;
     rec->redetectNoticeQueued          = false;
+    rec->routeAssignOrigin             = PoleRouteOrigin::NEW_REGISTER;
     resetRouteAssignPending(*rec);
     return true;
 }
@@ -433,6 +434,7 @@ bool PoleRegistry::deletePole(uint64_t poleId, uint32_t epochSec, std::string& o
     rec->redetectNoticeDelivered         = false;
     rec->redetectNoticeLastFailure       = "NONE";
     rec->redetectNoticeRetryCount        = 0;
+    rec->routeAssignOrigin               = PoleRouteOrigin::DELETE;
     resetRouteAssignPending(*rec);
     return true;
 }
@@ -477,6 +479,7 @@ bool PoleRegistry::restoreDeletedPole(uint64_t poleId, uint32_t epochSec, std::s
     rec->redetectNotified              = false;
     rec->pendingNoticeQueued           = false;
     rec->redetectNoticeQueued          = false;
+    rec->routeAssignOrigin             = PoleRouteOrigin::RESTORE;
     resetRouteAssignPending(*rec);
     return true;
 }
@@ -518,6 +521,7 @@ bool PoleRegistry::reregisterDeletedPole(uint64_t poleId,
     rec->redetectNotified              = false;
     rec->pendingNoticeQueued           = false;
     rec->redetectNoticeQueued          = false;
+    rec->routeAssignOrigin             = PoleRouteOrigin::REREGISTER;
     resetRouteAssignPending(*rec);
     return true;
 }
@@ -604,6 +608,52 @@ const char* PoleRegistry::routeAssignStatusToString(RouteAssignStatus st) {
     }
 }
 
+bool PoleRegistry::isOperationalForRelay(const PoleRecord& rec, std::string* outReason) {
+    if (rec.state != PoleRegState::ACTIVE) {
+        if (outReason) {
+            *outReason = "Pole is not Active in Gateway Registry.";
+        }
+        return false;
+    }
+    if (rec.pendingRouteAssignUnresolved) {
+        if (outReason) {
+            if (rec.routeAssignOrigin == PoleRouteOrigin::REREGISTER) {
+                *outReason = "Re-registration saved in Gateway only \xe2\x80\x94 awaiting destination Pole ROUTE_ASSIGN_ACK.";
+            } else if (rec.routeAssignOrigin == PoleRouteOrigin::NEW_REGISTER) {
+                *outReason = "Registration saved in Gateway only \xe2\x80\x94 awaiting destination Pole ROUTE_ASSIGN_ACK.";
+            } else if (rec.routeAssignOrigin == PoleRouteOrigin::RESTORE) {
+                *outReason = "Restore saved in Gateway only \xe2\x80\x94 awaiting destination Pole ROUTE_ASSIGN_ACK.";
+            } else {
+                *outReason = "Route assignment unresolved \xe2\x80\x94 awaiting destination Pole ROUTE_ASSIGN_ACK.";
+            }
+        }
+        return false;
+    }
+    if (rec.routeAssignOrigin != PoleRouteOrigin::TOPOLOGY &&
+        rec.routeAssignStatus != RouteAssignStatus::DESTINATION_CONFIRMED &&
+        rec.routeAssignStatus != RouteAssignStatus::NONE) {
+        if (outReason) {
+            *outReason = "Destination Pole has not confirmed activation/route assignment.";
+        }
+        return false;
+    }
+    if (outReason) {
+        outReason->clear();
+    }
+    return true;
+}
+
+bool PoleRegistry::canOperateRelay(uint64_t poleId, std::string* outReason) const {
+    const PoleRecord* rec = find(poleId);
+    if (!rec) {
+        if (outReason) {
+            *outReason = "Pole ID not found in registry.";
+        }
+        return false;
+    }
+    return isOperationalForRelay(*rec, outReason);
+}
+
 bool PoleRegistry::updateRouteAssignLifecycle(uint64_t poleId,
                                               RouteAssignStatus st,
                                               uint32_t routeEpoch,
@@ -638,6 +688,7 @@ bool PoleRegistry::confirmRouteAssign(uint64_t poleId,
     PoleRecord* rec = findMutable(poleId);
     if (!rec) return false;
     if (rec->state != PoleRegState::DELETED &&
+        rec->routeAssignOrigin != PoleRouteOrigin::REREGISTER &&
         confirmedParentId != 0 &&
         confirmedParentId != poleId) {
         std::string dummyErr;
@@ -660,6 +711,7 @@ bool PoleRegistry::confirmRouteAssign(uint64_t poleId,
     rec->routeAssignTxAttempts           = attempts;
     rec->routeAssignLastFailure          = "NONE";
     rec->pendingRouteAssignUnresolved    = false;
+    rec->routeAssignOrigin               = PoleRouteOrigin::TOPOLOGY;
     rec->confirmedRegState               = appliedRegState;
     rec->confirmedParentId               = confirmedParentId;
     rec->confirmedRouteHops              = effectiveHops;

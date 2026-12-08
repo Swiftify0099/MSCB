@@ -75,13 +75,19 @@ public:
     bool updateRelayFeedback(uint64_t poleId, uint32_t seq, uint8_t confirmedRelayState);
     bool recordDispatchedCmdSeq(uint64_t poleId, uint32_t seq);
 
-    // Phase 4 heartbeat, offline detection, last-known voltage & schedule persistence
+    // Phase 4 heartbeat, verified communication, offline detection, last-known voltage & schedule persistence
     bool onHeartbeat(const mesh::HeartbeatPayload& hb,
                      uint32_t nowMs,
                      uint32_t nowEpochSec,
                      OfflineMonitor& monitor,
                      bool& outEmitRecovery,
                      HealthAlertEvent& outRecoveryAlert);
+    bool onVerifiedCommunication(uint64_t poleId,
+                                 uint32_t nowMs,
+                                 uint32_t nowEpochSec,
+                                 OfflineMonitor& monitor,
+                                 bool& outEmitRecovery,
+                                 HealthAlertEvent& outRecoveryAlert);
     std::vector<HealthAlertEvent> evaluateOffline(OfflineMonitor& monitor,
                                                   uint32_t nowMs,
                                                   uint32_t nowEpochSec);

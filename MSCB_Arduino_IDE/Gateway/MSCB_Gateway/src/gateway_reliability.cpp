@@ -1,6 +1,7 @@
 #include "gateway_reliability.h"
 
 #include <cstdio>
+#include <cstring>
 
 namespace mscb {
 
@@ -15,7 +16,9 @@ constexpr uint8_t  PendingRouteAssignQueue::kMaxUnresolvedRecoveryCycles;
 constexpr size_t   RouteAssignNoticeTracker::kMaxTrackedPoles;
 constexpr size_t   PriorityMeshNoticeBuffer::kCapacity;
 constexpr size_t   TelegramDispatchController::kMaxP1Capacity;
+constexpr size_t   TelegramDispatchController::kMaxTerminalCmdCapacity;
 constexpr size_t   TelegramDispatchController::kMaxP2P3Capacity;
+constexpr size_t   TelegramDispatchController::kMaxTerminalDedupHistory;
 #endif
 
 AtomicSaveStatus saveAtomicWithBackup(IAtomicFsBackend& fs,
@@ -735,6 +738,9 @@ bool RouteAssignNoticeTracker::shouldEmitRouteState(uint64_t poleId,
     const bool isActiveConfirmed =
         (status == RouteAssignStatus::DESTINATION_CONFIRMED) &&
         (appliedRegState == static_cast<uint8_t>(PoleRegState::ACTIVE));
+    const bool isNonActiveConfirmed =
+        (status == RouteAssignStatus::DESTINATION_CONFIRMED) &&
+        (appliedRegState != static_cast<uint8_t>(PoleRegState::ACTIVE));
 
     for (auto& e : entries_) {
         if (e.poleId == poleId) {
@@ -762,6 +768,14 @@ bool RouteAssignNoticeTracker::shouldEmitRouteState(uint64_t poleId,
                 e.lastConfirmedRegState = appliedRegState;
                 e.lastConfirmedParentId = appliedParentId;
                 e.lastConfirmedHopCount = hopCount;
+                e.lastEmittedFailure    = false;
+            } else if (isNonActiveConfirmed) {
+                // Deleting or un-activating resets prior active route confirmation so
+                // future Re-registration with identical parent/hops still notifies admin.
+                e.hasConfirmedActive    = false;
+                e.lastConfirmedRegState = appliedRegState;
+                e.lastConfirmedParentId = 0;
+                e.lastConfirmedHopCount = 0;
                 e.lastEmittedFailure    = false;
             } else {
                 e.lastEmittedFailure = false;
@@ -803,8 +817,10 @@ void RouteAssignNoticeTracker::clear() {
 
 NoticePriority classifyMeshNoticePriority(MeshNoticeType type) {
     switch (type) {
+        case MeshNoticeType::CMD_ACK_RESULT:
+        case MeshNoticeType::CMD_TIMEOUT_RESULT:
+            return NoticePriority::PRIORITY_1_IMMEDIATE;
         case MeshNoticeType::ROUTE_ASSIGN_RESULT:
-            return NoticePriority::PRIORITY_3_BACKGROUND;
         case MeshNoticeType::NONE:
             return NoticePriority::PRIORITY_3_BACKGROUND;
         default:
@@ -813,6 +829,11 @@ NoticePriority classifyMeshNoticePriority(MeshNoticeType type) {
 }
 
 namespace {
+
+bool isTerminalCmdNoticeType(MeshNoticeType type) {
+    return type == MeshNoticeType::CMD_ACK_RESULT ||
+           type == MeshNoticeType::CMD_TIMEOUT_RESULT;
+}
 
 bool isCoalesceableNoticeType(MeshNoticeType type) {
     return type == MeshNoticeType::ROUTE_ASSIGN_RESULT ||
@@ -823,6 +844,81 @@ bool isCoalesceableNoticeType(MeshNoticeType type) {
 }
 
 } // namespace
+
+std::string formatConciseRelayResultText(const std::string& poleDisplayName,
+                                         const MeshAdminNotice& notice) {
+    const std::string label =
+        poleDisplayName.empty() ? mesh::formatNodeId(notice.poleId) : poleDisplayName;
+
+    const char* actionWord = "RELAY";
+    if (notice.requestedAction == 1) {
+        actionWord = "ON";
+    } else if (notice.requestedAction == 0) {
+        actionWord = "OFF";
+    } else if (notice.cmdStatus == CommandStatus::CONFIRMED_ON) {
+        actionWord = "ON";
+    } else if (notice.cmdStatus == CommandStatus::CONFIRMED_OFF) {
+        actionWord = "OFF";
+    }
+
+    if (notice.type == MeshNoticeType::CMD_TIMEOUT_RESULT ||
+        notice.cmdStatus == CommandStatus::TIMEOUT) {
+        return label + " \xe2\x80\x94 " + actionWord + " NOT CONFIRMED (ACK timeout)";
+    }
+
+    if (notice.cmdStatus == CommandStatus::CONFIRMED_ON) {
+        return label + " \xe2\x80\x94 ON CONFIRMED \xe2\x9c\x85";
+    }
+    if (notice.cmdStatus == CommandStatus::CONFIRMED_OFF) {
+        return label + " \xe2\x80\x94 OFF CONFIRMED \xe2\x9c\x85";
+    }
+
+    // Command failed: report concise authoritative GPIO/exec reason in parentheses.
+    std::string reason;
+    const uint8_t expectedGpio =
+        (notice.requestedAction == 1) ? 1U : ((notice.requestedAction == 0) ? 0U : 0xFFU);
+    if (notice.execStatus == static_cast<uint8_t>(security::AckExecStatus::GPIO_READBACK_MISMATCH) ||
+        (notice.execStatus == static_cast<uint8_t>(security::AckExecStatus::OK) &&
+         expectedGpio != 0xFFU && notice.gpioReadback != expectedGpio)) {
+        if (notice.gpioReadback == 0U) {
+            reason = "GPIO26 readback LOW";
+        } else if (notice.gpioReadback == 1U) {
+            reason = "GPIO26 readback HIGH";
+        } else {
+            reason = "GPIO26 readback mismatch";
+        }
+    } else if (notice.execStatus == static_cast<uint8_t>(security::AckExecStatus::RELAY_UNCONFIGURED)) {
+        reason = "relay unconfigured";
+    } else if (notice.execStatus == static_cast<uint8_t>(security::AckExecStatus::INVALID_GPIO)) {
+        reason = "invalid GPIO";
+    } else if (notice.execStatus == static_cast<uint8_t>(security::AckExecStatus::REJECTED_STALE_SEQ)) {
+        reason = "stale SEQ";
+    } else if (notice.execStatus == static_cast<uint8_t>(security::AckExecStatus::REJECTED_TARGET)) {
+        reason = "target mismatch";
+    } else if (notice.execStatus == static_cast<uint8_t>(security::AckExecStatus::OK)) {
+        if (notice.gpioReadback == 0U && notice.requestedAction == 1U) {
+            reason = "GPIO26 readback LOW";
+        } else if (notice.gpioReadback == 1U && notice.requestedAction == 0U) {
+            reason = "GPIO26 readback HIGH";
+        } else {
+            reason = "relay state mismatch";
+        }
+    } else if (std::strstr(notice.detail, "GPIO26 readback LOW") != nullptr) {
+        reason = "GPIO26 readback LOW";
+    } else if (std::strstr(notice.detail, "GPIO26 readback HIGH") != nullptr) {
+        reason = "GPIO26 readback HIGH";
+    } else if (std::strstr(notice.detail, "GPIO26 output could not be verified") != nullptr) {
+        reason = (notice.gpioReadback == 0U)
+                     ? "GPIO26 readback LOW"
+                     : ((notice.gpioReadback == 1U) ? "GPIO26 readback HIGH" : "GPIO26 readback mismatch");
+    } else if (notice.detail[0] != '\0') {
+        reason = notice.detail;
+    } else {
+        reason = "execution failed";
+    }
+
+    return label + " \xe2\x80\x94 " + actionWord + " FAILED \xe2\x9d\x8c (" + reason + ")";
+}
 
 size_t PriorityMeshNoticeBuffer::cancelRouteTimeoutsForPole(uint64_t poleId, uint32_t confirmedEpoch) {
     size_t removed = 0;
@@ -851,6 +947,22 @@ bool PriorityMeshNoticeBuffer::push(const MeshAdminNotice& notice) {
         cancelRouteTimeoutsForPole(notice.poleId, notice.seq);
     }
 
+    if (isTerminalCmdNoticeType(notice.type) && notice.commandId != 0) {
+        for (auto& existing : items_) {
+            if (isTerminalCmdNoticeType(existing.type) &&
+                existing.poleId == notice.poleId &&
+                existing.commandId == notice.commandId &&
+                existing.seq == notice.seq) {
+                if (existing.type == MeshNoticeType::CMD_TIMEOUT_RESULT &&
+                    notice.type == MeshNoticeType::CMD_ACK_RESULT) {
+                    existing = notice;
+                }
+                ++coalescedCount_;
+                return true;
+            }
+        }
+    }
+
     if (isCoalesceableNoticeType(notice.type)) {
         for (auto& existing : items_) {
             if (existing.type == notice.type && existing.poleId == notice.poleId) {
@@ -869,22 +981,42 @@ bool PriorityMeshNoticeBuffer::push(const MeshAdminNotice& notice) {
 
     if (items_.size() >= kCapacity) {
         const NoticePriority newPrio = classifyMeshNoticePriority(notice.type);
-        if (newPrio == NoticePriority::PRIORITY_2_IMPORTANT) {
-            // Evict oldest Priority 3 background notice before dropping any Priority 2 notice
-            bool evictedP3 = false;
+        bool evicted = false;
+        if (newPrio == NoticePriority::PRIORITY_1_IMMEDIATE ||
+            newPrio == NoticePriority::PRIORITY_2_IMPORTANT) {
+            // Evict oldest Priority 3 background notice first
             for (size_t i = 0; i < items_.size(); ++i) {
                 if (classifyMeshNoticePriority(items_[i].type) == NoticePriority::PRIORITY_3_BACKGROUND) {
                     items_.erase(items_.begin() + static_cast<ptrdiff_t>(i));
                     ++droppedCount_;
-                    evictedP3 = true;
+                    evicted = true;
                     break;
                 }
             }
-            if (!evictedP3) {
-                ++droppedCount_;
-                return false;
+            if (!evicted && newPrio == NoticePriority::PRIORITY_1_IMMEDIATE) {
+                for (size_t i = 0; i < items_.size(); ++i) {
+                    if (classifyMeshNoticePriority(items_[i].type) == NoticePriority::PRIORITY_2_IMPORTANT &&
+                        items_[i].type != MeshNoticeType::NEW_PENDING_POLE &&
+                        items_[i].type != MeshNoticeType::REDETECTED_DELETED_POLE) {
+                        items_.erase(items_.begin() + static_cast<ptrdiff_t>(i));
+                        ++droppedCount_;
+                        evicted = true;
+                        break;
+                    }
+                }
             }
-        } else {
+            if (!evicted && newPrio == NoticePriority::PRIORITY_1_IMMEDIATE) {
+                for (size_t i = 0; i < items_.size(); ++i) {
+                    if (classifyMeshNoticePriority(items_[i].type) == NoticePriority::PRIORITY_2_IMPORTANT) {
+                        items_.erase(items_.begin() + static_cast<ptrdiff_t>(i));
+                        ++droppedCount_;
+                        evicted = true;
+                        break;
+                    }
+                }
+            }
+        }
+        if (!evicted) {
             ++droppedCount_;
             return false;
         }
@@ -898,6 +1030,13 @@ bool PriorityMeshNoticeBuffer::push(const MeshAdminNotice& notice) {
 bool PriorityMeshNoticeBuffer::popNext(MeshAdminNotice& outNotice) {
     if (items_.empty()) {
         return false;
+    }
+    for (size_t i = 0; i < items_.size(); ++i) {
+        if (classifyMeshNoticePriority(items_[i].type) == NoticePriority::PRIORITY_1_IMMEDIATE) {
+            outNotice = items_[i];
+            items_.erase(items_.begin() + static_cast<ptrdiff_t>(i));
+            return true;
+        }
     }
     for (size_t i = 0; i < items_.size(); ++i) {
         if (classifyMeshNoticePriority(items_[i].type) == NoticePriority::PRIORITY_2_IMPORTANT) {
@@ -917,6 +1056,16 @@ void PriorityMeshNoticeBuffer::clear() {
     droppedCount_   = 0;
     coalescedCount_ = 0;
     cancelledCount_ = 0;
+}
+
+size_t PriorityMeshNoticeBuffer::priority1Count() const {
+    size_t c = 0;
+    for (const auto& item : items_) {
+        if (classifyMeshNoticePriority(item.type) == NoticePriority::PRIORITY_1_IMMEDIATE) {
+            ++c;
+        }
+    }
+    return c;
 }
 
 size_t PriorityMeshNoticeBuffer::priority2Count() const {
@@ -939,10 +1088,63 @@ size_t PriorityMeshNoticeBuffer::priority3Count() const {
     return c;
 }
 
+uint32_t TelegramDispatchController::terminalCmdRetryBackoffMs(uint8_t attempts) {
+    if (attempts <= 1) {
+        return 1000UL;
+    }
+    if (attempts == 2) {
+        return 1500UL;
+    }
+    return 2000UL;
+}
+
 uint32_t TelegramDispatchController::retryBackoffMs(uint8_t attempts) {
     const uint8_t shift = (attempts > 2) ? 2 : attempts;
     const uint32_t ms = 10000UL << shift;
     return (ms > 60000UL) ? 60000UL : ms;
+}
+
+bool TelegramDispatchController::wasTerminalCmdAlreadyDelivered(const MeshAdminNotice& notice) const {
+    if (notice.commandId == 0) {
+        return false;
+    }
+    for (const auto& k : recentTerminalDelivered_) {
+        if (k.poleId == notice.poleId &&
+            k.commandId == notice.commandId &&
+            k.seq == notice.seq) {
+            // Once ACK result delivered, suppress both duplicate ACK and stale TIMEOUT.
+            if (k.type == MeshNoticeType::CMD_ACK_RESULT) {
+                return true;
+            }
+            if (k.type == notice.type) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+void TelegramDispatchController::recordTerminalCmdDelivered(const MeshAdminNotice& notice) {
+    if (notice.commandId == 0 || !isTerminalCmdNoticeType(notice.type)) {
+        return;
+    }
+    for (auto& k : recentTerminalDelivered_) {
+        if (k.poleId == notice.poleId &&
+            k.commandId == notice.commandId &&
+            k.seq == notice.seq &&
+            k.type == notice.type) {
+            return;
+        }
+    }
+    if (recentTerminalDelivered_.size() >= kMaxTerminalDedupHistory) {
+        recentTerminalDelivered_.erase(recentTerminalDelivered_.begin());
+    }
+    DeliveredTerminalKey key;
+    key.poleId    = notice.poleId;
+    key.commandId = notice.commandId;
+    key.seq       = notice.seq;
+    key.type      = notice.type;
+    recentTerminalDelivered_.push_back(key);
 }
 
 void TelegramDispatchController::enqueueActionReply(const OutboundActionNotice& reply) {
@@ -970,9 +1172,47 @@ size_t TelegramDispatchController::cancelRouteTimeoutsForPole(uint64_t poleId, u
     return removed;
 }
 
-void TelegramDispatchController::enqueueMeshNotice(const MeshAdminNotice& notice, uint32_t nowMs) {
+bool TelegramDispatchController::enqueueMeshNoticeChecked(const MeshAdminNotice& notice, uint32_t nowMs) {
     if (notice.type == MeshNoticeType::NONE) {
-        return;
+        return false;
+    }
+
+    if (isTerminalCmdNoticeType(notice.type)) {
+        if (wasTerminalCmdAlreadyDelivered(notice)) {
+            ++coalescedCount_;
+            return true;
+        }
+        if (notice.commandId != 0) {
+            for (auto& existing : terminalCmdQueue_) {
+                if (existing.notice.poleId == notice.poleId &&
+                    existing.notice.commandId == notice.commandId &&
+                    existing.notice.seq == notice.seq) {
+                    if (existing.notice.type == MeshNoticeType::CMD_TIMEOUT_RESULT &&
+                        notice.type == MeshNoticeType::CMD_ACK_RESULT) {
+                        existing.notice        = notice;
+                        existing.priority      = NoticePriority::PRIORITY_1_IMMEDIATE;
+                        existing.nextAttemptMs = nowMs;
+                        existing.attempts      = 0;
+                    }
+                    ++coalescedCount_;
+                    return true;
+                }
+            }
+        }
+        if (terminalCmdQueue_.size() >= kMaxTerminalCmdCapacity) {
+            ++droppedCount_;
+            return false;
+        }
+        QueuedMeshItem item{};
+        item.notice = notice;
+        if (item.notice.enqueuedAtMs == 0) {
+            item.notice.enqueuedAtMs = nowMs;
+        }
+        item.priority      = NoticePriority::PRIORITY_1_IMMEDIATE;
+        item.nextAttemptMs = nowMs;
+        item.attempts      = 0;
+        terminalCmdQueue_.push_back(item);
+        return true;
     }
 
     if (notice.type == MeshNoticeType::ROUTE_ASSIGN_RESULT &&
@@ -986,12 +1226,12 @@ void TelegramDispatchController::enqueueMeshNotice(const MeshAdminNotice& notice
                 if (notice.type == MeshNoticeType::ROUTE_ASSIGN_RESULT &&
                     existing.notice.seq != 0 && notice.seq != 0 && notice.seq < existing.notice.seq) {
                     ++coalescedCount_;
-                    return;
+                    return true;
                 }
                 existing.notice        = notice;
                 existing.nextAttemptMs = nowMs;
                 ++coalescedCount_;
-                return;
+                return true;
             }
         }
     }
@@ -1021,7 +1261,7 @@ void TelegramDispatchController::enqueueMeshNotice(const MeshAdminNotice& notice
         }
         if (!evicted) {
             ++droppedCount_;
-            return;
+            return false;
         }
     }
 
@@ -1034,6 +1274,11 @@ void TelegramDispatchController::enqueueMeshNotice(const MeshAdminNotice& notice
     item.nextAttemptMs = nowMs;
     item.attempts      = 0;
     meshQueue_.push_back(item);
+    return true;
+}
+
+void TelegramDispatchController::enqueueMeshNotice(const MeshAdminNotice& notice, uint32_t nowMs) {
+    (void)enqueueMeshNoticeChecked(notice, nowMs);
 }
 
 bool TelegramDispatchController::popNextPriority1(uint32_t nowMs, OutboundActionNotice& outReply) {
@@ -1065,9 +1310,23 @@ void TelegramDispatchController::requeuePriority1Failure(const OutboundActionNot
     p1Queue_.insert(p1Queue_.begin(), r);
 }
 
+bool TelegramDispatchController::popNextTerminalCommandResult(uint32_t nowMs, QueuedMeshItem& outItem) {
+    for (size_t i = 0; i < terminalCmdQueue_.size(); ++i) {
+        if (static_cast<int32_t>(nowMs - terminalCmdQueue_[i].nextAttemptMs) >= 0) {
+            outItem = terminalCmdQueue_[i];
+            terminalCmdQueue_.erase(terminalCmdQueue_.begin() + static_cast<ptrdiff_t>(i));
+            return true;
+        }
+    }
+    return false;
+}
+
 bool TelegramDispatchController::popNextDueMeshNotice(NoticePriority targetPriority,
                                                       uint32_t nowMs,
                                                       QueuedMeshItem& outItem) {
+    if (targetPriority == NoticePriority::PRIORITY_1_IMMEDIATE) {
+        return popNextTerminalCommandResult(nowMs, outItem);
+    }
     for (size_t i = 0; i < meshQueue_.size(); ++i) {
         if (meshQueue_[i].priority == targetPriority &&
             static_cast<int32_t>(nowMs - meshQueue_[i].nextAttemptMs) >= 0) {
@@ -1093,6 +1352,41 @@ void TelegramDispatchController::reportMeshNoticeOutcome(const QueuedMeshItem& i
                                                          bool ok,
                                                          uint32_t sentAtMs,
                                                          uint8_t maxNonCriticalRetries) {
+    if (isTerminalCmdNoticeType(item.notice.type)) {
+        if (ok) {
+            recordNoticeDelivered(item.notice.enqueuedAtMs, sentAtMs);
+            recordTerminalCmdDelivered(item.notice);
+            return;
+        }
+        ++deliveryFailCount_;
+        if (item.attempts + 1 >= maxNonCriticalRetries) {
+            ++droppedCount_;
+            return;
+        }
+        QueuedMeshItem retry = item;
+        if (retry.attempts < 250) {
+            ++retry.attempts;
+        }
+        retry.priority      = NoticePriority::PRIORITY_1_IMMEDIATE;
+        retry.nextAttemptMs = sentAtMs + terminalCmdRetryBackoffMs(retry.attempts);
+        if (terminalCmdQueue_.size() < kMaxTerminalCmdCapacity) {
+            if (retry.notice.commandId != 0) {
+                for (const auto& existing : terminalCmdQueue_) {
+                    if (existing.notice.poleId == retry.notice.poleId &&
+                        existing.notice.commandId == retry.notice.commandId &&
+                        existing.notice.seq == retry.notice.seq &&
+                        existing.notice.type == retry.notice.type) {
+                        return;
+                    }
+                }
+            }
+            terminalCmdQueue_.push_back(retry);
+        } else {
+            ++droppedCount_;
+        }
+        return;
+    }
+
     if (ok) {
         recordNoticeDelivered(item.notice.enqueuedAtMs, sentAtMs);
         return;
@@ -1136,7 +1430,9 @@ void TelegramDispatchController::reportMeshNoticeOutcome(const QueuedMeshItem& i
 
 void TelegramDispatchController::clear() {
     p1Queue_.clear();
+    terminalCmdQueue_.clear();
     meshQueue_.clear();
+    recentTerminalDelivered_.clear();
     droppedCount_      = 0;
     coalescedCount_    = 0;
     cancelledCount_    = 0;
